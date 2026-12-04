@@ -20,20 +20,41 @@ pub enum CursorShape {
     Underline,
 }
 
-/// Customizable shell chrome toggles (global status bar vs per-pane borders & mode lines).
+/// Modeline layout style (Emacs TUI & Neovim `laststatus` reference).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelineStyle {
+    /// Emacs TUI / Neovim `laststatus=2`: clean 1-row modeline per window showing each pane's mode.
+    PerWindow,
+    /// Neovim `laststatus=3`: single unified full-width modeline right above the Echo/Minibuffer.
+    Global,
+    /// Render both per-window modelines and a global summary modeline.
+    Both,
+}
+
+/// Window separator style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBorderStyle {
+    /// Minimal 1-cell Emacs/Nvim split dividers (`│` / `─`) for a calm, high-density layout.
+    MinimalDividers,
+    /// Full 4-sided rounded frames around every window.
+    RoundedBorders,
+}
+
+/// Customizable shell chrome configuration (configured cleanly in pure Rust `main.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellChromeConfig {
-    pub show_global_status_bar: bool,
-    pub show_window_borders: bool,
-    pub show_window_mode_line: bool,
+    pub modeline: ModelineStyle,
+    pub borders: WindowBorderStyle,
+    /// Dedicated 1-row bottom Echo Area / Vertico Minibuffer (Emacs & Neovim style).
+    pub show_minibuffer: bool,
 }
 
 impl Default for ShellChromeConfig {
     fn default() -> Self {
         Self {
-            show_global_status_bar: true,
-            show_window_borders: true,
-            show_window_mode_line: true,
+            modeline: ModelineStyle::PerWindow,
+            borders: WindowBorderStyle::MinimalDividers,
+            show_minibuffer: true,
         }
     }
 }

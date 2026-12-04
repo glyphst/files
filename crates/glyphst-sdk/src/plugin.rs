@@ -5,7 +5,7 @@ use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
 use crate::theme::ThemeToken;
-use crate::ui::{DockOverlay, FocusId, ShellChromeConfig, UiNode};
+use crate::ui::{DockOverlay, EditorRenderData, FocusId, ShellChromeConfig, UiNode};
 use crate::uri::Uri;
 use crate::vfs::{Badge, MetadataFetcher, VfsEntry, VfsProvider};
 use serde::{Deserialize, Serialize};
@@ -181,6 +181,14 @@ pub enum ViewCommand {
         uri: Uri,
         preferred_view: Option<String>,
         target: OpenTarget,
+        line: Option<usize>,
+    },
+    /// Open an in-memory read-only scratch buffer (e.g., XMonad reload compiler diagnostics).
+    OpenScratchBuffer {
+        title: String,
+        content: String,
+        language: Option<String>,
+        target: OpenTarget,
     },
     /// Pop the active window back to the previous buffer on its history stack (Emacs-style!).
     PopBuffer,
@@ -223,6 +231,22 @@ impl ViewCtx {
             uri,
             preferred_view,
             target,
+            line: None,
+        });
+    }
+
+    pub fn open_uri_at_line(
+        &mut self,
+        uri: Uri,
+        preferred_view: Option<String>,
+        target: OpenTarget,
+        line: usize,
+    ) {
+        self.commands.push(ViewCommand::OpenUri {
+            uri,
+            preferred_view,
+            target,
+            line: Some(line),
         });
     }
 
@@ -349,9 +373,31 @@ pub trait PluginView: Send {
         None
     }
 
-    /// Whether this buffer has unsaved edits (protects against accidental kill).
+    /// Whether this buffer has unsaved edits (protects against accidental kill & preserved on reload).
     fn is_dirty(&self) -> bool {
         false
+    }
+
+    /// Current 0-based line position (used for Pager -> Editor handoff).
+    fn cursor_line(&self) -> Option<usize> {
+        None
+    }
+
+    /// Jump cursor/scroll to a 0-based line number once loaded.
+    fn jump_to_line(&mut self, _line: usize) {}
+
+    /// Export unsaved buffer text so XMonad `--resume` reload preserves dirty edits!
+    fn export_dirty_content(&self) -> Option<String> {
+        None
+    }
+
+    /// Restore unsaved buffer text after XMonad `--resume` reload.
+    fn restore_dirty_content(&mut self, _content: String) {}
+
+    /// If this view currently owns a single-line inline prompt (e.g., Miller Filter/Rename, Pager Search),
+    /// return its render data so the Shell renders it cleanly inside the unified bottom Minibuffer!
+    fn inline_minibuffer_render(&self, _focused: bool) -> Option<EditorRenderData> {
+        None
     }
 
     fn render(&self, ctx: &RenderCtx) -> UiNode;

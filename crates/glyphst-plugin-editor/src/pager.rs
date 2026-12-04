@@ -1,0 +1,559 @@
+use crate::highlight::TreeSitterHighlighter;
+use crate::markdown::render_markdown_reader;
+use glyphst_edit::TextEditorState;
+use glyphst_sdk::action::universal;
+use glyphst_sdk::{
+    ActionInvocation, ActionResult, AppEvent, EditTarget, EditorRenderData, FocusId, KeyContext,
+    OpenTarget, PluginView, RenderCtx, StyledSpan, ThemeToken, UiNode, Uri, ViewCtx, ViewFactory,
+    ViewMessage,
+};
+use std::sync::Arc;
+
+pub const ACTION_PAGER_QUIT: &str = "pager.quit";
+pub const ACTION_PAGER_EDIT: &str = "pager.edit";
+pub const ACTION_PAGER_HALF_DOWN: &str = "pager.half_down";
+pub const ACTION_PAGER_HALF_UP: &str = "pager.half_up";
+pub const ACTION_PAGER_PAGE_DOWN: &str = "pager.page_down";
+pub const ACTION_PAGER_PAGE_UP: &str = "pager.page_up";
+pub const ACTION_PAGER_SEARCH_NEXT: &str = "pager.search_next";
+pub const ACTION_PAGER_SEARCH_PREV: &str = "pager.search_prev";
+pub const ACTION_PAGER_TOGGLE_MD: &str = "pager.toggle_markdown";
+
+pub(crate) struct PagerViewFactory {
+    pub highlighter: Arc<TreeSitterHighlighter>,
+}
+
+impl ViewFactory for PagerViewFactory {
+    fn view_type(&self) -> &'static str {
+        "pager"
+    }
+
+    fn supports_uri(&self, uri: &Uri, is_dir_hint: Option<bool>) -> Option<u32> {
+        // Default file viewer (higher priority than `editor` for files, `state:///...`, `scratch:///...`).
+        if is_dir_hint == Some(false)
+            || (uri.scheme() == "state" && uri.path() != "/")
+            || uri.scheme() == "scratch"
+        {
+            Some(120)
+        } else {
+            None
+        }
+    }
+
+    fn create(
+        &self,
+        uri: Uri,
+        focus_id: FocusId,
+        edit_scheme: &str,
+        ctx: &mut ViewCtx,
+    ) -> Box<dyn PluginView> {
+        let view = PagerView::new(uri.clone(), focus_id, edit_scheme, self.highlighter.clone());
+        ctx.read_file("load", uri);
+        Box::new(view)
+    }
+}
+
+/// Read-only `bat`/`less`-style file viewer with Tree-sitter syntax highlighting,
+/// line numbers, live `/` search (`n`/`N`), Markdown Reader toggle, and `e` handoff to `EditorView`.
+pub struct PagerView {
+    uri: Uri,
+    focus_id: FocusId,
+    edit_scheme: String,
+    highlighter: Arc<TreeSitterHighlighter>,
+    language: Option<&'static str>,
+
+    loading: bool,
+    binary_size: Option<usize>,
+    raw_text: String,
+    lines: Vec<String>,
+    highlights: Vec<Vec<(usize, usize, ThemeToken)>>,
+
+    scroll_row: usize,
+    scroll_col: usize,
+    markdown_reader_mode: bool,
+
+    search_query: String,
+    search_matches: Vec<usize>,
+    current_match_idx: usize,
+    search_prompt: Option<TextEditorState>,
+}
+
+impl PagerView {
+    pub fn new(
+        uri: Uri,
+        focus_id: FocusId,
+        edit_scheme: &str,
+        highlighter: Arc<TreeSitterHighlighter>,
+    ) -> Self {
+        let language = TreeSitterHighlighter::language_for_ext(uri.extension());
+        Self {
+            uri,
+            focus_id,
+            edit_scheme: edit_scheme.to_string(),
+            highlighter,
+            language,
+            loading: true,
+            binary_size: None,
+            raw_text: String::new(),
+            lines: Vec::new(),
+            highlights: Vec::new(),
+            scroll_row: 0,
+            scroll_col: 0,
+            markdown_reader_mode: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            current_match_idx: 0,
+            search_prompt: None,
+        }
+    }
+
+    fn load_bytes(&mut self, bytes: &[u8]) {
+        self.loading = false;
+        let sample = &bytes[..bytes.len().min(8 * 1024)];
+        if sample.contains(&0) {
+            self.binary_size = Some(bytes.len());
+            self.raw_text.clear();
+            self.lines.clear();
+            self.highlights.clear();
+            return;
+        }
+        self.binary_size = None;
+        self.raw_text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        self.lines = self.raw_text.lines().map(str::to_string).collect();
+        self.highlights = if let Some(lang) = self.language {
+            self.highlighter.highlight_lines(lang, &self.raw_text)
+        } else {
+            Vec::new()
+        };
+        if self.scroll_row >= self.lines.len() {
+            self.scroll_row = self.lines.len().saturating_sub(1);
+        }
+        self.recompute_matches();
+    }
+
+    fn is_markdown(&self) -> bool {
+        self.language == Some("markdown")
+    }
+
+    fn max_scroll_row(&self) -> usize {
+        self.lines.len().saturating_sub(1)
+    }
+
+    fn recompute_matches(&mut self) {
+        self.search_matches.clear();
+        self.current_match_idx = 0;
+        if self.search_query.is_empty() {
+            return;
+        }
+        let q = self.search_query.to_lowercase();
+        for (idx, line) in self.lines.iter().enumerate() {
+            if line.to_lowercase().contains(&q) {
+                self.search_matches.push(idx);
+            }
+        }
+    }
+
+    fn jump_match(&mut self, forward: bool, ctx: &mut ViewCtx) {
+        if self.search_matches.is_empty() {
+            ctx.set_status(format!("Pattern not found: {}", self.search_query));
+            return;
+        }
+        let len = self.search_matches.len();
+        self.current_match_idx = if forward {
+            (self.current_match_idx + 1) % len
+        } else if self.current_match_idx == 0 {
+            len - 1
+        } else {
+            self.current_match_idx - 1
+        };
+        self.scroll_row = self.search_matches[self.current_match_idx];
+        ctx.set_status(format!(
+            "Match {}/{} for '{}'",
+            self.current_match_idx + 1,
+            len,
+            self.search_query
+        ));
+    }
+
+    fn render_bat_lines(&self, visible_rows: usize) -> Vec<Vec<StyledSpan>> {
+        let total = self.lines.len().max(1);
+        let digits = total.to_string().len().max(3);
+        let q_lower = self.search_query.to_lowercase();
+        let mut rendered = Vec::with_capacity(visible_rows);
+
+        for (offset, line) in self
+            .lines
+            .iter()
+            .skip(self.scroll_row)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let line_idx = self.scroll_row + offset;
+            let is_match_line = !q_lower.is_empty() && line.to_lowercase().contains(&q_lower);
+            let mut spans = vec![
+                StyledSpan::plain(format!(" {:>digits$} ", line_idx + 1)).fg(if is_match_line {
+                    ThemeToken::ModeLeader
+                } else {
+                    ThemeToken::FgMuted
+                }),
+                StyledSpan::plain("│ ").fg(ThemeToken::BorderSubtle),
+            ];
+
+            let chars: Vec<char> = line.chars().collect();
+            let start_col = self.scroll_col.min(chars.len());
+            let line_hl = self.highlights.get(line_idx);
+
+            if start_col >= chars.len() {
+                rendered.push(spans);
+                continue;
+            }
+
+            // Compute match char ranges on this line for search highlighting
+            let match_ranges = if !q_lower.is_empty() {
+                find_char_match_ranges(line, &q_lower)
+            } else {
+                Vec::new()
+            };
+
+            let mut run = String::new();
+            let mut run_fg: Option<ThemeToken> = None;
+            let mut run_match = false;
+
+            for (col, &ch) in chars.iter().enumerate().skip(start_col) {
+                let mut fg_tok: Option<ThemeToken> = None;
+                if let Some(hls) = line_hl {
+                    for &(s, e, tok) in hls {
+                        if col >= s && col < e {
+                            fg_tok = Some(tok);
+                            break;
+                        }
+                    }
+                }
+                let in_match = match_ranges.iter().any(|&(ms, me)| col >= ms && col < me);
+
+                if !run.is_empty() && (fg_tok != run_fg || in_match != run_match) {
+                    spans.push(build_pager_span(std::mem::take(&mut run), run_fg, run_match));
+                }
+                run.push(ch);
+                run_fg = fg_tok;
+                run_match = in_match;
+            }
+            if !run.is_empty() {
+                spans.push(build_pager_span(run, run_fg, run_match));
+            }
+            rendered.push(spans);
+        }
+
+        rendered
+    }
+}
+
+fn build_pager_span(text: String, fg: Option<ThemeToken>, is_match: bool) -> StyledSpan {
+    let mut s = StyledSpan::plain(text);
+    if is_match {
+        s = s.fg(ThemeToken::FgOnAccent).bg(ThemeToken::ModeLeader).bold();
+    } else if let Some(tok) = fg {
+        s = s.fg(tok);
+    }
+    s
+}
+
+fn find_char_match_ranges(line: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    let haystack: Vec<char> = line.to_lowercase().chars().collect();
+    let needle: Vec<char> = needle_lower.chars().collect();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack[i..(i + needle.len())] == needle[..] {
+            out.push((i, i + needle.len()));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+impl PluginView for PagerView {
+    fn view_type(&self) -> &'static str {
+        "pager"
+    }
+
+    fn title(&self) -> String {
+        let name = self.uri.file_name().unwrap_or_else(|| self.uri.path());
+        if self.markdown_reader_mode {
+            format!("MD: {name}")
+        } else if let Some(lang) = self.language {
+            format!("View [{lang}]: {name}")
+        } else {
+            format!("View: {name}")
+        }
+    }
+
+    fn uri(&self) -> Uri {
+        self.uri.clone()
+    }
+
+    fn focus_id(&self) -> FocusId {
+        self.focus_id
+    }
+
+    fn key_context(&self) -> KeyContext {
+        let mode = if let Some(ref p) = self.search_prompt {
+            if p.is_insert_like() { "insert" } else { "prompt" }
+        } else {
+            "normal"
+        };
+        KeyContext::new()
+            .with("view", "pager")
+            .with("uri.scheme", self.uri.scheme())
+            .with("mode", mode)
+    }
+
+    fn mode_badge(&self) -> (String, ThemeToken) {
+        if self.markdown_reader_mode {
+            ("MD:READ".into(), ThemeToken::AccentSecondary)
+        } else {
+            ("PAGER".into(), ThemeToken::StatusInfo)
+        }
+    }
+
+    fn pane_status_right(&self) -> Option<String> {
+        let total = self.lines.len().max(1);
+        let pct = ((self.scroll_row + 1) * 100 / total).min(100);
+        let lang = self.language.unwrap_or("text");
+        if self.search_query.is_empty() {
+            Some(format!("Ln {}/{} ({pct}%)  [{lang}]", self.scroll_row + 1, total))
+        } else {
+            Some(format!(
+                "/{} ({} hits)  Ln {}/{}",
+                self.search_query,
+                self.search_matches.len(),
+                self.scroll_row + 1,
+                total
+            ))
+        }
+    }
+
+    fn cursor_line(&self) -> Option<usize> {
+        Some(self.scroll_row)
+    }
+
+    fn jump_to_line(&mut self, line: usize) {
+        self.scroll_row = line.min(self.max_scroll_row());
+    }
+
+    fn inline_minibuffer_render(&self, focused: bool) -> Option<EditorRenderData> {
+        self.search_prompt
+            .as_ref()
+            .map(|ed| ed.to_render_data(focused, Vec::new()))
+    }
+
+    fn render(&self, ctx: &RenderCtx) -> UiNode {
+        if self.loading {
+            return UiNode::RichText {
+                lines: vec![vec![StyledSpan::plain("Loading file...").dim()]],
+                scroll_offset: 0,
+                wrap: false,
+                bg: Some(ThemeToken::BgPanel.into()),
+                border: None,
+                title: None,
+            };
+        }
+
+        if let Some(sz) = self.binary_size {
+            return UiNode::RichText {
+                lines: vec![
+                    vec![StyledSpan::plain(format!(
+                        "Binary file: {}",
+                        self.uri.file_name().unwrap_or(self.uri.path())
+                    ))
+                    .bold()],
+                    vec![StyledSpan::plain(format!("Size: {sz} bytes (press q or h to return)")).dim()],
+                ],
+                scroll_offset: 0,
+                wrap: true,
+                bg: Some(ThemeToken::BgPanel.into()),
+                border: None,
+                title: None,
+            };
+        }
+
+        if self.markdown_reader_mode {
+            let lines = render_markdown_reader(&self.raw_text, &self.highlighter);
+            return UiNode::RichText {
+                lines,
+                scroll_offset: self.scroll_row,
+                wrap: true,
+                bg: Some(ThemeToken::BgPanel.into()),
+                border: None,
+                title: None,
+            };
+        }
+
+        let vis_rows = ctx.viewport_height.saturating_sub(2).max(1) as usize;
+        let lines = self.render_bat_lines(vis_rows);
+        UiNode::RichText {
+            lines,
+            scroll_offset: 0,
+            wrap: false,
+            bg: Some(ThemeToken::BgPanel.into()),
+            border: None,
+            title: None,
+        }
+    }
+
+    fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {
+        match action.id.as_str() {
+            universal::NAV_DOWN => {
+                self.scroll_row = (self.scroll_row + 1).min(self.max_scroll_row());
+                ActionResult::Handled
+            }
+            universal::NAV_UP => {
+                self.scroll_row = self.scroll_row.saturating_sub(1);
+                ActionResult::Handled
+            }
+            universal::NAV_RIGHT => {
+                self.scroll_col = self.scroll_col.saturating_add(4);
+                ActionResult::Handled
+            }
+            universal::NAV_LEFT => {
+                // Smart `h`: scroll left when scrolled horizontally, otherwise pop back to Miller!
+                if self.scroll_col > 0 {
+                    self.scroll_col = self.scroll_col.saturating_sub(4);
+                } else {
+                    ctx.pop_buffer();
+                }
+                ActionResult::Handled
+            }
+            ACTION_PAGER_HALF_DOWN | universal::NAV_PAGE_DOWN => {
+                self.scroll_row = (self.scroll_row + 15).min(self.max_scroll_row());
+                ActionResult::Handled
+            }
+            ACTION_PAGER_HALF_UP | universal::NAV_PAGE_UP => {
+                self.scroll_row = self.scroll_row.saturating_sub(15);
+                ActionResult::Handled
+            }
+            ACTION_PAGER_PAGE_DOWN => {
+                self.scroll_row = (self.scroll_row + 30).min(self.max_scroll_row());
+                ActionResult::Handled
+            }
+            ACTION_PAGER_PAGE_UP => {
+                self.scroll_row = self.scroll_row.saturating_sub(30);
+                ActionResult::Handled
+            }
+            universal::NAV_TOP => {
+                self.scroll_row = 0;
+                ActionResult::Handled
+            }
+            universal::NAV_BOTTOM => {
+                self.scroll_row = self.max_scroll_row();
+                ActionResult::Handled
+            }
+            ACTION_PAGER_QUIT => {
+                ctx.pop_buffer();
+                ActionResult::Handled
+            }
+            ACTION_PAGER_EDIT | universal::ITEM_EDIT => {
+                if self.uri.scheme() == "scratch" || self.uri.scheme() == "state" {
+                    ctx.set_status("Buffer is read-only");
+                } else {
+                    ctx.open_uri_at_line(
+                        self.uri.clone(),
+                        Some("editor".into()),
+                        OpenTarget::SameWindow,
+                        self.scroll_row,
+                    );
+                }
+                ActionResult::Handled
+            }
+            ACTION_PAGER_TOGGLE_MD => {
+                if self.is_markdown() {
+                    self.markdown_reader_mode = !self.markdown_reader_mode;
+                    self.scroll_row = 0;
+                    ctx.set_status(if self.markdown_reader_mode {
+                        "Markdown Reader mode (r / Alt-p for source)"
+                    } else {
+                        "Pager source view (r / Alt-p for Markdown Reader)"
+                    });
+                } else {
+                    ctx.set_status("Markdown Reader is available on .md files");
+                }
+                ActionResult::Handled
+            }
+            universal::FILTER_START | universal::SEARCH_START => {
+                let ed = TextEditorState::single_line(&self.search_query, &self.edit_scheme)
+                    .with_prompt("/");
+                self.search_prompt = Some(ed);
+                ActionResult::Handled
+            }
+            ACTION_PAGER_SEARCH_NEXT => {
+                self.jump_match(true, ctx);
+                ActionResult::Handled
+            }
+            ACTION_PAGER_SEARCH_PREV => {
+                self.jump_match(false, ctx);
+                ActionResult::Handled
+            }
+            _ => ActionResult::Ignored,
+        }
+    }
+
+    fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {
+        if let ViewMessage::VfsReadResult { tag, result, .. } = msg
+            && tag == "load"
+        {
+            match result {
+                Ok(bytes) => self.load_bytes(&bytes),
+                Err(e) => {
+                    self.loading = false;
+                    ctx.set_error(format!("Failed to read {}: {e}", self.uri));
+                }
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: &AppEvent, ctx: &mut ViewCtx) {
+        match event {
+            AppEvent::EditSchemeChanged { scheme_id } => {
+                self.edit_scheme = scheme_id.clone();
+                if let Some(ref mut p) = self.search_prompt {
+                    p.switch_scheme_by_id(scheme_id);
+                }
+            }
+            AppEvent::BufferSaved { uri } if *uri == self.uri => {
+                ctx.read_file("load", self.uri.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
+        self.search_prompt
+            .as_mut()
+            .map(|p| p as &mut dyn EditTarget)
+    }
+
+    fn on_editor_submitted(&mut self, text: String, ctx: &mut ViewCtx) {
+        self.search_prompt = None;
+        self.search_query = text;
+        self.recompute_matches();
+        if let Some(&first_line) = self.search_matches.first() {
+            self.scroll_row = first_line;
+            ctx.set_status(format!(
+                "{} match(es) for '{}' (n/N to navigate)",
+                self.search_matches.len(),
+                self.search_query
+            ));
+        } else if !self.search_query.is_empty() {
+            ctx.set_status(format!("Pattern not found: {}", self.search_query));
+        }
+    }
+
+    fn on_editor_cancelled(&mut self, _ctx: &mut ViewCtx) {
+        self.search_prompt = None;
+    }
+}

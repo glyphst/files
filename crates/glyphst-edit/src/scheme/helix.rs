@@ -132,6 +132,8 @@ impl HelixScheme {
                     doc.delete_word_backward();
                     EditKeyOutcome::Consumed
                 }
+                KeyCode::Char('j') if single => EditKeyOutcome::Submitted,
+                KeyCode::Char('g') if single => EditKeyOutcome::Cancelled,
                 _ => EditKeyOutcome::Unhandled,
             };
         }

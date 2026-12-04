@@ -1,9 +1,15 @@
 pub mod highlight;
 pub mod markdown;
+pub mod pager;
 
 use crate::highlight::TreeSitterHighlighter;
 use crate::markdown::render_markdown_reader;
-use glyphst_edit::TextEditorState;
+use crate::pager::{
+    PagerViewFactory, ACTION_PAGER_EDIT, ACTION_PAGER_HALF_DOWN, ACTION_PAGER_HALF_UP,
+    ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP, ACTION_PAGER_QUIT, ACTION_PAGER_SEARCH_NEXT,
+    ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD,
+};
+use glyphst_edit::{Selection, TextEditorState};
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, AppPlugin, EditTarget, FocusId,
@@ -12,10 +18,12 @@ use glyphst_sdk::{
 };
 use std::sync::Arc;
 
+pub use pager::PagerView;
+
 pub const ACTION_SAVE: &str = "editor.save";
 pub const ACTION_TOGGLE_MD_READER: &str = "editor.toggle_markdown_reader";
 
-/// Code & Markdown editor/viewer plugin powered by shared `glyphst-edit` + `tree-sitter`.
+/// Code & Markdown editor + `bat`/`less`-style `PagerView` plugin powered by `glyphst-edit` + `tree-sitter`.
 #[derive(Debug, Clone, Default)]
 pub struct EditorPlugin;
 
@@ -26,23 +34,61 @@ impl AppPlugin for EditorPlugin {
 
     fn build(&self, reg: &mut dyn PluginRegistrar) {
         let highlighter = Arc::new(TreeSitterHighlighter::new());
+        reg.register_view_factory(Arc::new(PagerViewFactory {
+            highlighter: highlighter.clone(),
+        }));
         reg.register_view_factory(Arc::new(EditorViewFactory { highlighter }));
-        reg.register_action(ActionMeta {
-            id: ActionId::new(ACTION_SAVE),
-            description: "Save active editor buffer to its VFS URI".into(),
-            category: "editor".into(),
-        });
-        reg.register_action(ActionMeta {
-            id: ActionId::new(ACTION_TOGGLE_MD_READER),
-            description: "Toggle formatted Markdown Reader mode".into(),
-            category: "editor".into(),
-        });
+
+        let actions = [
+            (ACTION_SAVE, "Save active editor buffer to its VFS URI", "editor"),
+            (ACTION_TOGGLE_MD_READER, "Toggle formatted Markdown Reader mode", "editor"),
+            (ACTION_PAGER_QUIT, "Close pager and return to previous buffer", "pager"),
+            (ACTION_PAGER_EDIT, "Switch from pager into EditorView at current line", "pager"),
+            (ACTION_PAGER_HALF_DOWN, "Scroll half-page down in pager", "pager"),
+            (ACTION_PAGER_HALF_UP, "Scroll half-page up in pager", "pager"),
+            (ACTION_PAGER_PAGE_DOWN, "Scroll full-page down in pager", "pager"),
+            (ACTION_PAGER_PAGE_UP, "Scroll full-page up in pager", "pager"),
+            (ACTION_PAGER_SEARCH_NEXT, "Jump to next search match in pager", "pager"),
+            (ACTION_PAGER_SEARCH_PREV, "Jump to previous search match in pager", "pager"),
+            (ACTION_PAGER_TOGGLE_MD, "Toggle Markdown Reader inside pager", "pager"),
+        ];
+        for (id, desc, cat) in actions {
+            reg.register_action(ActionMeta {
+                id: ActionId::new(id),
+                description: desc.into(),
+                category: cat.into(),
+            });
+        }
+
         reg.register_keybindings(
             "editor",
             Box::new(|km| {
+                // EditorView bindings
                 km.bind("view == 'editor'", "ctrl-s", ACTION_SAVE)
                     .bind("view == 'editor'", "alt-p", ACTION_TOGGLE_MD_READER)
-                    .bind("view == 'editor' && mode == 'normal'", "space m p", ACTION_TOGGLE_MD_READER);
+                    .bind(
+                        "view == 'editor' && mode == 'normal'",
+                        "space m p",
+                        ACTION_TOGGLE_MD_READER,
+                    )
+                    // PagerView (`less` / `bat`) bindings
+                    .bind("view == 'pager' && mode == 'normal'", "q", ACTION_PAGER_QUIT)
+                    .bind("view == 'pager' && mode == 'normal'", "e", ACTION_PAGER_EDIT)
+                    .bind("view == 'pager' && mode == 'normal'", "i", ACTION_PAGER_EDIT)
+                    .bind("view == 'pager' && mode == 'normal'", "d", ACTION_PAGER_HALF_DOWN)
+                    .bind("view == 'pager' && mode == 'normal'", "u", ACTION_PAGER_HALF_UP)
+                    .bind("view == 'pager' && mode == 'normal'", "f", ACTION_PAGER_PAGE_DOWN)
+                    .bind(
+                        "view == 'pager' && mode == 'normal'",
+                        "pagedown",
+                        ACTION_PAGER_PAGE_DOWN,
+                    )
+                    .bind("view == 'pager' && mode == 'normal'", "b", ACTION_PAGER_PAGE_UP)
+                    .bind("view == 'pager' && mode == 'normal'", "pageup", ACTION_PAGER_PAGE_UP)
+                    .bind("view == 'pager' && mode == 'normal'", "n", ACTION_PAGER_SEARCH_NEXT)
+                    .bind("view == 'pager' && mode == 'normal'", "N", ACTION_PAGER_SEARCH_PREV)
+                    .bind("view == 'pager' && mode == 'normal'", "r", ACTION_PAGER_TOGGLE_MD)
+                    .bind("view == 'pager'", "alt-p", ACTION_PAGER_TOGGLE_MD);
             }),
         );
     }
@@ -89,6 +135,8 @@ pub struct EditorView {
     markdown_reader_mode: bool,
     reader_scroll: usize,
     loading: bool,
+    pending_jump_line: Option<usize>,
+    pending_dirty_restore: Option<String>,
 }
 
 impl EditorView {
@@ -110,6 +158,8 @@ impl EditorView {
             markdown_reader_mode: false,
             reader_scroll: 0,
             loading: true,
+            pending_jump_line: None,
+            pending_dirty_restore: None,
         }
     }
 
@@ -128,6 +178,12 @@ impl EditorView {
 
     fn is_markdown(&self) -> bool {
         self.language == Some("markdown")
+    }
+
+    fn apply_jump_line(&mut self, line: usize) {
+        let pos = self.editor.doc.line_col_to_char(line, 0);
+        self.editor.doc.selections_mut().set_single(Selection::point(pos));
+        self.editor.scroll_row = line.saturating_sub(3);
     }
 }
 
@@ -191,6 +247,43 @@ impl PluginView for EditorView {
         self.editor.doc.is_dirty()
     }
 
+    fn cursor_line(&self) -> Option<usize> {
+        Some(
+            self.editor
+                .doc
+                .char_to_line_col(self.editor.doc.selections().primary().head)
+                .0,
+        )
+    }
+
+    fn jump_to_line(&mut self, line: usize) {
+        if self.loading {
+            self.pending_jump_line = Some(line);
+        } else {
+            self.apply_jump_line(line);
+        }
+    }
+
+    fn export_dirty_content(&self) -> Option<String> {
+        if self.editor.doc.is_dirty() {
+            Some(self.editor.doc.text())
+        } else {
+            None
+        }
+    }
+
+    fn restore_dirty_content(&mut self, content: String) {
+        if self.loading {
+            self.pending_dirty_restore = Some(content);
+        } else {
+            let scheme = self.editor.scheme_id().to_string();
+            self.editor = TextEditorState::multi_line("", &scheme);
+            self.editor.doc.insert_str(&content);
+            self.cached_text_snapshot.clear();
+            self.refresh_highlights_if_needed();
+        }
+    }
+
     fn render(&self, ctx: &RenderCtx) -> UiNode {
         if self.loading {
             return UiNode::RichText {
@@ -226,7 +319,6 @@ impl PluginView for EditorView {
         };
 
         let mut render_data = self.editor.to_render_data(ctx.focused, highlights);
-        // Keep viewport scrolled around cursor cleanly
         let v_rows = ctx.viewport_height.saturating_sub(3).max(1) as usize;
         if render_data.cursor.0 >= render_data.scroll_row + v_rows {
             render_data.scroll_row = render_data.cursor.0 + 1 - v_rows;
@@ -285,15 +377,26 @@ impl PluginView for EditorView {
         match msg {
             ViewMessage::VfsReadResult { tag, result, .. } if tag == "load" => {
                 self.loading = false;
-                match result {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).to_string();
-                        let scheme = self.editor.scheme_id().to_string();
-                        self.editor = TextEditorState::multi_line(&text, &scheme);
-                        self.cached_text_snapshot.clear();
-                        self.refresh_highlights_if_needed();
+                if let Some(dirty_text) = self.pending_dirty_restore.take() {
+                    let scheme = self.editor.scheme_id().to_string();
+                    self.editor = TextEditorState::multi_line("", &scheme);
+                    self.editor.doc.insert_str(&dirty_text);
+                    self.cached_text_snapshot.clear();
+                    self.refresh_highlights_if_needed();
+                } else {
+                    match result {
+                        Ok(bytes) => {
+                            let text = String::from_utf8_lossy(&bytes).to_string();
+                            let scheme = self.editor.scheme_id().to_string();
+                            self.editor = TextEditorState::multi_line(&text, &scheme);
+                            self.cached_text_snapshot.clear();
+                            self.refresh_highlights_if_needed();
+                        }
+                        Err(e) => ctx.set_error(format!("Failed to load {}: {e}", self.uri)),
                     }
-                    Err(e) => ctx.set_error(format!("Failed to load {}: {e}", self.uri)),
+                }
+                if let Some(line) = self.pending_jump_line.take() {
+                    self.apply_jump_line(line);
                 }
             }
             ViewMessage::VfsWriteResult { tag, uri, result } if tag == "save" => match result {
@@ -326,6 +429,7 @@ impl PluginView for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glyphst_sdk::{BufferId, TerminalCaps};
 
     #[test]
     fn tree_sitter_highlights_rust_and_markdown() {
@@ -339,5 +443,49 @@ mod tests {
         let rendered = render_markdown_reader(md, &hl);
         assert!(rendered.len() >= 6);
         assert_eq!(rendered[0][0].text, "Title");
+    }
+
+    #[test]
+    fn pager_view_scroll_search_smart_back_and_edit_handoff() {
+        let hl = Arc::new(TreeSitterHighlighter::new());
+        let uri = Uri::file("/tmp/sample.rs");
+        let mut pager = PagerView::new(uri.clone(), FocusId(1), "modern", hl);
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+
+        pager.on_message(
+            ViewMessage::VfsReadResult {
+                tag: "load".into(),
+                uri: uri.clone(),
+                result: Ok(b"fn alpha() {}\nfn beta() {}\nfn target_fn() {}\n".to_vec()),
+            },
+            &mut ctx,
+        );
+
+        // Search via `/` -> jumps to line 2 (`target_fn`)
+        pager.handle_action(&ActionInvocation::new(universal::SEARCH_START), &mut ctx);
+        assert!(pager.inline_minibuffer_render(true).is_some());
+        pager.on_editor_submitted("target_fn".into(), &mut ctx);
+        assert_eq!(pager.cursor_line(), Some(2));
+
+        // Pressing `e` hands off to `editor` at exact line 2!
+        let mut handoff_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_EDIT), &mut handoff_ctx);
+        let cmds = handoff_ctx.into_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            ViewCommand::OpenUri {
+                preferred_view: Some(v),
+                line: Some(2),
+                ..
+            } if v == "editor"
+        )));
+
+        // Smart `h` when scroll_col == 0 pops back cleanly!
+        let mut back_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        pager.handle_action(&ActionInvocation::new(universal::NAV_LEFT), &mut back_ctx);
+        assert!(back_ctx
+            .into_commands()
+            .iter()
+            .any(|c| matches!(c, ViewCommand::PopBuffer)));
     }
 }

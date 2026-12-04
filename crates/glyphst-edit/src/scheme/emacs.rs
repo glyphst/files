@@ -111,6 +111,7 @@ impl EditScheme for EmacsScheme {
                     doc.paste(PasteMode::Replace);
                     EditKeyOutcome::Consumed
                 }
+                KeyCode::Char('j') if single => EditKeyOutcome::Submitted,
                 KeyCode::Char('/') | KeyCode::Char('_') => {
                     self.mark_active = false;
                     doc.undo();

@@ -1,11 +1,13 @@
+use crate::ipc::{default_runtime_dir, format_ipc_event, write_resume_snapshot, IpcRequest};
 use crate::jobs::JobManager;
 use crate::keymap::{KeyDispatch, KeymapEngine};
 use crate::overlay::{
     ActiveOverlay, BufferSwitcherState, CommandPaletteState, ContextMenuState, JobOverlayState,
-    KeyInspectorState, OverlayRenderData,
+    KeyInspectorState, MinibufferRenderData, OverlayRenderData, VerticoRow,
 };
-use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, VfsRouter};
-use crate::workspace::{SessionSnapshot, SplitNode, Workspace};
+use crate::reload::{ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
+use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
+use crate::workspace::{SessionSnapshot, SplitNode, WindowState, Workspace};
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, Axis, BindingPriority,
@@ -19,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{broadcast, mpsc::UnboundedSender};
 
 /// Frontend-agnostic render tree handed to Ratatui TUI today or GPUI GUI tomorrow.
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub struct WorkspaceRenderSnapshot {
     pub zoomed: bool,
     pub windows: HashMap<WindowId, WindowRenderSnapshot>,
     pub status_bar: StatusBarRenderData,
+    pub minibuffer: MinibufferRenderData,
     pub dock_overlays: Vec<DockOverlay>,
     pub overlay: Option<OverlayRenderData>,
     pub chrome: ShellChromeConfig,
@@ -58,11 +61,13 @@ pub struct StatusBarRenderData {
     pub edit_scheme: String,
     pub theme_name: String,
     pub active_uri: String,
+    pub active_title: String,
+    pub active_dirty: bool,
+    pub active_history_depth: usize,
+    pub status_right: Option<String>,
     pub buffer_count: usize,
     pub active_jobs: usize,
     pub zoomed: bool,
-    pub pending_hud: Option<String>,
-    pub message: Option<(String, bool)>,
     pub conflict_count: usize,
 }
 
@@ -73,9 +78,14 @@ pub struct GlyphstApp {
     edit_scheme_id: String,
     chrome: ShellChromeConfig,
     terminal_caps: TerminalCaps,
+    reload_config: Option<ReloadConfig>,
+    reload_requested: bool,
+    pending_reload_exec: Option<ReloadExecRequest>,
+    ipc_event_tx: Option<broadcast::Sender<String>>,
     plugin_ids: Vec<String>,
     vfs: Arc<VfsRouter>,
     vfs_mut_builder: Option<VfsRouter>,
+    scratch_fs: ScratchFsProvider,
     introspection: Arc<RwLock<AppIntrospection>>,
     jobs: JobManager,
     view_factories: Vec<Arc<dyn ViewFactory>>,
@@ -99,9 +109,11 @@ impl Default for GlyphstApp {
 impl GlyphstApp {
     pub fn new() -> Self {
         let introspection = Arc::new(RwLock::new(AppIntrospection::default()));
+        let scratch_fs = ScratchFsProvider::new();
         let mut vfs = VfsRouter::new();
         vfs.register_provider(Arc::new(LocalFsProvider));
         vfs.register_provider(Arc::new(AppStateProvider::new(introspection.clone())));
+        vfs.register_provider(Arc::new(scratch_fs.clone()));
 
         let mut app = Self {
             themes: vec![themes::catppuccin_mocha(), themes::tokyo_night()],
@@ -109,9 +121,14 @@ impl GlyphstApp {
             edit_scheme_id: "modern".to_string(),
             chrome: ShellChromeConfig::default(),
             terminal_caps: TerminalCaps::default(),
+            reload_config: None,
+            reload_requested: false,
+            pending_reload_exec: None,
+            ipc_event_tx: None,
             plugin_ids: Vec::new(),
             vfs: Arc::new(VfsRouter::new()),
             vfs_mut_builder: Some(vfs),
+            scratch_fs,
             introspection,
             jobs: JobManager::new(),
             view_factories: Vec::new(),
@@ -159,12 +176,21 @@ impl GlyphstApp {
         self
     }
 
+    pub fn reload_config(mut self, config: ReloadConfig) -> Self {
+        self.reload_config = Some(config);
+        self
+    }
+
     pub fn set_terminal_caps(&mut self, caps: TerminalCaps) {
         let nerd = self.terminal_caps.nerd_icons && caps.nerd_icons;
         self.terminal_caps = TerminalCaps {
             nerd_icons: nerd,
             ..caps
         };
+    }
+
+    pub fn set_ipc_event_sender(&mut self, tx: broadcast::Sender<String>) {
+        self.ipc_event_tx = Some(tx);
     }
 
     pub fn add_plugins<G: PluginGroup>(mut self, plugins: G) -> Self {
@@ -180,7 +206,6 @@ impl GlyphstApp {
         self
     }
 
-    /// Register custom conditional context-menu items directly from Pure Rust user config!
     pub fn context_menu_contributor(
         mut self,
         f: impl Fn(&glyphst_sdk::MenuContext) -> Vec<glyphst_sdk::ContextMenuItem> + Send + Sync + 'static,
@@ -219,12 +244,58 @@ impl GlyphstApp {
             .map(|w| w.snapshot(&self.edit_scheme_id, &self.active_theme().name))
     }
 
+    pub fn take_reload_build_request(&mut self) -> Option<ReloadConfig> {
+        if self.reload_requested {
+            self.reload_requested = false;
+            self.reload_config.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn take_pending_reload_exec(&mut self) -> Option<ReloadExecRequest> {
+        self.pending_reload_exec.take()
+    }
+
+    /// Handle completion of background XMonad `cargo build`.
+    pub fn handle_reload_outcome(&mut self, outcome: ReloadBuildOutcome) -> Vec<TaskRequest> {
+        match outcome {
+            ReloadBuildOutcome::Success { binary_path } => {
+                if let Some(snap) = self.snapshot()
+                    && let Ok(payload) = serde_json::to_string_pretty(&snap)
+                {
+                    match write_resume_snapshot(&default_runtime_dir(), &payload) {
+                        Ok(snapshot_path) => {
+                            self.emit_ipc("reload_exec", json!({ "binary": binary_path }));
+                            self.pending_reload_exec = Some(ReloadExecRequest {
+                                binary_path,
+                                snapshot_path,
+                            });
+                            self.should_quit = true;
+                            return Vec::new();
+                        }
+                        Err(e) => {
+                            self.status_message =
+                                Some((format!("Failed to write resume snapshot: {e}"), true));
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            ReloadBuildOutcome::Failed { stderr } => {
+                self.status_message = Some(("Reload build failed — opened compiler diagnostics".into(), true));
+                self.open_scratch_buffer(
+                    "reload-error.txt",
+                    stderr,
+                    OpenTarget::SplitVertical,
+                )
+            }
+        }
+    }
+
     /// Finalize plugin VFS registrations and open the initial `Uri`.
     pub fn bootstrap(&mut self, initial_uri: Uri) -> Vec<TaskRequest> {
-        if let Some(router) = self.vfs_mut_builder.take() {
-            self.vfs = Arc::new(router);
-        }
-
+        self.finalize_vfs();
         let win_id = WindowId(1);
         let buf_id = BufferId(1);
         let focus_id = self.alloc_focus_id();
@@ -238,7 +309,236 @@ impl GlyphstApp {
         tasks
     }
 
-    /// Advance plugin timers (e.g., `WhichKeyPlugin` configurable delay). Returns `true` if UI should redraw.
+    /// Restore a full XMonad `--resume` `SessionSnapshot` (windows, splits, buffer stacks,
+    /// edit scheme, theme, cursor lines, and unsaved dirty buffer contents!).
+    pub fn restore_snapshot(&mut self, snap: SessionSnapshot) -> Vec<TaskRequest> {
+        self.finalize_vfs();
+        if let Some(idx) = self.themes.iter().position(|t| t.name == snap.theme_name) {
+            self.active_theme_idx = idx;
+        }
+        if matches!(snap.edit_scheme.as_str(), "modern" | "helix" | "emacs") {
+            self.edit_scheme_id = snap.edit_scheme.clone();
+        }
+
+        let mut buffers: HashMap<BufferId, Box<dyn PluginView>> = HashMap::new();
+        let mut mru = Vec::new();
+        let mut all_cmds = Vec::new();
+
+        for bsnap in &snap.buffers {
+            let focus_id = self.alloc_focus_id();
+            let is_dir_hint = bsnap
+                .uri
+                .as_file_path()
+                .map(|p| p.is_dir())
+                .or_else(|| (bsnap.uri.scheme() == "state" && bsnap.uri.path() == "/").then_some(true));
+            let mut ctx = ViewCtx::new(
+                bsnap.id,
+                self.edit_scheme_id.clone(),
+                self.terminal_caps.clone(),
+            );
+            if let Some(mut view) = self.instantiate_view(
+                bsnap.uri.clone(),
+                is_dir_hint,
+                Some(&bsnap.view_type),
+                focus_id,
+                &mut ctx,
+            ) {
+                if let Some(line) = bsnap.cursor_line {
+                    view.jump_to_line(line);
+                }
+                if let Some(ref dirty) = bsnap.dirty_content {
+                    view.restore_dirty_content(dirty.clone());
+                }
+                buffers.insert(bsnap.id, view);
+                mru.push(bsnap.id);
+                all_cmds.extend(ctx.into_commands());
+            }
+        }
+
+        if buffers.is_empty() {
+            return self.bootstrap(Uri::state("/"));
+        }
+
+        let mut windows: HashMap<WindowId, WindowState> = HashMap::new();
+        for w in snap.windows {
+            if buffers.contains_key(&w.active_buffer) {
+                windows.insert(w.id, w);
+            }
+        }
+        if windows.is_empty() {
+            let first_bid = mru[0];
+            windows.insert(WindowId(1), WindowState::new(WindowId(1), first_bid));
+            self.workspace = Some(Workspace::from_restored(
+                SplitNode::Leaf(WindowId(1)),
+                WindowId(1),
+                windows,
+                buffers,
+                mru,
+            ));
+        } else {
+            let active = if windows.contains_key(&snap.active_window) {
+                snap.active_window
+            } else {
+                snap.layout.first_leaf()
+            };
+            self.workspace = Some(Workspace::from_restored(
+                snap.layout,
+                active,
+                windows,
+                buffers,
+                mru,
+            ));
+        }
+
+        self.status_message = Some(("Session resumed after XMonad reload".into(), false));
+        let tasks = self.process_view_commands(all_cmds);
+        self.refresh_introspection();
+        tasks
+    }
+
+    fn finalize_vfs(&mut self) {
+        if let Some(router) = self.vfs_mut_builder.take() {
+            self.vfs = Arc::new(router);
+        }
+    }
+
+    /// Execute an incoming JSON-RPC request from `cmd.sock` (`glyphst-files ctl` / AI agents).
+    pub fn handle_ipc_request(&mut self, req: IpcRequest) -> Vec<TaskRequest> {
+        let now = Instant::now();
+        match req.method.as_str() {
+            "ping" => {
+                let _ = req.reply.send(Ok(json!({
+                    "pong": true,
+                    "theme": self.active_theme().name,
+                    "edit_scheme": self.edit_scheme_id,
+                    "active_jobs": self.jobs.active_count(),
+                })));
+                Vec::new()
+            }
+            "query" => {
+                self.refresh_introspection();
+                let uri_str = req
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("state:///buffers");
+                let uri = match Uri::parse(uri_str) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e));
+                        return Vec::new();
+                    }
+                };
+                let router = self.vfs.clone();
+                tokio::spawn(async move {
+                    let res = match router.provider_for(&uri) {
+                        Ok(p) => p
+                            .read(&uri)
+                            .await
+                            .map(|b| json!({ "uri": uri.to_string(), "content": String::from_utf8_lossy(&b).to_string() }))
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = req.reply.send(res);
+                });
+                Vec::new()
+            }
+            "list" => {
+                self.refresh_introspection();
+                let uri_str = req
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("state:///");
+                let uri = match Uri::parse(uri_str) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e));
+                        return Vec::new();
+                    }
+                };
+                let router = self.vfs.clone();
+                tokio::spawn(async move {
+                    let res = match router.provider_for(&uri) {
+                        Ok(p) => p
+                            .list(&uri)
+                            .await
+                            .map(|entries| {
+                                let arr: Vec<Value> = entries
+                                    .into_iter()
+                                    .map(|e| {
+                                        json!({
+                                            "name": e.name,
+                                            "uri": e.uri.to_string(),
+                                            "kind": format!("{:?}", e.kind),
+                                            "size": e.size,
+                                            "hidden": e.is_hidden,
+                                        })
+                                    })
+                                    .collect();
+                                json!({ "uri": uri.to_string(), "entries": arr })
+                            })
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = req.reply.send(res);
+                });
+                Vec::new()
+            }
+            "dispatch" => {
+                let Some(action) = req.params.get("action").and_then(Value::as_str) else {
+                    let _ = req.reply.send(Err("missing params.action".into()));
+                    return Vec::new();
+                };
+                let args = req.params.get("args").cloned().unwrap_or(Value::Null);
+                let tasks = self.dispatch_action(ActionInvocation::with_args(action, args), now);
+                let _ = req.reply.send(Ok(json!({ "dispatched": action })));
+                tasks
+            }
+            "open" => {
+                let Some(raw) = req.params.get("uri").and_then(Value::as_str) else {
+                    let _ = req.reply.send(Err("missing params.uri".into()));
+                    return Vec::new();
+                };
+                let uri = if raw.contains("://") {
+                    Uri::parse(raw)
+                } else {
+                    Ok(Uri::file(raw))
+                };
+                let uri = match uri {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e));
+                        return Vec::new();
+                    }
+                };
+                let view = req
+                    .params
+                    .get("view")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let target = match req.params.get("target").and_then(Value::as_str) {
+                    Some("split_h") | Some("split") => OpenTarget::SplitHorizontal,
+                    Some("split_v") => OpenTarget::SplitVertical,
+                    _ => OpenTarget::SameWindow,
+                };
+                let tasks = self.open_uri_in_workspace(uri.clone(), view, target, None);
+                self.refresh_introspection();
+                let _ = req.reply.send(Ok(json!({ "opened": uri.to_string() })));
+                tasks
+            }
+            "reload" => {
+                let tasks = self.dispatch_action(ActionInvocation::new(universal::APP_RELOAD), now);
+                let _ = req.reply.send(Ok(json!({ "reload_started": self.reload_requested })));
+                tasks
+            }
+            other => {
+                let _ = req.reply.send(Err(format!("unknown IPC method: {other}")));
+                Vec::new()
+            }
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut dirty = false;
         for h in &mut self.hooks {
@@ -249,12 +549,10 @@ impl GlyphstApp {
         dirty
     }
 
-    /// Earliest next wakeup needed by any registered plugin hook (zero polling when idle!).
     pub fn next_wakeup(&self) -> Option<Instant> {
         self.hooks.iter().filter_map(|h| h.next_wakeup()).min()
     }
 
-    /// Main 5-rule keystroke dispatch pipeline (GPUI focus-bubbling + Protected Shell + Shared Edit).
     pub fn handle_key(&mut self, key: KeyStroke) -> Vec<TaskRequest> {
         self.handle_key_at(key, Instant::now())
     }
@@ -262,30 +560,29 @@ impl GlyphstApp {
     pub fn handle_key_at(&mut self, key: KeyStroke, now: Instant) -> Vec<TaskRequest> {
         self.status_message = None;
 
-        // 1. Active Shell Overlay (Command Palette, Buffer Switcher, Context Menu, Jobs, Key Inspector, Transient)
+        // 1. Active Shell Overlay (Vertico Minibuffer, Context Menu, Jobs, Key Inspector, Transient)
         if self.overlay.is_some() {
             return self.handle_overlay_key(key, now);
         }
 
         let focus_ctx = self.current_key_context();
 
-        // 2. Protected Shell Escape Hatches (Alt-h/j/k/l, Alt-q/v/s/b/z/[/]/x, F1, Ctrl-q)
-        //    Work identically in `modern`, `emacs`, `insert`, AND `normal` modes!
+        // 2. Protected Shell Escape Hatches (always active across modern/helix/emacs/normal)
         if let Some(action) = self.keymap.match_shell_protected(key, &focus_ctx) {
             self.clear_chord_state(now);
             return self.dispatch_action(action, now);
         }
 
-        // 3. Active Leader / Pending Chord Trie takes precedence before editor/single keys.
+        // 3. Active Leader / Pending Chord Trie
         if !self.keymap.pending_prefix().is_empty() {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc || (key.mods.ctrl && key.code == KeyCode::Char('g')) {
                 self.clear_chord_state(now);
                 return Vec::new();
             }
             return self.run_keymap_step(key, &focus_ctx, now);
         }
 
-        // 4. Focused Shared `glyphst-edit` target (rename prompt, filter bar, or code editor).
+        // 4. Focused Shared `glyphst-edit` target (inline prompt or multi-line editor)
         let edit_outcome = self
             .workspace
             .as_mut()
@@ -337,9 +634,7 @@ impl GlyphstApp {
                     self.refresh_introspection();
                     return tasks;
                 }
-                EditRouteOutcome::Unhandled => {
-                    // Bubble cleanly outward to Context-Scored Keymap!
-                }
+                EditRouteOutcome::Unhandled => {}
             }
         }
 
@@ -368,7 +663,6 @@ impl GlyphstApp {
     pub fn dispatch_action(&mut self, inv: ActionInvocation, now: Instant) -> Vec<TaskRequest> {
         let mut all_tasks = Vec::new();
 
-        // Focus-tree bubble step 1: active Buffer handles it first
         let mut handled = false;
         let mut collected = Vec::new();
         if let Some(ws) = self.workspace.as_mut()
@@ -392,7 +686,6 @@ impl GlyphstApp {
             return all_tasks;
         }
 
-        // Focus-tree bubble step 2: Workspace Shell handles window/buffer/job/chrome/theme actions
         all_tasks.extend(self.handle_shell_action(inv, now));
         self.refresh_introspection();
         all_tasks
@@ -400,139 +693,226 @@ impl GlyphstApp {
 
     pub fn render_snapshot(&self, width: u16, height: u16) -> WorkspaceRenderSnapshot {
         let mut window_renders = HashMap::new();
-        let (layout, active_window, zoomed, mode_label, mode_token, active_uri, buffer_count) =
-            if let Some(ws) = &self.workspace {
-                let eff_layout = ws.effective_layout();
-                let mut visible_wins = Vec::new();
-                eff_layout.collect_leaves(&mut visible_wins);
+        let (
+            layout,
+            active_window,
+            zoomed,
+            mode_label,
+            mode_token,
+            active_uri,
+            active_title,
+            active_dirty,
+            active_history_depth,
+            status_right,
+            buffer_count,
+            inline_prompt,
+        ) = if let Some(ws) = &self.workspace {
+            let eff_layout = ws.effective_layout();
+            let mut visible_wins = Vec::new();
+            eff_layout.collect_leaves(&mut visible_wins);
 
-                for wid in visible_wins {
-                    if let Some(win) = ws.windows.get(&wid)
-                        && let Some(view) = ws.buffers.get(&win.active_buffer)
-                    {
-                        let focused = wid == ws.active_window;
-                        let rctx = RenderCtx {
+            for wid in visible_wins {
+                if let Some(win) = ws.windows.get(&wid)
+                    && let Some(view) = ws.buffers.get(&win.active_buffer)
+                {
+                    let focused = wid == ws.active_window && self.overlay.is_none();
+                    let rctx = RenderCtx {
+                        window_id: wid,
+                        buffer_id: win.active_buffer,
+                        focused,
+                        viewport_width: width,
+                        viewport_height: height,
+                        terminal_caps: self.terminal_caps.clone(),
+                        chrome: self.chrome.clone(),
+                    };
+                    let (ml, mt) = view.mode_badge();
+                    window_renders.insert(
+                        wid,
+                        WindowRenderSnapshot {
                             window_id: wid,
                             buffer_id: win.active_buffer,
-                            focused,
-                            viewport_width: width,
-                            viewport_height: height,
-                            terminal_caps: self.terminal_caps.clone(),
-                            chrome: self.chrome.clone(),
-                        };
-                        let (ml, mt) = view.mode_badge();
-                        window_renders.insert(
-                            wid,
-                            WindowRenderSnapshot {
-                                window_id: wid,
-                                buffer_id: win.active_buffer,
-                                title: view.title(),
-                                uri: view.uri().to_string(),
-                                focused,
-                                dirty: view.is_dirty(),
-                                history_depth: win.back_stack.len(),
-                                mode_label: ml,
-                                mode_token: mt,
-                                status_right: view.pane_status_right(),
-                                ui: view.render(&rctx),
-                            },
-                        );
-                    }
-                }
-                let (ml, mt, uri) = ws
-                    .active_view()
-                    .map(|v| {
-                        let (m, t) = v.mode_badge();
-                        (m, t, v.uri().to_string())
-                    })
-                    .unwrap_or_else(|| ("IDLE".into(), ThemeToken::ModeNormal, String::new()));
-                (
-                    eff_layout,
-                    ws.active_window,
-                    ws.zoomed_window.is_some(),
-                    ml,
-                    mt,
-                    uri,
-                    ws.buffers.len(),
-                )
-            } else {
-                (
-                    SplitNode::Leaf(WindowId(0)),
-                    WindowId(0),
-                    false,
-                    "BOOT".into(),
-                    ThemeToken::ModeNormal,
-                    String::new(),
-                    0,
-                )
-            };
-
-        let overlay = self.overlay.as_ref().map(|ov| match ov {
-            ActiveOverlay::CommandPalette(cp) => {
-                let items = cp
-                    .filtered()
-                    .into_iter()
-                    .map(|m| (m.id.0.clone(), m.description.clone(), m.category.clone()))
-                    .collect();
-                OverlayRenderData::CommandPalette {
-                    editor: cp.input.to_render_data(true, Vec::new()),
-                    items,
-                    selected: cp.selected,
+                            title: view.title(),
+                            uri: view.uri().to_string(),
+                            focused: wid == ws.active_window,
+                            dirty: view.is_dirty(),
+                            history_depth: win.back_stack.len(),
+                            mode_label: ml,
+                            mode_token: mt,
+                            status_right: view.pane_status_right(),
+                            ui: view.render(&rctx),
+                        },
+                    );
                 }
             }
-            ActiveOverlay::BufferSwitcher(bs) => {
-                let buffers = bs.filtered().into_iter().cloned().collect();
-                OverlayRenderData::BufferSwitcher {
-                    editor: bs.input.to_render_data(true, Vec::new()),
-                    buffers,
-                    selected: bs.selected,
-                }
-            }
-            ActiveOverlay::ContextMenu(cm) => OverlayRenderData::ContextMenu {
-                spec: cm.spec.clone(),
-                selected: cm.selected,
-            },
-            ActiveOverlay::JobManager(jm) => OverlayRenderData::JobManager {
-                jobs: self.jobs.list(),
-                selected: jm.selected,
-            },
-            ActiveOverlay::KeyInspector(ki) => OverlayRenderData::KeyInspector {
-                context_summary: ki.context_summary.clone(),
-                rows: ki
-                    .bindings
-                    .iter()
-                    .map(|b| {
-                        (
-                            b.chord.to_string(),
-                            b.action.id.0.clone(),
-                            b.source.clone(),
-                            b.context.clone(),
-                        )
-                    })
-                    .collect(),
-                scroll: ki.scroll,
-            },
-            ActiveOverlay::Transient(spec) => OverlayRenderData::Transient(spec.clone()),
-        });
+            let hist_depth = ws
+                .windows
+                .get(&ws.active_window)
+                .map(|w| w.back_stack.len())
+                .unwrap_or(0);
+            let inline = ws
+                .active_view()
+                .and_then(|v| v.inline_minibuffer_render(self.overlay.is_none()));
+            let (ml, mt, uri, title, dirty, right) = ws
+                .active_view()
+                .map(|v| {
+                    let (m, t) = v.mode_badge();
+                    (
+                        m,
+                        t,
+                        v.uri().to_string(),
+                        v.title(),
+                        v.is_dirty(),
+                        v.pane_status_right(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        "IDLE".into(),
+                        ThemeToken::ModeNormal,
+                        String::new(),
+                        String::new(),
+                        false,
+                        None,
+                    )
+                });
+            (
+                eff_layout,
+                ws.active_window,
+                ws.zoomed_window.is_some(),
+                ml,
+                mt,
+                uri,
+                title,
+                dirty,
+                hist_depth,
+                right,
+                ws.buffers.len(),
+                inline,
+            )
+        } else {
+            (
+                SplitNode::Leaf(WindowId(0)),
+                WindowId(0),
+                false,
+                "BOOT".into(),
+                ThemeToken::ModeNormal,
+                String::new(),
+                String::new(),
+                false,
+                0,
+                None,
+                0,
+                None,
+            )
+        };
 
-        // Plugin-contributed full-width dock overlays (e.g., decoupled `WhichKeyPlugin`!)
-        let dock_overlays: Vec<DockOverlay> = self
-            .hooks
-            .iter()
-            .filter_map(|h| h.dock_overlay(width))
-            .collect();
-
-        let pending_hud = if !self.keymap.pending_prefix().is_empty() {
+        let pending_chord = if !self.keymap.pending_prefix().is_empty() {
             let s: Vec<String> = self
                 .keymap
                 .pending_prefix()
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            Some(format!("chord: {}", s.join(" ")))
+            Some(format!("{}-", s.join(" ")))
         } else {
             None
         };
+
+        // Split ActiveOverlay cleanly: CommandPalette & BufferSwitcher live in bottom Vertico Minibuffer!
+        let mut modal_overlay = None;
+        let minibuffer = match self.overlay.as_ref() {
+            Some(ActiveOverlay::CommandPalette(cp)) => {
+                let filtered = cp.filtered();
+                let total = filtered.len();
+                let rows = filtered
+                    .into_iter()
+                    .map(|m| VerticoRow {
+                        primary: m.id.0.clone(),
+                        tag: m.category.clone(),
+                        detail: m.description.clone(),
+                        active_mark: false,
+                    })
+                    .collect();
+                MinibufferRenderData::Vertico {
+                    title: "Command".into(),
+                    editor: cp.input.to_render_data(true, Vec::new()),
+                    rows,
+                    selected: cp.selected,
+                    total_count: total,
+                }
+            }
+            Some(ActiveOverlay::BufferSwitcher(bs)) => {
+                let filtered = bs.filtered();
+                let total = filtered.len();
+                let rows = filtered
+                    .into_iter()
+                    .map(|b| {
+                        let dirty = if b.dirty { " ●" } else { "" };
+                        VerticoRow {
+                            primary: format!("{}{dirty}", b.title),
+                            tag: b.view_type.clone(),
+                            detail: b.uri.to_string(),
+                            active_mark: b.active_in_focused_window,
+                        }
+                    })
+                    .collect();
+                MinibufferRenderData::Vertico {
+                    title: "Buffers".into(),
+                    editor: bs.input.to_render_data(true, Vec::new()),
+                    rows,
+                    selected: bs.selected,
+                    total_count: total,
+                }
+            }
+            other => {
+                if let Some(ov) = other {
+                    modal_overlay = Some(match ov {
+                        ActiveOverlay::ContextMenu(cm) => OverlayRenderData::ContextMenu {
+                            spec: cm.spec.clone(),
+                            selected: cm.selected,
+                        },
+                        ActiveOverlay::JobManager(jm) => OverlayRenderData::JobManager {
+                            jobs: self.jobs.list(),
+                            selected: jm.selected,
+                        },
+                        ActiveOverlay::KeyInspector(ki) => OverlayRenderData::KeyInspector {
+                            context_summary: ki.context_summary.clone(),
+                            rows: ki
+                                .bindings
+                                .iter()
+                                .map(|b| {
+                                    (
+                                        b.chord.to_string(),
+                                        b.action.id.0.clone(),
+                                        b.source.clone(),
+                                        b.context.clone(),
+                                    )
+                                })
+                                .collect(),
+                            scroll: ki.scroll,
+                        },
+                        ActiveOverlay::Transient(spec) => OverlayRenderData::Transient(spec.clone()),
+                        ActiveOverlay::CommandPalette(_) | ActiveOverlay::BufferSwitcher(_) => {
+                            unreachable!()
+                        }
+                    });
+                }
+                if let Some(ed) = inline_prompt {
+                    MinibufferRenderData::InlinePrompt(ed)
+                } else {
+                    MinibufferRenderData::Echo {
+                        message: self.status_message.clone(),
+                        pending_chord,
+                    }
+                }
+            }
+        };
+
+        let dock_overlays: Vec<DockOverlay> = self
+            .hooks
+            .iter()
+            .filter_map(|h| h.dock_overlay(width))
+            .collect();
 
         WorkspaceRenderSnapshot {
             layout,
@@ -545,27 +925,30 @@ impl GlyphstApp {
                 edit_scheme: self.edit_scheme_id.clone(),
                 theme_name: self.active_theme().name.clone(),
                 active_uri,
+                active_title,
+                active_dirty,
+                active_history_depth,
+                status_right,
                 buffer_count,
                 active_jobs: self.jobs.active_count(),
                 zoomed,
-                pending_hud,
-                message: self.status_message.clone(),
                 conflict_count: self.keymap.detect_conflicts().len(),
             },
+            minibuffer,
             dock_overlays,
-            overlay,
+            overlay: modal_overlay,
             chrome: self.chrome.clone(),
             terminal_caps: self.terminal_caps.clone(),
             theme: self.active_theme().clone(),
         }
     }
 
-    /// Execute background VFS and custom futures on Tokio, tracking mutating & custom jobs in `JobManager`.
     pub fn spawn_tasks(&self, tasks: Vec<TaskRequest>, tx: &UnboundedSender<(BufferId, ViewMessage)>) {
         for task in tasks {
             let router = self.vfs.clone();
             let jobs = self.jobs.clone();
             let tx = tx.clone();
+            let ev_tx = self.ipc_event_tx.clone();
             tokio::spawn(async move {
                 match task {
                     TaskRequest::ListDir {
@@ -625,22 +1008,24 @@ impl GlyphstApp {
                         uri,
                         data,
                     } => {
-                        let (job_id, _, _) = jobs.create_job(
+                        let (job_id, _, rec) = jobs.create_job(
                             format!("Save {}", uri.file_name().unwrap_or(uri.path())),
                             "fs",
                             false,
                         );
+                        if let Some(ref e) = ev_tx {
+                            let _ = e.send(format_ipc_event("job_started", json!(rec)));
+                        }
                         let res = match router.provider_for(&uri) {
                             Ok(p) => p.write(&uri, &data).await.map_err(|e| e.to_string()),
                             Err(e) => Err(e.to_string()),
                         };
-                        match &res {
-                            Ok(()) => {
-                                jobs.complete(job_id, format!("Saved {} bytes", data.len()));
-                            }
-                            Err(e) => {
-                                jobs.fail(job_id, e.clone());
-                            }
+                        let finished = match &res {
+                            Ok(()) => jobs.complete(job_id, format!("Saved {} bytes", data.len())),
+                            Err(e) => jobs.fail(job_id, e.clone()),
+                        };
+                        if let (Some(e), Some(r)) = (&ev_tx, finished) {
+                            let _ = e.send(format_ipc_event("job_finished", json!(r)));
                         }
                         let _ = tx.send((
                             buffer_id,
@@ -833,6 +1218,39 @@ impl GlyphstApp {
 
     // ---- Internal helpers ----
 
+    fn emit_ipc(&self, name: &str, data: Value) {
+        if let Some(ref tx) = self.ipc_event_tx {
+            let _ = tx.send(format_ipc_event(name, data));
+        }
+    }
+
+    fn emit_active_focus_ipc(&self) {
+        if let Some(ws) = &self.workspace
+            && let Some(bid) = ws.active_buffer_id()
+            && let Some(view) = ws.buffers.get(&bid)
+        {
+            self.emit_ipc(
+                "window_focused",
+                json!({
+                    "window_id": ws.active_window.0,
+                    "buffer_id": bid.0,
+                    "view_type": view.view_type(),
+                    "uri": view.uri().to_string(),
+                }),
+            );
+        }
+    }
+
+    fn open_scratch_buffer(
+        &mut self,
+        name: &str,
+        content: String,
+        target: OpenTarget,
+    ) -> Vec<TaskRequest> {
+        let uri = self.scratch_fs.put(name, content.into_bytes());
+        self.open_uri_in_workspace_force_new(uri, Some("pager".into()), target, None)
+    }
+
     fn notify_hooks(&mut self, event: &AppEvent, now: Instant) {
         for h in &mut self.hooks {
             h.on_event(event, now);
@@ -880,113 +1298,143 @@ impl GlyphstApp {
             ClearFinishedJobs,
         }
 
+        let is_next = (key.mods.ctrl && key.code == KeyCode::Char('n'))
+            || key.code == KeyCode::Down
+            || key.code == KeyCode::Tab;
+        let is_prev = (key.mods.ctrl && key.code == KeyCode::Char('p'))
+            || key.code == KeyCode::Up
+            || key.code == KeyCode::BackTab;
+        let is_page_down =
+            key.code == KeyCode::PageDown || (key.mods.ctrl && key.code == KeyCode::Char('v'));
+        let is_page_up =
+            key.code == KeyCode::PageUp || (key.mods.alt && key.code == KeyCode::Char('v'));
+        let is_cancel = key.code == KeyCode::Esc || (key.mods.ctrl && key.code == KeyCode::Char('g'));
+
         let mut next = OverlayAction::None;
         if let Some(ov) = self.overlay.as_mut() {
             match ov {
-                ActiveOverlay::CommandPalette(cp) => match key.code {
-                    KeyCode::Up => cp.move_selection(-1),
-                    KeyCode::Down | KeyCode::Tab => cp.move_selection(1),
-                    _ => match cp.input.handle_key(key) {
-                        EditRouteOutcome::Consumed => cp.selected = 0,
-                        EditRouteOutcome::Cancelled => next = OverlayAction::Close,
-                        EditRouteOutcome::Submitted(raw) => {
-                            let trimmed = raw.trim();
-                            if let Some(rest) = trimmed.strip_prefix("open ") {
-                                next = OverlayAction::OpenUriStr(rest.trim().to_string());
-                            } else if let Some(item) = cp.filtered().get(cp.selected) {
-                                next = OverlayAction::Dispatch(ActionInvocation::new(item.id.clone()));
-                            } else if !trimmed.is_empty() {
-                                next = OverlayAction::Dispatch(ActionInvocation::new(trimmed));
-                            } else {
-                                next = OverlayAction::Close;
+                ActiveOverlay::CommandPalette(cp) => {
+                    if is_next {
+                        cp.move_selection(1);
+                    } else if is_prev {
+                        cp.move_selection(-1);
+                    } else if is_page_down {
+                        cp.move_selection(5);
+                    } else if is_page_up {
+                        cp.move_selection(-5);
+                    } else {
+                        match cp.input.handle_key(key) {
+                            EditRouteOutcome::Consumed => cp.selected = 0,
+                            EditRouteOutcome::Cancelled => next = OverlayAction::Close,
+                            EditRouteOutcome::Submitted(raw) => {
+                                let trimmed = raw.trim();
+                                if let Some(rest) = trimmed.strip_prefix("open ") {
+                                    next = OverlayAction::OpenUriStr(rest.trim().to_string());
+                                } else if let Some(item) = cp.filtered().get(cp.selected) {
+                                    next = OverlayAction::Dispatch(ActionInvocation::new(
+                                        item.id.clone(),
+                                    ));
+                                } else if !trimmed.is_empty() {
+                                    next = OverlayAction::Dispatch(ActionInvocation::new(trimmed));
+                                } else {
+                                    next = OverlayAction::Close;
+                                }
+                            }
+                            EditRouteOutcome::Unhandled => {
+                                if is_cancel {
+                                    next = OverlayAction::Close;
+                                }
                             }
                         }
-                        EditRouteOutcome::Unhandled => {
-                            if key.code == KeyCode::Esc {
-                                next = OverlayAction::Close;
-                            }
-                        }
-                    },
-                },
+                    }
+                }
                 ActiveOverlay::BufferSwitcher(bs) => {
                     if key.mods.ctrl && key.code == KeyCode::Char('k') {
                         if let Some(bid) = bs.selected_buffer_id() {
                             next = OverlayAction::KillBuffer(bid);
                         }
+                    } else if is_next {
+                        bs.move_selection(1);
+                    } else if is_prev {
+                        bs.move_selection(-1);
+                    } else if is_page_down {
+                        bs.move_selection(5);
+                    } else if is_page_up {
+                        bs.move_selection(-5);
                     } else {
-                        match key.code {
-                            KeyCode::Up => bs.move_selection(-1),
-                            KeyCode::Down | KeyCode::Tab => bs.move_selection(1),
-                            _ => match bs.input.handle_key(key) {
-                                EditRouteOutcome::Consumed => bs.selected = 0,
-                                EditRouteOutcome::Cancelled => next = OverlayAction::Close,
-                                EditRouteOutcome::Submitted(_) => {
-                                    if let Some(bid) = bs.selected_buffer_id() {
-                                        next = OverlayAction::SwitchBuffer(bid);
-                                    } else {
-                                        next = OverlayAction::Close;
-                                    }
+                        match bs.input.handle_key(key) {
+                            EditRouteOutcome::Consumed => bs.selected = 0,
+                            EditRouteOutcome::Cancelled => next = OverlayAction::Close,
+                            EditRouteOutcome::Submitted(_) => {
+                                if let Some(bid) = bs.selected_buffer_id() {
+                                    next = OverlayAction::SwitchBuffer(bid);
+                                } else {
+                                    next = OverlayAction::Close;
                                 }
-                                EditRouteOutcome::Unhandled => {
-                                    if key.code == KeyCode::Esc {
-                                        next = OverlayAction::Close;
-                                    }
+                            }
+                            EditRouteOutcome::Unhandled => {
+                                if is_cancel {
+                                    next = OverlayAction::Close;
                                 }
-                            },
+                            }
                         }
                     }
                 }
-                ActiveOverlay::ContextMenu(cm) => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => next = OverlayAction::Close,
-                    KeyCode::Down | KeyCode::Char('j') => cm.move_selection(1),
-                    KeyCode::Up | KeyCode::Char('k') => cm.move_selection(-1),
-                    KeyCode::Enter => {
+                ActiveOverlay::ContextMenu(cm) => {
+                    if is_cancel || (key.mods.is_empty() && key.code == KeyCode::Char('q')) {
+                        next = OverlayAction::Close;
+                    } else if is_next || (key.mods.is_empty() && key.code == KeyCode::Char('j')) {
+                        cm.move_selection(1);
+                    } else if is_prev || (key.mods.is_empty() && key.code == KeyCode::Char('k')) {
+                        cm.move_selection(-1);
+                    } else if key.code == KeyCode::Enter
+                        || (key.mods.ctrl && key.code == KeyCode::Char('j'))
+                    {
                         if let Some(item) = cm.spec.items.get(cm.selected) {
                             next = OverlayAction::Dispatch(item.action.clone());
                         } else {
                             next = OverlayAction::Close;
                         }
-                    }
-                    KeyCode::Char(c) if key.mods.is_empty() => {
-                        if let Some(item) = cm.spec.items.iter().find(|i| i.key_hint == Some(c)) {
-                            next = OverlayAction::Dispatch(item.action.clone());
-                        }
-                    }
-                    _ => {}
-                },
-                ActiveOverlay::JobManager(jm) => {
-                    let count = self.jobs.list().len();
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => next = OverlayAction::Close,
-                        KeyCode::Down | KeyCode::Char('j') if count > 0 => {
-                            jm.selected = (jm.selected + 1) % count;
-                        }
-                        KeyCode::Up | KeyCode::Char('k') if count > 0 => {
-                            jm.selected = (jm.selected + count - 1) % count;
-                        }
-                        KeyCode::Char('c') | KeyCode::Char('x') => {
-                            next = OverlayAction::CancelJob(jm.selected);
-                        }
-                        KeyCode::Char('C') => {
-                            next = OverlayAction::ClearFinishedJobs;
-                        }
-                        _ => {}
+                    } else if let KeyCode::Char(c) = key.code
+                        && key.mods.is_empty()
+                        && let Some(item) = cm.spec.items.iter().find(|i| i.key_hint == Some(c))
+                    {
+                        next = OverlayAction::Dispatch(item.action.clone());
                     }
                 }
-                ActiveOverlay::KeyInspector(ki) => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                ActiveOverlay::JobManager(jm) => {
+                    let count = self.jobs.list().len();
+                    if is_cancel || (key.mods.is_empty() && key.code == KeyCode::Char('q')) {
                         next = OverlayAction::Close;
+                    } else if (is_next || (key.mods.is_empty() && key.code == KeyCode::Char('j')))
+                        && count > 0
+                    {
+                        jm.selected = (jm.selected + 1) % count;
+                    } else if (is_prev || (key.mods.is_empty() && key.code == KeyCode::Char('k')))
+                        && count > 0
+                    {
+                        jm.selected = (jm.selected + count - 1) % count;
+                    } else if key.mods.is_empty()
+                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('x'))
+                    {
+                        next = OverlayAction::CancelJob(jm.selected);
+                    } else if key.mods.is_empty() && key.code == KeyCode::Char('C') {
+                        next = OverlayAction::ClearFinishedJobs;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                }
+                ActiveOverlay::KeyInspector(ki) => {
+                    if is_cancel
+                        || matches!(key.code, KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1))
+                    {
+                        next = OverlayAction::Close;
+                    } else if is_next || (key.mods.is_empty() && key.code == KeyCode::Char('j')) {
                         ki.scroll = (ki.scroll + 1).min(ki.bindings.len().saturating_sub(1));
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    } else if is_prev || (key.mods.is_empty() && key.code == KeyCode::Char('k')) {
                         ki.scroll = ki.scroll.saturating_sub(1);
                     }
-                    _ => {}
-                },
+                }
                 ActiveOverlay::Transient(spec) => {
-                    if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
+                    if is_cancel || key.code == KeyCode::Char('q') {
                         next = OverlayAction::Close;
                     } else if let KeyCode::Char(c) = key.code {
                         let s = c.to_string();
@@ -1027,7 +1475,7 @@ impl GlyphstApp {
                     Ok(Uri::file(raw))
                 };
                 match uri {
-                    Ok(u) => self.open_uri_in_workspace(u, None, OpenTarget::SameWindow),
+                    Ok(u) => self.open_uri_in_workspace(u, None, OpenTarget::SameWindow, None),
                     Err(e) => {
                         self.status_message = Some((e, true));
                         Vec::new()
@@ -1039,6 +1487,7 @@ impl GlyphstApp {
                 if let Some(ws) = self.workspace.as_mut() {
                     ws.show_buffer_in_active(bid);
                 }
+                self.emit_active_focus_ipc();
                 self.refresh_introspection();
                 Vec::new()
             }
@@ -1063,7 +1512,10 @@ impl GlyphstApp {
                     if self.jobs.cancel(job.id) {
                         self.status_message = Some((format!("Cancelled job #{}", job.id.0), false));
                     } else {
-                        self.status_message = Some(("Job is not cancellable or already finished".into(), false));
+                        self.status_message = Some((
+                            "Job is not cancellable or already finished".into(),
+                            false,
+                        ));
                     }
                 }
                 self.refresh_introspection();
@@ -1084,6 +1536,20 @@ impl GlyphstApp {
         match inv.id.as_str() {
             universal::APP_QUIT => {
                 self.should_quit = true;
+                Vec::new()
+            }
+            universal::APP_RELOAD => {
+                if self.reload_config.is_some() {
+                    self.reload_requested = true;
+                    self.status_message =
+                        Some(("Recompiling glyphst-files in background...".into(), false));
+                    self.emit_ipc("reload_started", json!({}));
+                } else {
+                    self.status_message = Some((
+                        "ReloadConfig not configured in main.rs".into(),
+                        true,
+                    ));
+                }
                 Vec::new()
             }
             universal::CMD_PALETTE => {
@@ -1119,18 +1585,24 @@ impl GlyphstApp {
                 Vec::new()
             }
             universal::BUFFER_PREV => {
-                if let Some(ws) = self.workspace.as_mut()
-                    && !ws.pop_buffer_in_active()
-                {
-                    self.status_message = Some(("No previous buffer in this window".into(), false));
+                if let Some(ws) = self.workspace.as_mut() {
+                    if ws.pop_buffer_in_active() {
+                        self.emit_active_focus_ipc();
+                    } else {
+                        self.status_message =
+                            Some(("No previous buffer in this window".into(), false));
+                    }
                 }
                 Vec::new()
             }
             universal::BUFFER_NEXT => {
-                if let Some(ws) = self.workspace.as_mut()
-                    && !ws.forward_buffer_in_active()
-                {
-                    self.status_message = Some(("No forward buffer in this window".into(), false));
+                if let Some(ws) = self.workspace.as_mut() {
+                    if ws.forward_buffer_in_active() {
+                        self.emit_active_focus_ipc();
+                    } else {
+                        self.status_message =
+                            Some(("No forward buffer in this window".into(), false));
+                    }
                 }
                 Vec::new()
             }
@@ -1142,6 +1614,7 @@ impl GlyphstApp {
                         self.status_message = Some((e, true));
                     } else {
                         self.status_message = Some(("Killed buffer".into(), false));
+                        self.emit_active_focus_ipc();
                     }
                 }
                 Vec::new()
@@ -1153,10 +1626,12 @@ impl GlyphstApp {
             universal::PANE_SPLIT_H => self.split_active_window(Axis::Horizontal),
             universal::PANE_SPLIT_V => self.split_active_window(Axis::Vertical),
             universal::PANE_CLOSE => {
-                if let Some(ws) = self.workspace.as_mut()
-                    && !ws.close_active_window()
-                {
-                    self.status_message = Some(("Cannot close the last window".into(), false));
+                if let Some(ws) = self.workspace.as_mut() {
+                    if ws.close_active_window() {
+                        self.emit_active_focus_ipc();
+                    } else {
+                        self.status_message = Some(("Cannot close the last window".into(), false));
+                    }
                 }
                 Vec::new()
             }
@@ -1184,46 +1659,43 @@ impl GlyphstApp {
                 Vec::new()
             }
             universal::PANE_FOCUS_LEFT => {
-                if let Some(ws) = self.workspace.as_mut() {
-                    ws.focus_direction(-1, 0);
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.focus_direction(-1, 0)
+                {
+                    self.emit_active_focus_ipc();
                 }
                 Vec::new()
             }
             universal::PANE_FOCUS_RIGHT => {
-                if let Some(ws) = self.workspace.as_mut() {
-                    ws.focus_direction(1, 0);
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.focus_direction(1, 0)
+                {
+                    self.emit_active_focus_ipc();
                 }
                 Vec::new()
             }
             universal::PANE_FOCUS_UP => {
-                if let Some(ws) = self.workspace.as_mut() {
-                    ws.focus_direction(0, -1);
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.focus_direction(0, -1)
+                {
+                    self.emit_active_focus_ipc();
                 }
                 Vec::new()
             }
             universal::PANE_FOCUS_DOWN => {
-                if let Some(ws) = self.workspace.as_mut() {
-                    ws.focus_direction(0, 1);
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.focus_direction(0, 1)
+                {
+                    self.emit_active_focus_ipc();
                 }
-                Vec::new()
-            }
-            universal::CHROME_TOGGLE_GLOBAL_STATUS => {
-                self.chrome.show_global_status_bar = !self.chrome.show_global_status_bar;
-                Vec::new()
-            }
-            universal::CHROME_TOGGLE_PANE_BORDERS => {
-                self.chrome.show_window_borders = !self.chrome.show_window_borders;
-                Vec::new()
-            }
-            universal::CHROME_TOGGLE_PANE_MODE_LINE => {
-                self.chrome.show_window_mode_line = !self.chrome.show_window_mode_line;
                 Vec::new()
             }
             universal::THEME_CYCLE => {
                 if !self.themes.is_empty() {
                     self.active_theme_idx = (self.active_theme_idx + 1) % self.themes.len();
-                    self.status_message =
-                        Some((format!("Theme: {}", self.active_theme().name), false));
+                    let name = self.active_theme().name.clone();
+                    self.status_message = Some((format!("Theme: {name}"), false));
+                    self.emit_ipc("theme_changed", json!({ "theme": name }));
                 }
                 Vec::new()
             }
@@ -1240,6 +1712,7 @@ impl GlyphstApp {
                 Uri::state("/"),
                 Some("miller".into()),
                 OpenTarget::SameWindow,
+                None,
             ),
             other if other.starts_with("edit.switch_scheme:") => {
                 let target = other.trim_start_matches("edit.switch_scheme:").to_string();
@@ -1255,7 +1728,8 @@ impl GlyphstApp {
             return Vec::new();
         }
         self.edit_scheme_id = scheme_id.clone();
-        self.status_message = Some((format!("Edit scheme switched to: {scheme_id}"), false));
+        self.status_message = Some((format!("Edit scheme: {scheme_id}"), false));
+        self.emit_ipc("edit_scheme_changed", json!({ "scheme": scheme_id }));
         let event = AppEvent::EditSchemeChanged {
             scheme_id: scheme_id.clone(),
         };
@@ -1293,15 +1767,15 @@ impl GlyphstApp {
             Axis::Horizontal => OpenTarget::SplitHorizontal,
             Axis::Vertical => OpenTarget::SplitVertical,
         };
-        self.open_uri_in_workspace_force_new(uri, Some(vtype), target)
+        self.open_uri_in_workspace_force_new(uri, Some(vtype), target, None)
     }
 
-    /// Open a URI using Emacs buffer reuse: if an identical live buffer exists, reuse it!
     fn open_uri_in_workspace(
         &mut self,
         uri: Uri,
         preferred_view: Option<String>,
         target: OpenTarget,
+        line: Option<usize>,
     ) -> Vec<TaskRequest> {
         if let Some(existing_bid) = self
             .workspace
@@ -1309,6 +1783,11 @@ impl GlyphstApp {
             .and_then(|w| w.find_buffer_by_uri(&uri, preferred_view.as_deref()))
         {
             if let Some(ws) = self.workspace.as_mut() {
+                if let Some(l) = line
+                    && let Some(v) = ws.buffers.get_mut(&existing_bid)
+                {
+                    v.jump_to_line(l);
+                }
                 match target {
                     OpenTarget::SameWindow => {
                         ws.show_buffer_in_active(existing_bid);
@@ -1321,9 +1800,10 @@ impl GlyphstApp {
                     }
                 }
             }
+            self.emit_active_focus_ipc();
             return Vec::new();
         }
-        self.open_uri_in_workspace_force_new(uri, preferred_view, target)
+        self.open_uri_in_workspace_force_new(uri, preferred_view, target, line)
     }
 
     fn open_uri_in_workspace_force_new(
@@ -1331,11 +1811,13 @@ impl GlyphstApp {
         uri: Uri,
         preferred_view: Option<String>,
         target: OpenTarget,
+        line: Option<usize>,
     ) -> Vec<TaskRequest> {
         let is_dir_hint = uri
             .as_file_path()
             .map(|p| p.is_dir())
-            .or_else(|| (uri.scheme() == "state" && uri.path() == "/").then_some(true));
+            .or_else(|| (uri.scheme() == "state" && uri.path() == "/").then_some(true))
+            .or_else(|| (uri.scheme() == "scratch").then_some(false));
         let focus_id = self.alloc_focus_id();
         let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) else {
             return Vec::new();
@@ -1345,9 +1827,12 @@ impl GlyphstApp {
             self.edit_scheme_id.clone(),
             self.terminal_caps.clone(),
         );
-        if let Some(view) =
+        if let Some(mut view) =
             self.instantiate_view(uri, is_dir_hint, preferred_view.as_deref(), focus_id, &mut ctx)
         {
+            if let Some(l) = line {
+                view.jump_to_line(l);
+            }
             if let Some(ws) = self.workspace.as_mut() {
                 ws.register_buffer(new_bid, view);
                 match target {
@@ -1362,6 +1847,7 @@ impl GlyphstApp {
                     }
                 }
             }
+            self.emit_active_focus_ipc();
             return self.process_view_commands(ctx.into_commands());
         }
         Vec::new()
@@ -1375,17 +1861,31 @@ impl GlyphstApp {
                     uri,
                     preferred_view,
                     target,
+                    line,
                 } => {
-                    tasks.extend(self.open_uri_in_workspace(uri, preferred_view, target));
+                    tasks.extend(self.open_uri_in_workspace(uri, preferred_view, target, line));
+                }
+                ViewCommand::OpenScratchBuffer {
+                    title,
+                    content,
+                    target,
+                    ..
+                } => {
+                    tasks.extend(self.open_scratch_buffer(&title, content, target));
                 }
                 ViewCommand::PopBuffer => {
-                    if let Some(ws) = self.workspace.as_mut() {
-                        ws.pop_buffer_in_active();
+                    if let Some(ws) = self.workspace.as_mut()
+                        && ws.pop_buffer_in_active()
+                    {
+                        self.emit_active_focus_ipc();
                     }
                 }
                 ViewCommand::SetStatus(msg) => self.status_message = Some((msg, false)),
                 ViewCommand::SetError(msg) => self.status_message = Some((msg, true)),
                 ViewCommand::EmitEvent(ev) => {
+                    if let AppEvent::BufferSaved { ref uri } = ev {
+                        self.emit_ipc("buffer_saved", json!({ "uri": uri.to_string() }));
+                    }
                     self.notify_hooks(&ev, Instant::now());
                     let mut collected = Vec::new();
                     if let Some(ws) = self.workspace.as_mut() {
@@ -1518,7 +2018,10 @@ impl GlyphstApp {
                         JobStatus::Failed { error } => format!("FAILED ({error})"),
                         JobStatus::Cancelled => "CANCELLED".to_string(),
                     };
-                    format!("job#{:<3}  [{:<6}]  {:<32}  {}", j.id.0, j.category, j.title, st)
+                    format!(
+                        "job#{:<3}  [{:<6}]  {:<32}  {}",
+                        j.id.0, j.category, j.title, st
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1544,9 +2047,11 @@ impl GlyphstApp {
             .join("\n");
         guard.plugins = self.plugin_ids.join("\n");
         guard.theme = format!(
-            "active_theme = {}\nedit_scheme = {}\nnerd_icons = {}\nterm = {}",
+            "active_theme = {}\nedit_scheme = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
             self.active_theme().name,
             self.edit_scheme_id,
+            self.chrome.modeline,
+            self.chrome.borders,
             self.terminal_caps.nerd_icons,
             self.terminal_caps.term_program
         );
@@ -1575,7 +2080,8 @@ impl GlyphstApp {
     fn register_core_actions_and_bindings(&mut self) {
         let core_actions = [
             (universal::APP_QUIT, "Quit glyphst-files", "shell"),
-            (universal::CMD_PALETTE, "Open Command Palette", "shell"),
+            (universal::APP_RELOAD, "Recompile & XMonad --resume hot-reload", "shell"),
+            (universal::CMD_PALETTE, "Open Minibuffer Command Palette (M-x)", "shell"),
             (universal::HELP_WHICH_KEY, "Inspect active keybindings for current focus", "shell"),
             (universal::CONTEXT_MENU_OPEN, "Open context menu for hovered item", "menu"),
             (universal::BUFFER_SWITCH, "Switch buffer in active window (Emacs)", "buffer"),
@@ -1592,9 +2098,6 @@ impl GlyphstApp {
             (universal::PANE_FOCUS_UP, "Focus window above", "window"),
             (universal::PANE_FOCUS_DOWN, "Focus window below", "window"),
             (universal::JOBS_OPEN, "Open Background Job Manager", "jobs"),
-            (universal::CHROME_TOGGLE_GLOBAL_STATUS, "Toggle global bottom status bar", "chrome"),
-            (universal::CHROME_TOGGLE_PANE_BORDERS, "Toggle shell window borders", "chrome"),
-            (universal::CHROME_TOGGLE_PANE_MODE_LINE, "Toggle per-window mode line", "chrome"),
             (universal::THEME_CYCLE, "Cycle between registered Rust themes", "theme"),
             ("edit.switch_scheme:modern", "Switch shared editor scheme to Modern (CUA/micro)", "edit"),
             ("edit.switch_scheme:helix", "Switch shared editor scheme to Helix (selection-first)", "edit"),
@@ -1629,7 +2132,7 @@ impl GlyphstApp {
             .bind("global", "alt-enter", universal::CONTEXT_MENU_OPEN);
         self.keymap.add_bindings(shell.into_bindings());
 
-        // Universal Action Vocabulary (Normal mode + Space Leader)
+        // Universal Action Vocabulary (Normal mode + Space Leader; NO default chrome bindings!)
         let mut univ = KeymapBuilder::new(BindingPriority::Universal, "universal");
         univ.bind("mode == 'normal'", "j", universal::NAV_DOWN)
             .bind("mode == 'normal'", "down", universal::NAV_DOWN)
@@ -1656,7 +2159,7 @@ impl GlyphstApp {
             .bind("mode == 'normal'", "/", universal::FILTER_START)
             .bind("mode == 'normal'", "?", universal::HELP_WHICH_KEY)
             .bind("mode == 'normal'", ":", universal::CMD_PALETTE)
-            // Global Leader (`Space`) — full Emacs-style hierarchy
+            // Global Leader (`Space`) — Emacs/Spacemacs hierarchy
             .bind_labeled(
                 "mode == 'normal'",
                 "space w v",
@@ -1722,31 +2225,17 @@ impl GlyphstApp {
             )
             .bind_labeled(
                 "mode == 'normal'",
+                "space r r",
+                universal::APP_RELOAD,
+                Value::Null,
+                Some("XMonad compile & reload".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
                 "space j",
                 universal::JOBS_OPEN,
                 Value::Null,
                 Some("Background Jobs".into()),
-            )
-            .bind_labeled(
-                "mode == 'normal'",
-                "space u g",
-                universal::CHROME_TOGGLE_GLOBAL_STATUS,
-                Value::Null,
-                Some("Toggle global status bar".into()),
-            )
-            .bind_labeled(
-                "mode == 'normal'",
-                "space u b",
-                universal::CHROME_TOGGLE_PANE_BORDERS,
-                Value::Null,
-                Some("Toggle window borders".into()),
-            )
-            .bind_labeled(
-                "mode == 'normal'",
-                "space u m",
-                universal::CHROME_TOGGLE_PANE_MODE_LINE,
-                Value::Null,
-                Some("Toggle per-window mode line".into()),
             )
             .bind_labeled(
                 "mode == 'normal'",

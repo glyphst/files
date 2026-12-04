@@ -5,11 +5,13 @@ use glyphst_sdk::{
     ActionMeta, BufferId, ContextMenuSpec, EditorRenderData, JobRecord, TransientSpec,
 };
 
-/// Shell-owned interactive overlays (Which-Key is NO LONGER here—it's a decoupled plugin!).
+/// Shell-owned interactive overlays.
+/// `CommandPalette` and `BufferSwitcher` render bottom-anchored as Emacs Vertico Minibuffers;
+/// `ContextMenu`, `JobManager`, `KeyInspector`, and `Transient` render as clean popups.
 pub enum ActiveOverlay {
     CommandPalette(CommandPaletteState),
-    KeyInspector(KeyInspectorState),
     BufferSwitcher(BufferSwitcherState),
+    KeyInspector(KeyInspectorState),
     ContextMenu(ContextMenuState),
     JobManager(JobOverlayState),
     Transient(TransientSpec),
@@ -25,8 +27,8 @@ impl CommandPaletteState {
     pub fn new(items: Vec<ActionMeta>, scheme_id: &str) -> Self {
         Self {
             input: TextEditorState::single_line("", scheme_id)
-                .with_prompt(": ")
-                .with_placeholder("Type command or `open <uri>` (e.g. open state:///)"),
+                .with_prompt("M-x ")
+                .with_placeholder("Command or `open <uri>` (C-n/C-p select, Ret run)"),
             selected: 0,
             items,
         }
@@ -68,8 +70,8 @@ impl BufferSwitcherState {
     pub fn new(buffers: Vec<BufferInfo>, scheme_id: &str) -> Self {
         Self {
             input: TextEditorState::single_line("", scheme_id)
-                .with_prompt("Buffer: ")
-                .with_placeholder("Filter buffers (Enter switch, Ctrl-k kill)"),
+                .with_prompt("Switch to buffer: ")
+                .with_placeholder("Filter (C-n/C-p select, Ret open, C-k kill)"),
             selected: 0,
             buffers,
         }
@@ -132,19 +134,34 @@ pub struct KeyInspectorState {
     pub scroll: usize,
 }
 
-/// Frontend-agnostic overlay snapshot for TUI / future GPUI renderers.
+#[derive(Debug, Clone)]
+pub struct VerticoRow {
+    pub primary: String,
+    pub tag: String,
+    pub detail: String,
+    pub active_mark: bool,
+}
+
+/// Unified bottom Emacs/Nvim Echo Area & Vertico Minibuffer render state.
+#[derive(Debug, Clone)]
+pub enum MinibufferRenderData {
+    Echo {
+        message: Option<(String, bool)>,
+        pending_chord: Option<String>,
+    },
+    InlinePrompt(EditorRenderData),
+    Vertico {
+        title: String,
+        editor: EditorRenderData,
+        rows: Vec<VerticoRow>,
+        selected: usize,
+        total_count: usize,
+    },
+}
+
+/// Modal overlays rendered over the workspace (Context Menu, Job Manager, Key Inspector, Transient).
 #[derive(Debug, Clone)]
 pub enum OverlayRenderData {
-    CommandPalette {
-        editor: EditorRenderData,
-        items: Vec<(String, String, String)>,
-        selected: usize,
-    },
-    BufferSwitcher {
-        editor: EditorRenderData,
-        buffers: Vec<BufferInfo>,
-        selected: usize,
-    },
     ContextMenu {
         spec: ContextMenuSpec,
         selected: usize,

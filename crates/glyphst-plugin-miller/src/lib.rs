@@ -1,11 +1,11 @@
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
-    col, glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
-    AppPlugin, Axis, Badge, ContextMenuItem, ContextMenuSpec, EditTarget, FocusId, KeyContext,
-    ListRow, MenuContext, OpenTarget, PluginRegistrar, PluginView, RenderCtx, RowElement,
-    StyledSpan, TerminalCaps, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory,
-    ViewMessage,
+    glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
+    AppPlugin, Axis, Badge, ContextMenuItem, ContextMenuSpec, EditTarget, EditorRenderData,
+    FocusId, KeyContext, ListRow, MenuContext, OpenTarget, PluginRegistrar, PluginView, RenderCtx,
+    RowElement, StyledSpan, TerminalCaps, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory,
+    ViewMessage, WindowBorderStyle,
 };
 use serde_json::json;
 use std::cmp::Ordering;
@@ -406,7 +406,8 @@ impl AppPlugin for MillerPlugin {
             "miller",
             Box::new(|km| {
                 km.bind("view == 'miller' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN)
-                    .bind("view == 'miller' && mode == 'normal'", ",", ACTION_CYCLE_SORT);
+                    .bind("view == 'miller' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
+                    .bind("view == 'miller' && mode == 'normal'", "e", universal::ITEM_EDIT);
             }),
         );
     }
@@ -461,7 +462,7 @@ enum PreviewState {
     Empty,
     Loading(Uri),
     Dir(Vec<VfsEntry>),
-    Text { uri: Uri, lines: Vec<Vec<StyledSpan>> },
+    Text { lines: Vec<Vec<StyledSpan>> },
     Binary { name: String, size: usize },
     Error(String),
 }
@@ -652,12 +653,17 @@ impl MillerView {
                 );
             } else {
                 items.push(
-                    ContextMenuItem::new("open", "Open in Current Window (Stack)", universal::ITEM_OPEN)
+                    ContextMenuItem::new("open", "View File (bat/less)", universal::ITEM_OPEN)
                         .key('o')
+                        .icon(glyphs::FILE),
+                );
+                items.push(
+                    ContextMenuItem::new("edit", "Edit File", universal::ITEM_EDIT)
+                        .key('e')
                         .icon(glyphs::EDIT),
                 );
                 items.push(
-                    ContextMenuItem::new("open_split", "Open in Side-by-Side Split", universal::ITEM_OPEN_SPLIT)
+                    ContextMenuItem::new("open_split", "View in Side-by-Side Split", universal::ITEM_OPEN_SPLIT)
                         .key('s')
                         .icon(glyphs::SPLIT)
                         .separator_after(),
@@ -810,11 +816,21 @@ impl PluginView for MillerView {
         Some(format!("{idx}/{}  sort:{}", vis.len(), settings.sort_by.label()))
     }
 
+    fn inline_minibuffer_render(&self, focused: bool) -> Option<EditorRenderData> {
+        self.prompt
+            .as_ref()
+            .map(|p| p.editor.to_render_data(focused, Vec::new()))
+    }
+
     fn render(&self, ctx: &RenderCtx) -> UiNode {
-        let vis_height = ctx.viewport_height.saturating_sub(4) as usize;
+        let vis_height = ctx.viewport_height.saturating_sub(3) as usize;
         let current_name = self.current_dir.file_name().unwrap_or("");
         let dctx = self.dir_context(ctx.viewport_width, ctx.terminal_caps.clone());
         let settings = self.resolved_settings(&dctx);
+        let col_border = match ctx.chrome.borders {
+            WindowBorderStyle::MinimalDividers => None,
+            WindowBorderStyle::RoundedBorders => Some(ThemeToken::BorderSubtle.into()),
+        };
 
         // Column 1: Parent directory (compact formatting)
         let compact_settings = ResolvedDirSettings {
@@ -839,7 +855,7 @@ impl PluginView for MillerView {
             active: false,
             empty_text: "root".into(),
             bg: Some(ThemeToken::BgPanel.into()),
-            border: Some(ThemeToken::BorderSubtle.into()),
+            border: col_border.clone(),
             title: None,
         };
 
@@ -858,7 +874,7 @@ impl PluginView for MillerView {
             active: ctx.focused,
             empty_text: "(empty directory)".into(),
             bg: Some(ThemeToken::BgPanel.into()),
-            border: Some(ThemeToken::BorderSubtle.into()),
+            border: col_border.clone(),
             title: None,
         };
 
@@ -869,8 +885,8 @@ impl PluginView for MillerView {
                 scroll_offset: 0,
                 wrap: true,
                 bg: Some(ThemeToken::BgPanel.into()),
-                border: Some(ThemeToken::BorderSubtle.into()),
-                title: Some("Preview".into()),
+                border: col_border.clone(),
+                title: None,
             },
             PreviewState::Loading(u) => UiNode::RichText {
                 lines: vec![vec![StyledSpan::plain(format!(
@@ -881,8 +897,8 @@ impl PluginView for MillerView {
                 scroll_offset: 0,
                 wrap: true,
                 bg: Some(ThemeToken::BgPanel.into()),
-                border: Some(ThemeToken::BorderSubtle.into()),
-                title: Some("Preview".into()),
+                border: col_border.clone(),
+                title: None,
             },
             PreviewState::Dir(entries) => {
                 let rows: Vec<ListRow> = entries
@@ -896,17 +912,17 @@ impl PluginView for MillerView {
                     active: false,
                     empty_text: "(empty dir)".into(),
                     bg: Some(ThemeToken::BgPanel.into()),
-                    border: Some(ThemeToken::BorderSubtle.into()),
-                    title: Some("Directory".into()),
+                    border: col_border.clone(),
+                    title: None,
                 }
             }
-            PreviewState::Text { uri, lines } => UiNode::RichText {
+            PreviewState::Text { lines, .. } => UiNode::RichText {
                 lines: lines.clone(),
                 scroll_offset: 0,
                 wrap: false,
                 bg: Some(ThemeToken::BgPanel.into()),
-                border: Some(ThemeToken::BorderSubtle.into()),
-                title: Some(uri.file_name().unwrap_or("Preview").to_string()),
+                border: col_border.clone(),
+                title: None,
             },
             PreviewState::Binary { name, size } => UiNode::RichText {
                 lines: vec![
@@ -920,35 +936,23 @@ impl PluginView for MillerView {
                 scroll_offset: 0,
                 wrap: true,
                 bg: Some(ThemeToken::BgPanel.into()),
-                border: Some(ThemeToken::BorderSubtle.into()),
-                title: Some("Binary".into()),
+                border: col_border.clone(),
+                title: None,
             },
             PreviewState::Error(e) => UiNode::RichText {
                 lines: vec![vec![StyledSpan::plain(e.clone()).fg(ThemeToken::StatusError)]],
                 scroll_offset: 0,
                 wrap: true,
                 bg: Some(ThemeToken::BgPanel.into()),
-                border: Some(ThemeToken::BorderSubtle.into()),
-                title: Some("Error".into()),
+                border: col_border,
+                title: None,
             },
         };
 
-        let columns = UiNode::Split {
+        UiNode::Split {
             axis: Axis::Horizontal,
-            ratios: vec![20, 40, 40],
+            ratios: vec![18, 41, 41],
             children: vec![parent_col, current_col, preview_col],
-        };
-
-        if let Some(ref p) = self.prompt {
-            col()
-                .child(columns)
-                .child_fixed(
-                    1,
-                    UiNode::TextEditor(p.editor.to_render_data(ctx.focused, Vec::new())),
-                )
-                .build()
-        } else {
-            columns
         }
     }
 
@@ -1001,19 +1005,31 @@ impl PluginView for MillerView {
                         self.selected_idx = 0;
                         self.request_refresh(ctx);
                     } else {
-                        // Opens on top of Miller in the same window (Emacs buffer stack!) by default
+                        // Enter / `l` / `->` opens `bat`/`less`-style PagerView by default (press `e` to edit!).
                         ctx.open_uri(
                             entry.uri,
-                            Some("editor".into()),
+                            Some("pager".into()),
                             self.config.default_open_target,
                         );
                     }
                 }
                 ActionResult::Handled
             }
+            universal::ITEM_EDIT => {
+                if let Some(entry) = self.hovered_entry()
+                    && !entry.is_dir()
+                {
+                    ctx.open_uri(
+                        entry.uri,
+                        Some("editor".into()),
+                        self.config.default_open_target,
+                    );
+                }
+                ActionResult::Handled
+            }
             universal::ITEM_OPEN_SPLIT => {
                 if let Some(entry) = self.hovered_entry() {
-                    let pref = if entry.is_dir() { "miller" } else { "editor" };
+                    let pref = if entry.is_dir() { "miller" } else { "pager" };
                     ctx.open_uri(entry.uri, Some(pref.into()), OpenTarget::SplitHorizontal);
                 }
                 ActionResult::Handled
@@ -1172,7 +1188,7 @@ impl PluginView for MillerView {
                                 .take(200)
                                 .map(|line| style_preview_line(uri.extension(), line))
                                 .collect();
-                            self.preview = PreviewState::Text { uri, lines };
+                            self.preview = PreviewState::Text { lines };
                         }
                     }
                     Err(e) => self.preview = PreviewState::Error(e),

@@ -106,6 +106,23 @@ mod tests {
     }
 
     #[test]
+    fn single_line_minibuffer_bubbles_ctrl_n_p_across_all_schemes() {
+        for scheme in ["modern", "helix", "emacs"] {
+            let mut ed = TextEditorState::single_line("abc", scheme);
+            assert_eq!(send(&mut ed, "ctrl-n"), EditRouteOutcome::Unhandled, "{scheme} C-n");
+            assert_eq!(send(&mut ed, "ctrl-p"), EditRouteOutcome::Unhandled, "{scheme} C-p");
+            assert_eq!(send(&mut ed, "tab"), EditRouteOutcome::Unhandled, "{scheme} Tab");
+            assert_eq!(send(&mut ed, "backtab"), EditRouteOutcome::Unhandled, "{scheme} BackTab");
+            assert_eq!(
+                send(&mut ed, "ctrl-j"),
+                EditRouteOutcome::Submitted("abc".into()),
+                "{scheme} C-j"
+            );
+            assert_eq!(send(&mut ed, "ctrl-g"), EditRouteOutcome::Cancelled, "{scheme} C-g");
+        }
+    }
+
+    #[test]
     fn live_scheme_switching_preserves_document() {
         let mut ed = TextEditorState::multi_line("hello", "modern");
         assert!(ed.switch_scheme_by_id("helix"));

@@ -97,7 +97,9 @@ impl EditScheme for ModernScheme {
                     doc.delete_word_forward();
                     EditKeyOutcome::Consumed
                 }
-                // Let Ctrl-S (save), Ctrl-Q (quit), Ctrl-W (shell), etc. bubble cleanly!
+                KeyCode::Char('j') if single => EditKeyOutcome::Submitted,
+                KeyCode::Char('g') if single => EditKeyOutcome::Cancelled,
+                // Let Ctrl-N/P (minibuffer completion), Ctrl-S (save), Ctrl-Q (quit) bubble cleanly!
                 _ => EditKeyOutcome::Unhandled,
             };
         }

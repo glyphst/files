@@ -239,6 +239,79 @@ pub struct AppIntrospection {
     pub conflicts: String,
 }
 
+/// In-memory scratch VFS (`scratch:///...`) for compiler errors, logs, and transient buffers.
+#[derive(Clone, Default)]
+pub struct ScratchFsProvider {
+    files: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+}
+
+impl ScratchFsProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn put(&self, name: &str, content: impl Into<Vec<u8>>) -> Uri {
+        let key = name.trim_start_matches('/').to_string();
+        self.files.write().unwrap().insert(key.clone(), content.into());
+        Uri::new("scratch", "", format!("/{key}"))
+    }
+}
+
+#[async_trait]
+impl VfsProvider for ScratchFsProvider {
+    fn scheme(&self) -> &'static str {
+        "scratch"
+    }
+
+    async fn list(&self, uri: &Uri) -> Result<Vec<VfsEntry>, VfsError> {
+        if uri.path() != "/" {
+            return Err(VfsError::NotFound(uri.to_string()));
+        }
+        let guard = self.files.read().unwrap();
+        let mut entries: Vec<VfsEntry> = guard
+            .iter()
+            .map(|(name, bytes)| VfsEntry {
+                uri: Uri::new("scratch", "", format!("/{name}")),
+                name: name.clone(),
+                kind: EntryKind::File,
+                size: Some(bytes.len() as u64),
+                modified_secs: None,
+                badges: vec![Badge::new("scratch", ThemeToken::StatusWarning)],
+                columns: Vec::new(),
+                is_hidden: false,
+                readonly: true,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    async fn read(&self, uri: &Uri) -> Result<Vec<u8>, VfsError> {
+        let key = uri.path().trim_start_matches('/');
+        self.files
+            .read()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(uri.to_string()))
+    }
+
+    async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError> {
+        let bytes = self.read(uri).await?;
+        Ok(VfsEntry {
+            uri: uri.clone(),
+            name: uri.file_name().unwrap_or("scratch").to_string(),
+            kind: EntryKind::File,
+            size: Some(bytes.len() as u64),
+            modified_secs: None,
+            badges: vec![Badge::new("scratch", ThemeToken::StatusWarning)],
+            columns: Vec::new(),
+            is_hidden: false,
+            readonly: true,
+        })
+    }
+}
+
 /// Built-in Plan 9 / Acme introspection VFS (`state:///`).
 pub struct AppStateProvider {
     state: Arc<RwLock<AppIntrospection>>,

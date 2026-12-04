@@ -4,7 +4,7 @@ pub mod runner;
 pub mod terminal;
 
 pub use renderer::render_workspace;
-pub use runner::run_tui;
+pub use runner::{run_tui, TuiExit};
 pub use terminal::detect_terminal_caps;
 
 #[cfg(test)]

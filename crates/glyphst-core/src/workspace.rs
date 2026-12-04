@@ -245,6 +245,10 @@ pub struct BufferSnapshot {
     pub id: BufferId,
     pub view_type: String,
     pub uri: Uri,
+    #[serde(default)]
+    pub cursor_line: Option<usize>,
+    #[serde(default)]
+    pub dirty_content: Option<String>,
 }
 
 /// Modernized Emacs Buffer + Tiling Window manager.
@@ -279,6 +283,28 @@ impl Workspace {
             mru_buffers: vec![buf_id],
             next_window_id: win_id.0 + 1,
             next_buffer_id: buf_id.0 + 1,
+        }
+    }
+
+    pub fn from_restored(
+        layout: SplitNode,
+        active_window: WindowId,
+        windows: HashMap<WindowId, WindowState>,
+        buffers: HashMap<BufferId, Box<dyn PluginView>>,
+        mru_buffers: Vec<BufferId>,
+    ) -> Self {
+        let next_window_id = windows.keys().map(|w| w.0).max().unwrap_or(0) + 1;
+        let next_buffer_id = buffers.keys().map(|b| b.0).max().unwrap_or(0) + 1;
+        Self {
+            layout,
+            layout_history: Vec::new(),
+            zoomed_window: None,
+            active_window,
+            windows,
+            buffers,
+            mru_buffers,
+            next_window_id,
+            next_buffer_id,
         }
     }
 
@@ -542,6 +568,8 @@ impl Workspace {
                 id: *id,
                 view_type: v.view_type().to_string(),
                 uri: v.uri(),
+                cursor_line: v.cursor_line(),
+                dirty_content: v.export_dirty_content(),
             })
             .collect();
         buffers.sort_by_key(|b| b.id.0);

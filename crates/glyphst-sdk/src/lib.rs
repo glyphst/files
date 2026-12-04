@@ -24,8 +24,8 @@ pub use plugin::{
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{
     col, row, Axis, ContainerBuilder, CursorShape, DockOverlay, EditorRenderData, ExpandHint,
-    FocusId, GridCell, LayoutSize, ListRow, RowElement, ShellChromeConfig, StyledSpan,
-    TextSelectionRange, UiChild, UiNode,
+    FocusId, GridCell, LayoutSize, ListRow, ModelineStyle, RowElement, ShellChromeConfig,
+    StyledSpan, TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
 };
 pub use uri::Uri;
 pub use vfs::{Badge, EntryKind, MetadataFetcher, VfsEntry, VfsError, VfsProvider};

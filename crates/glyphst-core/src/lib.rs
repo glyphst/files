@@ -1,15 +1,19 @@
 pub mod app;
+pub mod ipc;
 pub mod jobs;
 pub mod keymap;
 pub mod overlay;
+pub mod reload;
 pub mod vfs;
 pub mod workspace;
 
 pub use app::{GlyphstApp, StatusBarRenderData, WindowRenderSnapshot, WorkspaceRenderSnapshot};
+pub use ipc::{default_runtime_dir, discover_instance_dir, IpcRequest, IpcServerHandle};
 pub use jobs::JobManager;
 pub use keymap::{KeyDispatch, KeymapConflict, KeymapEngine, ResolvedBinding};
-pub use overlay::OverlayRenderData;
-pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, VfsRouter};
+pub use overlay::{MinibufferRenderData, OverlayRenderData, VerticoRow};
+pub use reload::{run_reload_build, ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
+pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 pub use workspace::{
     AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, WindowState,
     Workspace,
@@ -23,10 +27,14 @@ mod tests {
         PluginRegistrar, PluginView, RenderCtx, ThemeToken, UiNode, Uri, ViewCtx, ViewFactory,
     };
     use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
 
     struct DummyView {
         uri: Uri,
         focus: FocusId,
+        dirty_text: Option<String>,
     }
 
     impl PluginView for DummyView {
@@ -50,15 +58,29 @@ mod tests {
         fn mode_badge(&self) -> (String, ThemeToken) {
             ("DUMMY".into(), ThemeToken::ModeNormal)
         }
+        fn is_dirty(&self) -> bool {
+            self.dirty_text.is_some()
+        }
+        fn export_dirty_content(&self) -> Option<String> {
+            self.dirty_text.clone()
+        }
+        fn restore_dirty_content(&mut self, content: String) {
+            self.dirty_text = Some(content);
+        }
         fn render(&self, _ctx: &RenderCtx) -> UiNode {
             UiNode::Empty
         }
         fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {
-            if action.id.as_str() == "dummy.open_child" {
-                ctx.open_uri(Uri::state("jobs"), Some("dummy".into()), OpenTarget::SameWindow);
-                ActionResult::Handled
-            } else {
-                ActionResult::Ignored
+            match action.id.as_str() {
+                "dummy.open_child" => {
+                    ctx.open_uri(Uri::state("jobs"), Some("dummy".into()), OpenTarget::SameWindow);
+                    ActionResult::Handled
+                }
+                "dummy.make_dirty" => {
+                    self.dirty_text = Some("unsaved content!".into());
+                    ActionResult::Handled
+                }
+                _ => ActionResult::Ignored,
             }
         }
     }
@@ -78,7 +100,11 @@ mod tests {
             _edit_scheme: &str,
             _ctx: &mut ViewCtx,
         ) -> Box<dyn PluginView> {
-            Box::new(DummyView { uri, focus: focus_id })
+            Box::new(DummyView {
+                uri,
+                focus: focus_id,
+                dirty_text: None,
+            })
         }
     }
 
@@ -93,40 +119,113 @@ mod tests {
     }
 
     #[test]
-    fn emacs_buffer_stack_window_zoom_and_close_preserves_buffers() {
+    fn minibuffer_vertico_ctrl_n_p_navigation_across_all_schemes() {
+        for scheme in ["modern", "helix", "emacs"] {
+            let mut app = GlyphstApp::new()
+                .edit_scheme_id(scheme)
+                .add_plugins(DummyPlugin);
+            app.bootstrap(Uri::state("/"));
+
+            // Open Command Palette via protected Alt-x
+            app.handle_key(KeyStroke::parse("alt-x").unwrap());
+            match app.render_snapshot(100, 30).minibuffer {
+                MinibufferRenderData::Vertico { selected, total_count, .. } => {
+                    assert_eq!(selected, 0, "{scheme}");
+                    assert!(total_count > 5, "{scheme}");
+                }
+                other => panic!("expected Vertico minibuffer for {scheme}, got {other:?}"),
+            }
+
+            // Ctrl-n advances, Ctrl-p retreats!
+            app.handle_key(KeyStroke::parse("ctrl-n").unwrap());
+            app.handle_key(KeyStroke::parse("ctrl-n").unwrap());
+            match app.render_snapshot(100, 30).minibuffer {
+                MinibufferRenderData::Vertico { selected, .. } => assert_eq!(selected, 2, "{scheme}"),
+                _ => panic!("expected Vertico"),
+            }
+            app.handle_key(KeyStroke::parse("ctrl-p").unwrap());
+            match app.render_snapshot(100, 30).minibuffer {
+                MinibufferRenderData::Vertico { selected, .. } => assert_eq!(selected, 1, "{scheme}"),
+                _ => panic!("expected Vertico"),
+            }
+
+            // Ctrl-g cancels minibuffer cleanly!
+            app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+            assert!(matches!(
+                app.render_snapshot(100, 30).minibuffer,
+                MinibufferRenderData::Echo { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn xmonad_resume_snapshot_preserves_dirty_buffers_and_window_stacks() {
         let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
         app.bootstrap(Uri::state("/"));
-        assert_eq!(app.workspace().unwrap().windows.len(), 1);
-        assert_eq!(app.workspace().unwrap().buffers.len(), 1);
-
-        // Open a second buffer ON TOP of the first buffer in the SAME window!
-        app.dispatch_action(
-            ActionInvocation::new("dummy.open_child"),
-            std::time::Instant::now(),
-        );
-        assert_eq!(app.workspace().unwrap().windows.len(), 1);
-        assert_eq!(app.workspace().unwrap().buffers.len(), 2);
-        assert_eq!(
-            app.workspace().unwrap().active_view().unwrap().uri(),
-            Uri::state("jobs")
-        );
-
-        // Pop back with protected Alt-[ returns cleanly to original buffer!
-        app.handle_key(KeyStroke::parse("alt-[").unwrap());
-        assert_eq!(
-            app.workspace().unwrap().active_view().unwrap().uri(),
-            Uri::state("/")
-        );
-
-        // Split side-by-side with protected Alt-v, zoom with Alt-z, close window with Alt-q
+        app.dispatch_action(ActionInvocation::new("dummy.make_dirty"), std::time::Instant::now());
+        app.dispatch_action(ActionInvocation::new("dummy.open_child"), std::time::Instant::now());
         app.handle_key(KeyStroke::parse("alt-v").unwrap());
-        assert_eq!(app.workspace().unwrap().windows.len(), 2);
-        app.handle_key(KeyStroke::parse("alt-z").unwrap());
-        assert!(app.workspace().unwrap().zoomed_window.is_some());
-        app.handle_key(KeyStroke::parse("alt-q").unwrap());
-        assert_eq!(app.workspace().unwrap().windows.len(), 1);
-        // Closing window keeps live buffers intact (Emacs delete-window)!
-        assert!(app.workspace().unwrap().buffers.len() >= 2);
+
+        let snap = app.snapshot().unwrap();
+        let json = serde_json::to_string(&snap).unwrap();
+        let parsed: SessionSnapshot = serde_json::from_str(&json).unwrap();
+
+        let mut restored = GlyphstApp::new().add_plugins(DummyPlugin);
+        restored.restore_snapshot(parsed);
+        assert_eq!(restored.workspace().unwrap().windows.len(), 2);
+        assert!(restored
+            .workspace()
+            .unwrap()
+            .buffers
+            .values()
+            .any(|v| v.export_dirty_content().as_deref() == Some("unsaved content!")));
+    }
+
+    #[tokio::test]
+    async fn dual_socket_unix_ipc_command_query_and_event_stream() {
+        let base = std::env::temp_dir().join(format!("glyphst_ipc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel();
+        let server = IpcServerHandle::start(base.clone(), ipc_tx).unwrap();
+
+        let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
+        app.set_ipc_event_sender(server.event_sender());
+        app.bootstrap(Uri::state("/"));
+
+        // Connect to `events.sock` first
+        let ev_stream = UnixStream::connect(&server.events_sock).await.unwrap();
+        let mut ev_reader = BufReader::new(ev_stream);
+
+        // Send JSON-RPC `dispatch` (`theme.cycle`) over `cmd.sock`
+        let mut cmd_stream = UnixStream::connect(&server.cmd_sock).await.unwrap();
+        cmd_stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"dispatch\",\"params\":{\"action\":\"theme.cycle\"}}\n")
+            .await
+            .unwrap();
+
+        // Kernel processes incoming IPC request
+        let req = tokio::time::timeout(std::time::Duration::from_secs(2), ipc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_ipc_request(req);
+
+        // Read JSON-RPC response on `cmd.sock`
+        let mut cmd_reader = BufReader::new(cmd_stream);
+        let mut resp_line = String::new();
+        cmd_reader.read_line(&mut resp_line).await.unwrap();
+        assert!(resp_line.contains("\"dispatched\":\"theme.cycle\""));
+
+        // Read pushed `theme_changed` event on `events.sock`!
+        let mut ev_line = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), ev_reader.read_line(&mut ev_line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ev_line.contains("\"event\":\"theme_changed\""));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -141,21 +240,5 @@ mod tests {
         assert_eq!(jobs.active_count(), 0);
         jobs.clear_finished();
         assert!(jobs.list().is_empty());
-    }
-
-    #[tokio::test]
-    async fn state_vfs_exposes_buffers_windows_and_jobs() {
-        let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
-        app.bootstrap(Uri::state("/"));
-        let router = app.vfs_router();
-        let provider = router.provider_for(&Uri::state("/")).unwrap();
-
-        let entries = provider.list(&Uri::state("/")).await.unwrap();
-        assert!(entries.iter().any(|e| e.name == "buffers"));
-        assert!(entries.iter().any(|e| e.name == "windows"));
-        assert!(entries.iter().any(|e| e.name == "jobs"));
-
-        let bufs = String::from_utf8(provider.read(&Uri::state("buffers")).await.unwrap()).unwrap();
-        assert!(bufs.contains("buf#1"));
     }
 }

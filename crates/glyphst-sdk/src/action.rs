@@ -82,6 +82,7 @@ pub mod universal {
 
     pub const ITEM_OPEN: &str = "item.open";
     pub const ITEM_OPEN_SPLIT: &str = "item.open_split";
+    pub const ITEM_EDIT: &str = "item.edit";
     pub const ITEM_YANK: &str = "item.yank";
     pub const ITEM_PASTE: &str = "item.paste";
     pub const ITEM_DELETE: &str = "item.delete";
@@ -122,6 +123,7 @@ pub mod universal {
 
     pub const EDIT_SWITCH_SCHEME: &str = "edit.switch_scheme";
     pub const THEME_CYCLE: &str = "theme.cycle";
+    pub const APP_RELOAD: &str = "app.reload";
     pub const APP_QUIT: &str = "app.quit";
 }
 
