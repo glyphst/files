@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/glyphst-sdk",
+    "crates/glyphst-edit",
+    "crates/glyphst-core",
+    "crates/glyphst-ui-tui",
+    "crates/glyphst-plugin-miller",
+    "crates/glyphst-plugin-editor",
+    "crates/glyphst-engine-dylib",
+    "crates/glyphst-files",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+ropey = "1.6.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "fs", "sync", "time"] }
+tree-sitter = "0.27.2"
+tree-sitter-highlight = "0.27.2"
+tree-sitter-json = "0.24.8"
+tree-sitter-md = "0.5.4"
+tree-sitter-rust = "0.24.2"
+unicode-width = "0.2"
+
+glyphst-sdk = { path = "crates/glyphst-sdk" }
+glyphst-edit = { path = "crates/glyphst-edit" }
+glyphst-core = { path = "crates/glyphst-core" }
+glyphst-ui-tui = { path = "crates/glyphst-ui-tui" }
+glyphst-plugin-miller = { path = "crates/glyphst-plugin-miller" }
+glyphst-plugin-editor = { path = "crates/glyphst-plugin-editor" }
+glyphst-engine-dylib = { path = "crates/glyphst-engine-dylib" }
+
+# Bevy-inspired fast incremental dev build profile:
+# Optimize dependencies once so UI/Rope/Tree-sitter stay snappy even in dev mode.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

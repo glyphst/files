@@ -1,0 +1,107 @@
+use crate::theme::TokenRef;
+use crate::uri::Uri;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+    Virtual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    pub text: String,
+    pub token: TokenRef,
+}
+
+impl Badge {
+    pub fn new(text: impl Into<String>, token: impl Into<TokenRef>) -> Self {
+        Self {
+            text: text.into(),
+            token: token.into(),
+        }
+    }
+}
+
+/// Uniform node returned by any Semantic VFS provider.
+#[derive(Debug, Clone)]
+pub struct VfsEntry {
+    pub uri: Uri,
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub modified_secs: Option<i64>,
+    pub badges: Vec<Badge>,
+    pub columns: Vec<(String, String)>,
+    pub is_hidden: bool,
+    pub readonly: bool,
+}
+
+impl VfsEntry {
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, EntryKind::Dir | EntryKind::Virtual)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum VfsError {
+    #[error("unsupported URI scheme: {0}")]
+    UnsupportedScheme(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("not supported: {0}")]
+    Unsupported(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Semantic Virtual Filesystem provider (`file://`, `state://`, future `git://`, `mail://`, `ai://`).
+#[async_trait]
+pub trait VfsProvider: Send + Sync {
+    fn scheme(&self) -> &'static str;
+
+    async fn list(&self, uri: &Uri) -> Result<Vec<VfsEntry>, VfsError>;
+    async fn read(&self, uri: &Uri) -> Result<Vec<u8>, VfsError>;
+    async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError>;
+
+    async fn write(&self, uri: &Uri, _data: &[u8]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("write not supported for {uri}")))
+    }
+
+    async fn create_file(&self, uri: &Uri) -> Result<(), VfsError> {
+        self.write(uri, &[]).await
+    }
+
+    async fn create_dir(&self, uri: &Uri) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("create_dir not supported for {uri}")))
+    }
+
+    async fn remove(&self, uri: &Uri) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("remove not supported for {uri}")))
+    }
+
+    async fn rename(&self, from: &Uri, _to: &Uri) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("rename not supported for {from}")))
+    }
+
+    async fn copy(&self, from: &Uri, _to: &Uri) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("copy not supported for {from}")))
+    }
+}
+
+/// Yazi-style async background decorator: plugins subscribe to target URI schemes
+/// and attach semantic badges (e.g., Git status `M`/`?`) without touching core.
+#[async_trait]
+pub trait MetadataFetcher: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn target_schemes(&self) -> &[&'static str];
+    async fn fetch_batch(&self, uris: &[Uri]) -> Vec<(Uri, Vec<Badge>)>;
+}

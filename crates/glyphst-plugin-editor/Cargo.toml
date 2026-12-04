@@ -1,0 +1,14 @@
+[package]
+name = "glyphst-plugin-editor"
+version.workspace = true
+edition.workspace = true
+description = "Shared Tree-sitter code editor and Markdown reader plugin for glyphst-files"
+
+[dependencies]
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true
+tree-sitter.workspace = true
+tree-sitter-highlight.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-md.workspace = true
+tree-sitter-rust.workspace = true

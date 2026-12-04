@@ -1,0 +1,9 @@
+[package]
+name = "glyphst-plugin-miller"
+version.workspace = true
+edition.workspace = true
+description = "Yazi-style 3-column spatial browser plugin for glyphst-files"
+
+[dependencies]
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true

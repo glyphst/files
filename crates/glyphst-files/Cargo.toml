@@ -1,0 +1,24 @@
+[package]
+name = "glyphst-files"
+version.workspace = true
+edition.workspace = true
+description = "Keyboard-first, Pure XMonad-Rust extensible super-application (glyphst family)"
+
+[features]
+default = []
+# Bevy-inspired fast local compilation mode:
+#   cargo build -p glyphst-files --features dynamic_linking
+dynamic_linking = ["dep:glyphst-engine-dylib"]
+
+[dependencies]
+anyhow.workspace = true
+glyphst-core.workspace = true
+glyphst-engine-dylib = { workspace = true, optional = true }
+glyphst-plugin-editor.workspace = true
+glyphst-plugin-miller.workspace = true
+glyphst-sdk.workspace = true
+glyphst-ui-tui.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ratatui.workspace = true

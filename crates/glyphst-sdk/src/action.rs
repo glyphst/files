@@ -1,0 +1,132 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+/// Strongly-named action identifier (e.g., `"nav.down"`, `"miller.rename"`, `"editor.save"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ActionId(pub String);
+
+impl ActionId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ActionId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+impl From<String> for ActionId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl fmt::Display for ActionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Concrete invocation dispatched along the focus tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionInvocation {
+    pub id: ActionId,
+    pub args: Value,
+}
+
+impl ActionInvocation {
+    pub fn new(id: impl Into<ActionId>) -> Self {
+        Self {
+            id: id.into(),
+            args: Value::Null,
+        }
+    }
+
+    pub fn with_args(id: impl Into<ActionId>, args: Value) -> Self {
+        Self {
+            id: id.into(),
+            args,
+        }
+    }
+}
+
+/// Introspectable metadata for Command Palette, Key Inspector (`?`), and future IPC/MCP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionMeta {
+    pub id: ActionId,
+    pub description: String,
+    pub category: String,
+}
+
+/// Canonical Universal Action Vocabulary shared across all plugins for consistent muscle memory.
+pub mod universal {
+    pub const NAV_UP: &str = "nav.up";
+    pub const NAV_DOWN: &str = "nav.down";
+    pub const NAV_LEFT: &str = "nav.left";
+    pub const NAV_RIGHT: &str = "nav.right";
+    pub const NAV_TOP: &str = "nav.top";
+    pub const NAV_BOTTOM: &str = "nav.bottom";
+    pub const NAV_PAGE_UP: &str = "nav.page_up";
+    pub const NAV_PAGE_DOWN: &str = "nav.page_down";
+
+    pub const SELECT_TOGGLE: &str = "select.toggle";
+    pub const SELECT_ALL: &str = "select.all";
+    pub const SELECT_CLEAR: &str = "select.clear";
+
+    pub const ITEM_OPEN: &str = "item.open";
+    pub const ITEM_YANK: &str = "item.yank";
+    pub const ITEM_PASTE: &str = "item.paste";
+    pub const ITEM_DELETE: &str = "item.delete";
+    pub const ITEM_CREATE: &str = "item.create";
+    pub const ITEM_RENAME: &str = "item.rename";
+    pub const ITEM_REFRESH: &str = "item.refresh";
+
+    pub const SEARCH_START: &str = "search.start";
+    pub const FILTER_START: &str = "filter.start";
+
+    pub const HELP_WHICH_KEY: &str = "help.which_key";
+    pub const CMD_PALETTE: &str = "cmd.palette";
+
+    pub const PANE_SPLIT_H: &str = "pane.split_h";
+    pub const PANE_SPLIT_V: &str = "pane.split_v";
+    pub const PANE_CLOSE: &str = "pane.close";
+    pub const PANE_FOCUS_LEFT: &str = "pane.focus_left";
+    pub const PANE_FOCUS_RIGHT: &str = "pane.focus_right";
+    pub const PANE_FOCUS_UP: &str = "pane.focus_up";
+    pub const PANE_FOCUS_DOWN: &str = "pane.focus_down";
+
+    pub const EDIT_SWITCH_SCHEME: &str = "edit.switch_scheme";
+    pub const THEME_CYCLE: &str = "theme.cycle";
+    pub const APP_QUIT: &str = "app.quit";
+}
+
+/// Declarative Magit-style Transient Popup specification (flags + suffix actions).
+#[derive(Debug, Clone)]
+pub struct TransientSpec {
+    pub id: String,
+    pub title: String,
+    pub flags: Vec<TransientFlag>,
+    pub actions: Vec<TransientAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransientFlag {
+    pub key: String,
+    pub flag: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransientAction {
+    pub key: String,
+    pub description: String,
+    pub action: ActionId,
+}

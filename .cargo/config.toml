@@ -1,0 +1,16 @@
+# Bevy-inspired fast Rust compilation configuration for glyphst-files.
+# Uses `mold` linker on Linux for sub-second incremental linking.
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# Optional nightly Cranelift setup for ultra-fast leaf-crate codegen:
+# Install via: rustup component add rustc-codegen-cranelift-preview --toolchain nightly
+# Then run with: cargo +nightly build
+# [unstable]
+# codegen-backend = true
+# [profile.dev]
+# codegen-backend = "cranelift"
+# [profile.dev.package."*"]
+# codegen-backend = "llvm"

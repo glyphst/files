@@ -1,0 +1,9 @@
+[package]
+name = "glyphst-edit"
+version.workspace = true
+edition.workspace = true
+description = "Shared multi-paradigm text editing engine (Modern CUA, Helix, Emacs; extensible for Meow/Vim)"
+
+[dependencies]
+glyphst-sdk.workspace = true
+ropey.workspace = true

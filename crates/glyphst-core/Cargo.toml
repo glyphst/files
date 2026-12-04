@@ -1,0 +1,14 @@
+[package]
+name = "glyphst-core"
+version.workspace = true
+edition.workspace = true
+description = "Headless, frontend-agnostic workspace kernel for glyphst-files"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
