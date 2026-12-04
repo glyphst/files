@@ -8,6 +8,9 @@ pub struct ReloadConfig {
     pub manifest_dir: PathBuf,
     pub cargo_args: Vec<String>,
     pub binary_path: PathBuf,
+    /// Optional XDG launcher target (e.g., `$XDG_DATA_HOME/glyphst-files/glyphst-files-custom`)
+    /// updated atomically on build success so stock binaries & `.desktop` entries run the new build.
+    pub install_path: Option<PathBuf>,
 }
 
 impl ReloadConfig {
@@ -20,7 +23,13 @@ impl ReloadConfig {
             manifest_dir: manifest_dir.into(),
             cargo_args,
             binary_path: binary_path.into(),
+            install_path: None,
         }
+    }
+
+    pub fn with_install_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.install_path = Some(path.into());
+        self
     }
 }
 
@@ -48,9 +57,28 @@ pub async fn run_reload_build(config: ReloadConfig, jobs: JobManager) -> ReloadB
 
     match output {
         Ok(out) if out.status.success() => {
+            let mut exec_bin = config.binary_path.clone();
+            if let Some(ref dest) = config.install_path {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = dest.with_extension("tmp");
+                match std::fs::copy(&config.binary_path, &tmp)
+                    .and_then(|_| std::fs::rename(&tmp, dest))
+                {
+                    Ok(()) => {
+                        exec_bin = dest.clone();
+                    }
+                    Err(e) => {
+                        let msg = format!("Built binary, but failed to install to {}: {e}", dest.display());
+                        jobs.fail(job_id, msg.clone());
+                        return ReloadBuildOutcome::Failed { stderr: msg };
+                    }
+                }
+            }
             jobs.complete(job_id, "Build succeeded — execve reloading");
             ReloadBuildOutcome::Success {
-                binary_path: config.binary_path,
+                binary_path: exec_bin,
             }
         }
         Ok(out) => {

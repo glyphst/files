@@ -5,9 +5,10 @@ members = [
     "crates/glyphst-edit",
     "crates/glyphst-core",
     "crates/glyphst-ui-tui",
-    "crates/glyphst-plugin-miller",
+    "crates/glyphst-plugin-files",
     "crates/glyphst-plugin-editor",
     "crates/glyphst-plugin-which-key",
+    "crates/glyphst-plugin-orderless",
     "crates/glyphst-engine-dylib",
     "crates/glyphst-files",
 ]
@@ -38,9 +39,10 @@ glyphst-sdk = { path = "crates/glyphst-sdk" }
 glyphst-edit = { path = "crates/glyphst-edit" }
 glyphst-core = { path = "crates/glyphst-core" }
 glyphst-ui-tui = { path = "crates/glyphst-ui-tui" }
-glyphst-plugin-miller = { path = "crates/glyphst-plugin-miller" }
+glyphst-plugin-files = { path = "crates/glyphst-plugin-files" }
 glyphst-plugin-editor = { path = "crates/glyphst-plugin-editor" }
 glyphst-plugin-which-key = { path = "crates/glyphst-plugin-which-key" }
+glyphst-plugin-orderless = { path = "crates/glyphst-plugin-orderless" }
 glyphst-engine-dylib = { path = "crates/glyphst-engine-dylib" }
 
 # Bevy-inspired fast incremental dev build profile:

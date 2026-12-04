@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Context tags pushed along the focus tree (GPUI-inspired `KeyContext`).
-/// Example: `view="miller"`, `mode="normal"`, `uri.scheme="file"`, `edit.scheme="modern"`.
+/// Example: `view="files"`, `mode="normal"`, `uri.scheme="file"`, `edit.scheme="modern"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyContext {
     tags: BTreeMap<String, String>,
@@ -203,13 +203,13 @@ mod tests {
     #[test]
     fn context_predicate_scoring() {
         let ctx = KeyContext::new()
-            .with("view", "miller")
+            .with("view", "files")
             .with("mode", "normal");
 
         assert_eq!(ctx.matches("global"), Some(0));
-        assert_eq!(ctx.matches("view == 'miller'"), Some(2));
+        assert_eq!(ctx.matches("view == 'files'"), Some(2));
         assert_eq!(
-            ctx.matches("view == 'miller' && mode == 'normal'"),
+            ctx.matches("view == 'files' && mode == 'normal'"),
             Some(4)
         );
         assert_eq!(ctx.matches("view == 'editor'"), None);

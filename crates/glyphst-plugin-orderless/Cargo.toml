@@ -1,0 +1,8 @@
+[package]
+name = "glyphst-plugin-orderless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glyphst-sdk.workspace = true

@@ -15,7 +15,8 @@ anyhow.workspace = true
 glyphst-core.workspace = true
 glyphst-engine-dylib = { workspace = true, optional = true }
 glyphst-plugin-editor.workspace = true
-glyphst-plugin-miller.workspace = true
+glyphst-plugin-files.workspace = true
+glyphst-plugin-orderless.workspace = true
 glyphst-plugin-which-key.workspace = true
 glyphst-sdk.workspace = true
 glyphst-ui-tui.workspace = true

@@ -2,12 +2,14 @@ use crate::keymap::ResolvedBinding;
 use crate::workspace::BufferInfo;
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::{
-    ActionMeta, BufferId, ContextMenuSpec, EditorRenderData, JobRecord, TransientSpec,
+    ActionMeta, BufferId, CompletionCandidate, CompletionMatch, CompletionMatcher, ContextMenuSpec,
+    EditorRenderData, JobRecord, TransientSpec,
 };
 
 /// Shell-owned interactive overlays.
-/// `CommandPalette` and `BufferSwitcher` render bottom-anchored as Emacs Vertico Minibuffers;
-/// `ContextMenu`, `JobManager`, `KeyInspector`, and `Transient` render as clean popups.
+/// `CommandPalette`, `BufferSwitcher`, and `KeyInspector` all render bottom-anchored as
+/// Emacs Vertico Minibuffers filtered by the active `CompletionMatcher` (e.g. `OrderlessPlugin`);
+/// `ContextMenu`, `JobManager`, and `Transient` render as clean popups.
 pub enum ActiveOverlay {
     CommandPalette(CommandPaletteState),
     BufferSwitcher(BufferSwitcherState),
@@ -17,41 +19,65 @@ pub enum ActiveOverlay {
     Transient(TransientSpec),
 }
 
+pub struct CommandPaletteEntry {
+    pub meta: ActionMeta,
+    pub shortcut: Option<String>,
+}
+
 pub struct CommandPaletteState {
     pub input: TextEditorState,
     pub selected: usize,
-    pub items: Vec<ActionMeta>,
+    pub items: Vec<CommandPaletteEntry>,
 }
 
 impl CommandPaletteState {
-    pub fn new(items: Vec<ActionMeta>, scheme_id: &str) -> Self {
+    pub fn new(items: Vec<CommandPaletteEntry>, scheme_id: &str) -> Self {
         Self {
             input: TextEditorState::single_line("", scheme_id)
                 .with_prompt("M-x ")
-                .with_placeholder("Command or `open <uri>` (C-n/C-p select, Ret run)"),
+                .with_placeholder("Command or `open <uri>` (Orderless, C-n/C-p, Ret)"),
             selected: 0,
             items,
         }
     }
 
-    pub fn filtered(&self) -> Vec<&ActionMeta> {
-        let q = self.input.doc.text().to_lowercase();
-        let mut out: Vec<&ActionMeta> = self
+    pub fn filtered<'a>(
+        &'a self,
+        matcher: &dyn CompletionMatcher,
+    ) -> Vec<(&'a CommandPaletteEntry, CompletionMatch)> {
+        let query = self.input.doc.text();
+        let query_empty = query.trim().is_empty();
+        let mut out: Vec<(&CommandPaletteEntry, CompletionMatch)> = self
             .items
             .iter()
-            .filter(|m| {
-                q.is_empty()
-                    || m.id.0.to_lowercase().contains(&q)
-                    || m.description.to_lowercase().contains(&q)
-                    || m.category.to_lowercase().contains(&q)
+            .filter_map(|entry| {
+                let detail = match &entry.shortcut {
+                    Some(sc) => format!("{}  {}", entry.meta.description, sc),
+                    None => entry.meta.description.clone(),
+                };
+                let cand = CompletionCandidate {
+                    primary: &entry.meta.id.0,
+                    tag: &entry.meta.category,
+                    detail: &detail,
+                };
+                matcher.score(&query, &cand).map(|m| (entry, m))
             })
             .collect();
-        out.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+
+        if query_empty {
+            out.sort_by(|(a, _), (b, _)| a.meta.id.0.cmp(&b.meta.id.0));
+        } else {
+            out.sort_by(|(a, ma), (b, mb)| {
+                mb.score
+                    .cmp(&ma.score)
+                    .then_with(|| a.meta.id.0.cmp(&b.meta.id.0))
+            });
+        }
         out
     }
 
-    pub fn move_selection(&mut self, delta: isize) {
-        let len = self.filtered().len();
+    pub fn move_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
         if len == 0 {
             self.selected = 0;
             return;
@@ -77,25 +103,108 @@ impl BufferSwitcherState {
         }
     }
 
-    pub fn filtered(&self) -> Vec<&BufferInfo> {
-        let q = self.input.doc.text().to_lowercase();
-        self.buffers
+    pub fn filtered<'a>(
+        &'a self,
+        matcher: &dyn CompletionMatcher,
+    ) -> Vec<(&'a BufferInfo, CompletionMatch)> {
+        let query = self.input.doc.text();
+        let query_empty = query.trim().is_empty();
+        let mut out: Vec<(usize, &BufferInfo, CompletionMatch)> = self
+            .buffers
             .iter()
-            .filter(|b| {
-                q.is_empty()
-                    || b.title.to_lowercase().contains(&q)
-                    || b.uri.to_string().to_lowercase().contains(&q)
-                    || b.view_type.to_lowercase().contains(&q)
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                let uri_str = b.uri.to_string();
+                let cand = CompletionCandidate {
+                    primary: &b.title,
+                    tag: &b.view_type,
+                    detail: &uri_str,
+                };
+                matcher.score(&query, &cand).map(|m| (idx, b, m))
             })
-            .collect()
+            .collect();
+
+        if !query_empty {
+            out.sort_by(|(ia, _, ma), (ib, _, mb)| mb.score.cmp(&ma.score).then_with(|| ia.cmp(ib)));
+        }
+        out.into_iter().map(|(_, b, m)| (b, m)).collect()
     }
 
-    pub fn selected_buffer_id(&self) -> Option<BufferId> {
-        self.filtered().get(self.selected).map(|b| b.id)
+    pub fn selected_buffer_id(&self, matcher: &dyn CompletionMatcher) -> Option<BufferId> {
+        self.filtered(matcher)
+            .get(self.selected)
+            .map(|(b, _)| b.id)
     }
 
-    pub fn move_selection(&mut self, delta: isize) {
-        let len = self.filtered().len();
+    pub fn move_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+}
+
+pub struct KeyInspectorEntry {
+    pub binding: ResolvedBinding,
+    pub description: String,
+    pub primary_display: String,
+}
+
+/// Live-searchable Key Inspector (Emacs `counsel-descbinds` style) rendered in Vertico Minibuffer!
+pub struct KeyInspectorState {
+    pub context_summary: String,
+    pub input: TextEditorState,
+    pub selected: usize,
+    pub entries: Vec<KeyInspectorEntry>,
+}
+
+impl KeyInspectorState {
+    pub fn new(
+        context_summary: String,
+        entries: Vec<KeyInspectorEntry>,
+        scheme_id: &str,
+    ) -> Self {
+        Self {
+            context_summary,
+            input: TextEditorState::single_line("", scheme_id)
+                .with_prompt("Keys: ")
+                .with_placeholder("Search key or command (C-n/C-p select, Ret run, Esc close)"),
+            selected: 0,
+            entries,
+        }
+    }
+
+    pub fn filtered<'a>(
+        &'a self,
+        matcher: &dyn CompletionMatcher,
+    ) -> Vec<(&'a KeyInspectorEntry, CompletionMatch)> {
+        let query = self.input.doc.text();
+        let query_empty = query.trim().is_empty();
+        let mut out: Vec<(usize, &KeyInspectorEntry, CompletionMatch)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let detail = format!("{}  ({})", e.description, e.binding.context);
+                let cand = CompletionCandidate {
+                    primary: &e.primary_display,
+                    tag: &e.binding.source,
+                    detail: &detail,
+                };
+                matcher.score(&query, &cand).map(|m| (idx, e, m))
+            })
+            .collect();
+
+        if !query_empty {
+            out.sort_by(|(ia, _, ma), (ib, _, mb)| mb.score.cmp(&ma.score).then_with(|| ia.cmp(ib)));
+        }
+        out.into_iter().map(|(_, e, m)| (e, m)).collect()
+    }
+
+    pub fn move_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
         if len == 0 {
             self.selected = 0;
             return;
@@ -128,17 +237,15 @@ pub struct JobOverlayState {
     pub selected: usize,
 }
 
-pub struct KeyInspectorState {
-    pub context_summary: String,
-    pub bindings: Vec<ResolvedBinding>,
-    pub scroll: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct VerticoRow {
     pub primary: String,
     pub tag: String,
     pub detail: String,
+    /// Optional active keybinding shortcut pill rendered in Vertico (Emacs Marginalia style).
+    pub shortcut: Option<String>,
+    /// Matched char ranges `(start, end)` inside `primary` for Orderless match highlighting.
+    pub primary_highlights: Vec<(usize, usize)>,
     pub active_mark: bool,
 }
 
@@ -159,7 +266,7 @@ pub enum MinibufferRenderData {
     },
 }
 
-/// Modal overlays rendered over the workspace (Context Menu, Job Manager, Key Inspector, Transient).
+/// Modal overlays rendered over the workspace (Context Menu, Job Manager, Transient).
 #[derive(Debug, Clone)]
 pub enum OverlayRenderData {
     ContextMenu {
@@ -169,11 +276,6 @@ pub enum OverlayRenderData {
     JobManager {
         jobs: Vec<JobRecord>,
         selected: usize,
-    },
-    KeyInspector {
-        context_summary: String,
-        rows: Vec<(String, String, String, String)>,
-        scroll: usize,
     },
     Transient(TransientSpec),
 }

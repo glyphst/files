@@ -1,4 +1,5 @@
 use crate::action::{ActionInvocation, ActionMeta, TransientSpec};
+use crate::completion::CompletionMatcher;
 use crate::icons::TerminalCaps;
 use crate::input::KeyStroke;
 use crate::job::{CancelFlag, JobId, JobRecord};
@@ -7,7 +8,9 @@ use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
 use crate::theme::ThemeToken;
 use crate::ui::{DockOverlay, EditorRenderData, FocusId, ShellChromeConfig, UiNode};
 use crate::uri::Uri;
-use crate::vfs::{Badge, MetadataFetcher, VfsEntry, VfsProvider};
+use crate::vfs::{
+    Badge, ClipboardOp, FileClipboardState, MetadataFetcher, VfsEntry, VfsProvider,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::any::Any;
@@ -15,6 +18,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Workspace Tab identifier (Emacs `tab-bar` / Yazi Tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabId(pub u64);
 
 /// Viewport slot inside the tiling window tree (Emacs Window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -201,6 +208,10 @@ pub enum ViewCommand {
         base: ContextMenuSpec,
         context: MenuContext,
     },
+    /// Update the Kernel-shared file clipboard (enables cross-pane and cross-tab copy/cut/paste).
+    SetClipboard(FileClipboardState),
+    /// Clear the Kernel-shared file clipboard (e.g., after a successful Cut+Paste move).
+    ClearClipboard,
     Task(TaskRequest),
 }
 
@@ -209,6 +220,7 @@ pub struct ViewCtx {
     pub buffer_id: BufferId,
     pub active_edit_scheme: String,
     pub terminal_caps: TerminalCaps,
+    pub clipboard: FileClipboardState,
     commands: Vec<ViewCommand>,
 }
 
@@ -218,8 +230,29 @@ impl ViewCtx {
             buffer_id,
             active_edit_scheme,
             terminal_caps,
+            clipboard: FileClipboardState::default(),
             commands: Vec::new(),
         }
+    }
+
+    pub fn with_clipboard(mut self, clipboard: FileClipboardState) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
+    pub fn clipboard(&self) -> &FileClipboardState {
+        &self.clipboard
+    }
+
+    pub fn set_clipboard(&mut self, op: ClipboardOp, uris: Vec<Uri>) {
+        let state = FileClipboardState { op, uris };
+        self.clipboard = state.clone();
+        self.commands.push(ViewCommand::SetClipboard(state));
+    }
+
+    pub fn clear_clipboard(&mut self) {
+        self.clipboard = FileClipboardState::default();
+        self.commands.push(ViewCommand::ClearClipboard);
     }
 
     pub fn push(&mut self, cmd: ViewCommand) {
@@ -348,6 +381,7 @@ pub struct RenderCtx {
     pub viewport_height: u16,
     pub terminal_caps: TerminalCaps,
     pub chrome: ShellChromeConfig,
+    pub clipboard: FileClipboardState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,7 +390,7 @@ pub enum ActionResult {
     Ignored,
 }
 
-/// Trait implemented by every plugin-owned custom UI buffer (Miller, Editor, Git, Mail, Jobs, etc.).
+/// Trait implemented by every plugin-owned custom UI buffer (Files, Editor, Pager, Git, Mail, Jobs, etc.).
 pub trait PluginView: Send {
     fn view_type(&self) -> &'static str;
     fn title(&self) -> String;
@@ -394,7 +428,7 @@ pub trait PluginView: Send {
     /// Restore unsaved buffer text after XMonad `--resume` reload.
     fn restore_dirty_content(&mut self, _content: String) {}
 
-    /// If this view currently owns a single-line inline prompt (e.g., Miller Filter/Rename, Pager Search),
+    /// If this view currently owns a single-line inline prompt (e.g., Files Filter/Rename, Pager Search),
     /// return its render data so the Shell renders it cleanly inside the unified bottom Minibuffer!
     fn inline_minibuffer_render(&self, _focused: bool) -> Option<EditorRenderData> {
         None
@@ -418,6 +452,11 @@ pub trait PluginView: Send {
 pub trait ViewFactory: Send + Sync {
     fn view_type(&self) -> &'static str;
     fn supports_uri(&self, uri: &Uri, is_dir_hint: Option<bool>) -> Option<u32>;
+    /// Whether opening the same `(uri, view_type)` in another window/tab should reuse an existing
+    /// buffer instance (`true` for shared editors; `false` for independent `Files` browser panes!).
+    fn reusable(&self) -> bool {
+        true
+    }
     fn create(
         &self,
         uri: Uri,
@@ -452,6 +491,7 @@ pub trait PluginRegistrar {
     fn register_keybindings(&mut self, plugin_id: &'static str, f: Box<dyn FnOnce(&mut KeymapBuilder)>);
     fn register_hook(&mut self, hook: Box<dyn GlobalPluginHook>);
     fn register_context_menu_contributor(&mut self, contributor: ContextMenuContributor);
+    fn register_completion_matcher(&mut self, matcher: Arc<dyn CompletionMatcher>);
 }
 
 /// Top-level modular plugin trait (Bevy-inspired).
@@ -460,7 +500,7 @@ pub trait AppPlugin: Send + Sync + 'static {
     fn build(&self, reg: &mut dyn PluginRegistrar);
 }
 
-/// Tuple ergonomics so users can write `.add_plugins((MillerPlugin::default(), EditorPlugin, WhichKeyPlugin::default()))`.
+/// Tuple ergonomics so users can write `.add_plugins((FilesPlugin::default(), EditorPlugin, WhichKeyPlugin::default(), OrderlessPlugin::default()))`.
 pub trait PluginGroup {
     fn register_all(self, reg: &mut dyn PluginRegistrar);
 }

@@ -1,6 +1,6 @@
 use glyphst_core::{
     AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode, StatusBarRenderData,
-    VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
+    TabSummary, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, JobStatus, LayoutSize,
@@ -57,7 +57,13 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
         .sum::<u16>()
         .min(area.height / 2);
 
-    let mut constraints = vec![Constraint::Min(3)];
+    let tab_bar_h: u16 = if snap.tabs.len() > 1 { 1 } else { 0 };
+
+    let mut constraints = Vec::with_capacity(5);
+    if tab_bar_h > 0 {
+        constraints.push(Constraint::Length(tab_bar_h));
+    }
+    constraints.push(Constraint::Min(3));
     if dock_total_h > 0 {
         constraints.push(Constraint::Length(dock_total_h));
     }
@@ -73,11 +79,17 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
         .constraints(constraints)
         .split(area);
 
-    let main_area = chunks[0];
+    let mut idx = 0usize;
+    if tab_bar_h > 0 {
+        render_tab_bar(frame, chunks[idx], &snap.tabs, theme);
+        idx += 1;
+    }
+
+    let main_area = chunks[idx];
+    idx += 1;
     let mut meta = RenderFrameMeta { cursor_shape: None };
     render_split_node(frame, main_area, &snap.layout, snap, &mut meta);
 
-    let mut idx = 1usize;
     if dock_total_h > 0 {
         let dock_area = chunks[idx];
         idx += 1;
@@ -110,6 +122,68 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
     }
 
     meta
+}
+
+/// Auto-hiding Emacs `tab-bar` / Yazi Tabs strip (rendered only when 2+ tabs exist).
+fn render_tab_bar(frame: &mut Frame, area: Rect, tabs: &[TabSummary], theme: &Theme) {
+    let bar_bg = to_color(theme.resolve_core(ThemeToken::BgHeader));
+    let active_bg = to_color(theme.resolve_core(ThemeToken::BgElevated));
+    let accent = to_color(theme.resolve_core(ThemeToken::AccentPrimary));
+    let fg = to_color(theme.resolve_core(ThemeToken::FgPrimary));
+    let muted = to_color(theme.resolve_core(ThemeToken::FgMuted));
+
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    for t in tabs {
+        let split_suffix = if t.window_count > 1 {
+            format!(" ·{}", t.window_count)
+        } else {
+            String::new()
+        };
+        let label = format!(
+            " {}: {}{} ",
+            t.index + 1,
+            truncate_str(&t.title, 22),
+            split_suffix
+        );
+        if t.active {
+            spans.push(Span::styled("▌", Style::default().fg(accent).bg(active_bg)));
+            spans.push(Span::styled(
+                label.clone(),
+                Style::default()
+                    .fg(fg)
+                    .bg(active_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            used += 1 + label.chars().count();
+        } else {
+            spans.push(Span::styled(
+                label.clone(),
+                Style::default().fg(muted).bg(bar_bg),
+            ));
+            used += label.chars().count();
+        }
+        spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
+        used += 1;
+    }
+
+    let hint = " M-t new · M-1..9 tab ";
+    let width = area.width as usize;
+    if width > used + hint.chars().count() {
+        let pad = width - used - hint.chars().count();
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
+        spans.push(Span::styled(hint, Style::default().fg(muted).bg(bar_bg)));
+    } else if width > used {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(bar_bg),
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_bg)),
+        area,
+    );
 }
 
 fn render_split_node(
@@ -334,6 +408,20 @@ fn render_window_modeline(
     let mut right_spans = Vec::new();
     let mut right_len = 0usize;
 
+    if win.focused
+        && let Some(ref clip) = snap.status_bar.clipboard_summary
+    {
+        let ctxt = format!(" {clip} ");
+        right_len += ctxt.chars().count();
+        right_spans.push(Span::styled(
+            ctxt,
+            Style::default()
+                .fg(to_color(theme.resolve_core(ThemeToken::AccentSecondary)))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if win.focused && snap.status_bar.active_jobs > 0 {
         let jtxt = format!(
             " {} {} ",
@@ -447,6 +535,17 @@ fn render_global_modeline(
         let ctxt = format!(" ⚠ {} ", bar.conflict_count);
         right_len += ctxt.chars().count();
         right_spans.push(Span::styled(ctxt, Style::default().fg(err).bg(bg)));
+    }
+    if let Some(ref clip) = bar.clipboard_summary {
+        let ctxt = format!(" {clip} ");
+        right_len += ctxt.chars().count();
+        right_spans.push(Span::styled(
+            ctxt,
+            Style::default()
+                .fg(to_color(theme.resolve_core(ThemeToken::AccentSecondary)))
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     if bar.active_jobs > 0 {
         let jtxt = format!(
@@ -612,6 +711,14 @@ fn render_minibuffer(
                 selected + 1 - vis_h
             };
 
+            let has_shortcuts = rows.iter().any(|r| r.shortcut.is_some());
+            let primary_w: usize = if rows.iter().any(|r| r.primary.contains('→')) {
+                38
+            } else {
+                26
+            };
+            let shortcut_w: usize = if has_shortcuts { 13 } else { 0 };
+
             let lines: Vec<Line> = rows
                 .iter()
                 .enumerate()
@@ -620,30 +727,120 @@ fn render_minibuffer(
                 .map(|(i, row): (usize, &VerticoRow)| {
                     let is_sel = i == *selected;
                     let rbg = if is_sel { sel_bg } else { mini_bg };
-                    let marker = if is_sel { "▌" } else if row.active_mark { "*" } else { " " };
-                    let pad = (parts[2].width as usize).saturating_sub(
-                        2 + 28 + row.tag.chars().count() + 4 + row.detail.chars().count(),
-                    );
-                    Line::from(vec![
+                    let marker = if is_sel {
+                        "▌"
+                    } else if row.active_mark {
+                        "*"
+                    } else {
+                        " "
+                    };
+
+                    let mut spans = vec![
                         Span::styled(
                             marker,
-                            Style::default().fg(if is_sel { accent } else { leader }).bg(rbg),
-                        ),
-                        Span::styled(
-                            format!(" {:<28}", truncate_str(&row.primary, 28)),
                             Style::default()
-                                .fg(if is_sel { fg } else { accent })
-                                .bg(rbg)
-                                .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                                .fg(if is_sel { accent } else { leader })
+                                .bg(rbg),
                         ),
-                        Span::styled(format!("[{:<6}] ", row.tag), Style::default().fg(muted).bg(rbg)),
-                        Span::styled(row.detail.clone(), Style::default().fg(fg).bg(rbg)),
-                        Span::styled(" ".repeat(pad), Style::default().bg(rbg)),
-                    ])
+                        Span::styled(" ", Style::default().bg(rbg)),
+                    ];
+
+                    // Render primary label with Orderless match char highlights!
+                    let base_style = Style::default()
+                        .fg(if is_sel { fg } else { accent })
+                        .bg(rbg)
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        });
+                    let hl_style = Style::default()
+                        .fg(leader)
+                        .bg(rbg)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+                    let truncated_primary = truncate_str(&row.primary, primary_w);
+                    let p_len = truncated_primary.chars().count();
+                    push_highlighted_spans(
+                        &mut spans,
+                        &truncated_primary,
+                        &row.primary_highlights,
+                        base_style,
+                        hl_style,
+                    );
+                    if p_len < primary_w {
+                        spans.push(Span::styled(
+                            " ".repeat(primary_w - p_len),
+                            Style::default().bg(rbg),
+                        ));
+                    }
+
+                    // Optional keybinding shortcut pill (Emacs Marginalia style)
+                    if has_shortcuts {
+                        if let Some(ref sc) = row.shortcut {
+                            let pill = format!(" {:<11} ", format!("[{}]", truncate_str(sc, 9)));
+                            spans.push(Span::styled(
+                                pill,
+                                Style::default()
+                                    .fg(leader)
+                                    .bg(rbg)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        } else {
+                            spans.push(Span::styled(
+                                " ".repeat(shortcut_w),
+                                Style::default().bg(rbg),
+                            ));
+                        }
+                    }
+
+                    let tag_str = format!(" [{:<6}] ", truncate_str(&row.tag, 6));
+                    let used_w = 2 + primary_w + shortcut_w + tag_str.chars().count();
+                    let avail_detail = (parts[2].width as usize).saturating_sub(used_w);
+                    let detail_str = truncate_str(&row.detail, avail_detail);
+                    let pad = avail_detail.saturating_sub(detail_str.chars().count());
+
+                    spans.push(Span::styled(tag_str, Style::default().fg(muted).bg(rbg)));
+                    spans.push(Span::styled(detail_str, Style::default().fg(fg).bg(rbg)));
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(rbg)));
+                    }
+                    Line::from(spans)
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), parts[2]);
         }
+    }
+}
+
+fn push_highlighted_spans(
+    out: &mut Vec<Span<'static>>,
+    text: &str,
+    highlights: &[(usize, usize)],
+    base_style: Style,
+    hl_style: Style,
+) {
+    if highlights.is_empty() {
+        out.push(Span::styled(text.to_string(), base_style));
+        return;
+    }
+    let mut run = String::new();
+    let mut run_hl: Option<bool> = None;
+    for (idx, ch) in text.chars().enumerate() {
+        let is_hl = highlights.iter().any(|&(s, e)| idx >= s && idx < e);
+        if let Some(prev) = run_hl
+            && prev != is_hl
+        {
+            out.push(Span::styled(
+                std::mem::take(&mut run),
+                if prev { hl_style } else { base_style },
+            ));
+        }
+        run.push(ch);
+        run_hl = Some(is_hl);
+    }
+    if let Some(prev) = run_hl {
+        out.push(Span::styled(run, if prev { hl_style } else { base_style }));
     }
 }
 
@@ -748,7 +945,7 @@ fn render_ui_node(
                 Axis::Horizontal => Direction::Horizontal,
                 Axis::Vertical => Direction::Vertical,
             };
-            // Render crisp 1-cell vertical dividers between horizontal Split children (e.g., Miller's 3 columns!)
+            // Render crisp 1-cell vertical dividers between horizontal Split children (e.g., Files' 3 columns!)
             if *axis == Axis::Horizontal && children.len() > 1 && area.width as usize >= children.len() * 4 {
                 let mut constraints = Vec::with_capacity(children.len() * 2 - 1);
                 for (i, &r) in ratios.iter().enumerate() {
@@ -1506,45 +1703,6 @@ fn render_overlay(
                             Style::default().fg(fg).bg(row_bg),
                         ),
                         Span::styled(st_text, Style::default().fg(st_color).bg(row_bg)),
-                    ])
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(lines), inner);
-        }
-        OverlayRenderData::KeyInspector {
-            context_summary,
-            rows,
-            scroll,
-        } => {
-            let popup = centered_rect(84, 75, area);
-            frame.render_widget(Clear, popup);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border))
-                .title(format!(
-                    " Key Inspector [ {context_summary} ] (C-n/C-p/j/k scroll, q/Esc close) "
-                ))
-                .style(Style::default().bg(bg));
-            let inner = block.inner(popup);
-            frame.render_widget(block, popup);
-
-            let lines: Vec<Line> = rows
-                .iter()
-                .skip(*scroll)
-                .take(inner.height as usize)
-                .map(|(chord, act, src, ctx)| {
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" {:<16}", chord),
-                            Style::default()
-                                .fg(leader)
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("{:<28}", act), Style::default().fg(fg).bg(bg)),
-                        Span::styled(format!("[{src:<10}] "), Style::default().fg(border).bg(bg)),
-                        Span::styled(ctx.clone(), Style::default().fg(muted).bg(bg)),
                     ])
                 })
                 .collect();

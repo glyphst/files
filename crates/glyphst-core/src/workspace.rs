@@ -1,4 +1,4 @@
-use glyphst_sdk::{Axis, BufferId, PluginView, Uri, WindowId};
+use glyphst_sdk::{Axis, BufferId, PluginView, TabId, Uri, WindowId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -218,6 +218,59 @@ impl WindowState {
     }
 }
 
+/// Independent workspace Tab (Emacs `tab-bar` / Yazi Tabs):
+/// owns its own tiling split layout and windows, while sharing `BufferStore` & `FileClipboard`.
+#[derive(Debug, Clone)]
+pub struct TabState {
+    pub id: TabId,
+    pub layout: SplitNode,
+    layout_history: Vec<SplitNode>,
+    pub zoomed_window: Option<WindowId>,
+    pub active_window: WindowId,
+    pub windows: HashMap<WindowId, WindowState>,
+}
+
+impl TabState {
+    pub fn new(id: TabId, win_id: WindowId, buf_id: BufferId) -> Self {
+        let mut windows = HashMap::new();
+        windows.insert(win_id, WindowState::new(win_id, buf_id));
+        Self {
+            id,
+            layout: SplitNode::Leaf(win_id),
+            layout_history: Vec::new(),
+            zoomed_window: None,
+            active_window: win_id,
+            windows,
+        }
+    }
+
+    pub fn effective_layout(&self) -> SplitNode {
+        if let Some(zoomed) = self.zoomed_window
+            && self.windows.contains_key(&zoomed)
+        {
+            return SplitNode::Leaf(zoomed);
+        }
+        self.layout.clone()
+    }
+
+    pub fn push_layout_history(&mut self) {
+        self.layout_history.push(self.layout.clone());
+        if self.layout_history.len() > 32 {
+            self.layout_history.remove(0);
+        }
+    }
+}
+
+/// Summary rendered in the auto-hiding top Tab Bar (visible when `tabs.len() > 1`).
+#[derive(Debug, Clone)]
+pub struct TabSummary {
+    pub id: TabId,
+    pub index: usize,
+    pub title: String,
+    pub active: bool,
+    pub window_count: usize,
+}
+
 /// Summary info for Buffer Switcher overlay & Plan 9 `state:///buffers`.
 #[derive(Debug, Clone)]
 pub struct BufferInfo {
@@ -229,12 +282,20 @@ pub struct BufferInfo {
     pub active_in_focused_window: bool,
 }
 
-/// Serializable workspace snapshot prepared for Phase D XMonad-style `--resume` reload.
+/// Serializable tab state stored inside `SessionSnapshot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionSnapshot {
+pub struct TabSnapshot {
+    pub id: TabId,
     pub layout: SplitNode,
     pub active_window: WindowId,
     pub windows: Vec<WindowState>,
+}
+
+/// Serializable workspace snapshot for XMonad-style `--resume` hot-reload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub tabs: Vec<TabSnapshot>,
+    pub active_tab: usize,
     pub buffers: Vec<BufferSnapshot>,
     pub edit_scheme: String,
     pub theme_name: String,
@@ -251,61 +312,82 @@ pub struct BufferSnapshot {
     pub dirty_content: Option<String>,
 }
 
-/// Modernized Emacs Buffer + Tiling Window manager.
-/// - Buffers live independently in `buffers` and outlive individual windows.
-/// - Windows tile in `layout` and maintain per-window back/forward buffer stacks (`open on top`).
-/// - Supports window zoom (`Alt-z`) and Emacs `winner-undo` layout history.
+/// Modernized Emacs Tab + Buffer + Tiling Window manager.
+/// - Buffers live independently in `buffers` and are shared across tabs & windows.
+/// - Each `TabState` owns its own tiling `SplitNode` layout and per-window buffer stacks.
+/// - Supports window zoom (`Alt-z`), Emacs `winner-undo` layout history, and Yazi-style multi-tabs.
 pub struct Workspace {
-    pub layout: SplitNode,
-    layout_history: Vec<SplitNode>,
-    pub zoomed_window: Option<WindowId>,
-    pub active_window: WindowId,
-    pub windows: HashMap<WindowId, WindowState>,
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
     pub buffers: HashMap<BufferId, Box<dyn PluginView>>,
     mru_buffers: Vec<BufferId>,
+    next_tab_id: u64,
     next_window_id: u64,
     next_buffer_id: u64,
 }
 
 impl Workspace {
     pub fn new(win_id: WindowId, buf_id: BufferId, initial_view: Box<dyn PluginView>) -> Self {
-        let mut windows = HashMap::new();
-        windows.insert(win_id, WindowState::new(win_id, buf_id));
         let mut buffers = HashMap::new();
         buffers.insert(buf_id, initial_view);
+        let tab = TabState::new(TabId(1), win_id, buf_id);
         Self {
-            layout: SplitNode::Leaf(win_id),
-            layout_history: Vec::new(),
-            zoomed_window: None,
-            active_window: win_id,
-            windows,
+            tabs: vec![tab],
+            active_tab: 0,
             buffers,
             mru_buffers: vec![buf_id],
+            next_tab_id: 2,
             next_window_id: win_id.0 + 1,
             next_buffer_id: buf_id.0 + 1,
         }
     }
 
     pub fn from_restored(
-        layout: SplitNode,
-        active_window: WindowId,
-        windows: HashMap<WindowId, WindowState>,
+        tabs: Vec<TabState>,
+        active_tab: usize,
         buffers: HashMap<BufferId, Box<dyn PluginView>>,
         mru_buffers: Vec<BufferId>,
     ) -> Self {
-        let next_window_id = windows.keys().map(|w| w.0).max().unwrap_or(0) + 1;
+        let next_tab_id = tabs.iter().map(|t| t.id.0).max().unwrap_or(0) + 1;
+        let next_window_id = tabs
+            .iter()
+            .flat_map(|t| t.windows.keys().map(|w| w.0))
+            .max()
+            .unwrap_or(0)
+            + 1;
         let next_buffer_id = buffers.keys().map(|b| b.0).max().unwrap_or(0) + 1;
+        let active_tab = active_tab.min(tabs.len().saturating_sub(1));
         Self {
-            layout,
-            layout_history: Vec::new(),
-            zoomed_window: None,
-            active_window,
-            windows,
+            tabs,
+            active_tab,
             buffers,
             mru_buffers,
+            next_tab_id,
             next_window_id,
             next_buffer_id,
         }
+    }
+
+    pub fn active_tab_state(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn active_tab_state_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn active_window_id(&self) -> WindowId {
+        self.active_tab_state().active_window
+    }
+
+    pub fn active_windows(&self) -> &HashMap<WindowId, WindowState> {
+        &self.active_tab_state().windows
+    }
+
+    pub fn alloc_tab_id(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        id
     }
 
     pub fn alloc_window_id(&mut self) -> WindowId {
@@ -321,9 +403,8 @@ impl Workspace {
     }
 
     pub fn active_buffer_id(&self) -> Option<BufferId> {
-        self.windows
-            .get(&self.active_window)
-            .map(|w| w.active_buffer)
+        let tab = self.active_tab_state();
+        tab.windows.get(&tab.active_window).map(|w| w.active_buffer)
     }
 
     pub fn active_view(&self) -> Option<&dyn PluginView> {
@@ -337,12 +418,11 @@ impl Workspace {
     }
 
     pub fn effective_layout(&self) -> SplitNode {
-        if let Some(zoomed) = self.zoomed_window
-            && self.windows.contains_key(&zoomed)
-        {
-            return SplitNode::Leaf(zoomed);
-        }
-        self.layout.clone()
+        self.active_tab_state().effective_layout()
+    }
+
+    pub fn has_dirty_buffers(&self) -> usize {
+        self.buffers.values().filter(|v| v.is_dirty()).count()
     }
 
     pub fn register_buffer(&mut self, id: BufferId, view: Box<dyn PluginView>) {
@@ -366,12 +446,92 @@ impl Workspace {
         })
     }
 
+    /// Open a brand-new workspace tab displaying `buf_id` and focus it.
+    pub fn new_tab(&mut self, buf_id: BufferId) -> (TabId, WindowId) {
+        let tab_id = self.alloc_tab_id();
+        let win_id = self.alloc_window_id();
+        let tab = TabState::new(tab_id, win_id, buf_id);
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.touch_mru(buf_id);
+        (tab_id, win_id)
+    }
+
+    /// Close the active workspace tab (buffers remain alive in `BufferStore`).
+    pub fn close_active_tab(&mut self) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        self.tabs.remove(self.active_tab);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        if let Some(bid) = self.active_buffer_id() {
+            self.touch_mru(bid);
+        }
+        true
+    }
+
+    pub fn switch_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return false;
+        }
+        self.active_tab = index;
+        if let Some(bid) = self.active_buffer_id() {
+            self.touch_mru(bid);
+        }
+        true
+    }
+
+    pub fn next_tab(&mut self) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let next = (self.active_tab + 1) % self.tabs.len();
+        self.switch_tab(next)
+    }
+
+    pub fn prev_tab(&mut self) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let prev = if self.active_tab == 0 {
+            self.tabs.len() - 1
+        } else {
+            self.active_tab - 1
+        };
+        self.switch_tab(prev)
+    }
+
+    pub fn tab_summaries(&self) -> Vec<TabSummary> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let title = tab
+                    .windows
+                    .get(&tab.active_window)
+                    .and_then(|w| self.buffers.get(&w.active_buffer))
+                    .map(|v| v.title())
+                    .unwrap_or_else(|| format!("Tab {}", idx + 1));
+                TabSummary {
+                    id: tab.id,
+                    index: idx,
+                    title,
+                    active: idx == self.active_tab,
+                    window_count: tab.windows.len(),
+                }
+            })
+            .collect()
+    }
+
     /// Push a buffer on top of the active window's stack (Emacs `switch-to-buffer` / open-on-top flow).
     pub fn show_buffer_in_active(&mut self, buf_id: BufferId) -> bool {
         if !self.buffers.contains_key(&buf_id) {
             return false;
         }
-        if let Some(win) = self.windows.get_mut(&self.active_window) {
+        let active_win = self.active_tab_state().active_window;
+        if let Some(win) = self.active_tab_state_mut().windows.get_mut(&active_win) {
             win.push_buffer(buf_id);
             self.touch_mru(buf_id);
             true
@@ -381,7 +541,8 @@ impl Workspace {
     }
 
     pub fn pop_buffer_in_active(&mut self) -> bool {
-        let Some(win) = self.windows.get_mut(&self.active_window) else {
+        let tab = &mut self.tabs[self.active_tab];
+        let Some(win) = tab.windows.get_mut(&tab.active_window) else {
             return false;
         };
         let ok = win.pop_back(&self.buffers);
@@ -393,7 +554,8 @@ impl Workspace {
     }
 
     pub fn forward_buffer_in_active(&mut self) -> bool {
-        let Some(win) = self.windows.get_mut(&self.active_window) else {
+        let tab = &mut self.tabs[self.active_tab];
+        let Some(win) = tab.windows.get_mut(&tab.active_window) else {
             return false;
         };
         let ok = win.step_forward(&self.buffers);
@@ -405,27 +567,30 @@ impl Workspace {
     }
 
     pub fn split_active_with_buffer(&mut self, axis: Axis, buf_id: BufferId) -> WindowId {
-        self.push_layout_history();
-        self.zoomed_window = None;
         let new_win = self.alloc_window_id();
-        self.windows.insert(new_win, WindowState::new(new_win, buf_id));
-        self.layout.split_leaf(self.active_window, axis, new_win);
-        self.active_window = new_win;
+        let tab = self.active_tab_state_mut();
+        tab.push_layout_history();
+        tab.zoomed_window = None;
+        let active_win = tab.active_window;
+        tab.windows.insert(new_win, WindowState::new(new_win, buf_id));
+        tab.layout.split_leaf(active_win, axis, new_win);
+        tab.active_window = new_win;
         self.touch_mru(buf_id);
         new_win
     }
 
     /// Close active window viewport ONLY (Emacs `delete-window`); buffers remain alive in `BufferStore`.
     pub fn close_active_window(&mut self) -> bool {
-        if self.windows.len() <= 1 {
+        let tab = self.active_tab_state_mut();
+        if tab.windows.len() <= 1 {
             return false;
         }
-        self.push_layout_history();
-        self.zoomed_window = None;
-        let closing = self.active_window;
-        if let Some(next_focus) = self.layout.remove_leaf(closing) {
-            self.windows.remove(&closing);
-            self.active_window = next_focus;
+        tab.push_layout_history();
+        tab.zoomed_window = None;
+        let closing = tab.active_window;
+        if let Some(next_focus) = tab.layout.remove_leaf(closing) {
+            tab.windows.remove(&closing);
+            tab.active_window = next_focus;
             if let Some(bid) = self.active_buffer_id() {
                 self.touch_mru(bid);
             }
@@ -435,7 +600,7 @@ impl Workspace {
         }
     }
 
-    /// Kill a buffer (Emacs `kill-buffer`). Any windows displaying it pop back or fall back to another live buffer.
+    /// Kill a buffer (Emacs `kill-buffer`). Any windows across any tab displaying it pop back or fall back.
     pub fn kill_buffer(&mut self, target: BufferId) -> Result<(), String> {
         if self.buffers.len() <= 1 {
             return Err("Cannot kill the last remaining buffer".into());
@@ -447,38 +612,42 @@ impl Workspace {
         self.mru_buffers.retain(|b| *b != target);
         let fallback = self.mru_buffers[0];
 
-        for win in self.windows.values_mut() {
-            win.back_stack.retain(|b| *b != target);
-            win.forward_stack.retain(|b| *b != target);
-            if win.active_buffer == target && !win.pop_back(&self.buffers) {
-                win.active_buffer = fallback;
+        for tab in &mut self.tabs {
+            for win in tab.windows.values_mut() {
+                win.back_stack.retain(|b| *b != target);
+                win.forward_stack.retain(|b| *b != target);
+                if win.active_buffer == target && !win.pop_back(&self.buffers) {
+                    win.active_buffer = fallback;
+                }
             }
         }
         Ok(())
     }
 
     pub fn toggle_zoom(&mut self) -> bool {
-        if self.zoomed_window == Some(self.active_window) {
-            self.zoomed_window = None;
+        let tab = self.active_tab_state_mut();
+        if tab.zoomed_window == Some(tab.active_window) {
+            tab.zoomed_window = None;
             false
-        } else if self.windows.len() > 1 {
-            self.zoomed_window = Some(self.active_window);
+        } else if tab.windows.len() > 1 {
+            tab.zoomed_window = Some(tab.active_window);
             true
         } else {
             false
         }
     }
 
-    /// Emacs `winner-undo`: restore previous split layout.
+    /// Emacs `winner-undo`: restore previous split layout in the active tab.
     pub fn undo_layout(&mut self) -> bool {
-        while let Some(prev) = self.layout_history.pop() {
+        let tab = self.active_tab_state_mut();
+        while let Some(prev) = tab.layout_history.pop() {
             let mut leaves = Vec::new();
             prev.collect_leaves(&mut leaves);
-            if leaves.iter().all(|w| self.windows.contains_key(w)) {
-                self.layout = prev;
-                self.zoomed_window = None;
-                if !leaves.contains(&self.active_window) {
-                    self.active_window = self.layout.first_leaf();
+            if leaves.iter().all(|w| tab.windows.contains_key(w)) {
+                tab.layout = prev;
+                tab.zoomed_window = None;
+                if !leaves.contains(&tab.active_window) {
+                    tab.active_window = tab.layout.first_leaf();
                 }
                 return true;
             }
@@ -487,9 +656,10 @@ impl Workspace {
     }
 
     pub fn focus_direction(&mut self, dx: i32, dy: i32) -> bool {
-        self.zoomed_window = None;
+        let tab = self.active_tab_state_mut();
+        tab.zoomed_window = None;
         let mut rects = Vec::new();
-        self.layout.collect_rects(
+        tab.layout.collect_rects(
             NormalizedRect {
                 x: 0,
                 y: 0,
@@ -500,7 +670,7 @@ impl Workspace {
         );
         let Some((_, cur)) = rects
             .iter()
-            .find(|(id, _)| *id == self.active_window)
+            .find(|(id, _)| *id == tab.active_window)
             .copied()
         else {
             return false;
@@ -510,7 +680,7 @@ impl Workspace {
 
         let mut best: Option<(i64, WindowId)> = None;
         for (id, r) in rects {
-            if id == self.active_window {
+            if id == tab.active_window {
                 continue;
             }
             let rx = (r.x + r.w / 2) as i64;
@@ -530,7 +700,7 @@ impl Workspace {
             }
         }
         if let Some((_, target)) = best {
-            self.active_window = target;
+            tab.active_window = target;
             if let Some(bid) = self.active_buffer_id() {
                 self.touch_mru(bid);
             }
@@ -559,8 +729,20 @@ impl Workspace {
     }
 
     pub fn snapshot(&self, edit_scheme: &str, theme_name: &str) -> SessionSnapshot {
-        let mut windows: Vec<WindowState> = self.windows.values().cloned().collect();
-        windows.sort_by_key(|w| w.id.0);
+        let tabs: Vec<TabSnapshot> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let mut windows: Vec<WindowState> = tab.windows.values().cloned().collect();
+                windows.sort_by_key(|w| w.id.0);
+                TabSnapshot {
+                    id: tab.id,
+                    layout: tab.layout.clone(),
+                    active_window: tab.active_window,
+                    windows,
+                }
+            })
+            .collect();
         let mut buffers: Vec<BufferSnapshot> = self
             .buffers
             .iter()
@@ -574,19 +756,11 @@ impl Workspace {
             .collect();
         buffers.sort_by_key(|b| b.id.0);
         SessionSnapshot {
-            layout: self.layout.clone(),
-            active_window: self.active_window,
-            windows,
+            tabs,
+            active_tab: self.active_tab,
             buffers,
             edit_scheme: edit_scheme.to_string(),
             theme_name: theme_name.to_string(),
-        }
-    }
-
-    fn push_layout_history(&mut self) {
-        self.layout_history.push(self.layout.clone());
-        if self.layout_history.len() > 32 {
-            self.layout_history.remove(0);
         }
     }
 }

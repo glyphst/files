@@ -27,6 +27,34 @@ impl Badge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ClipboardOp {
+    #[default]
+    Copy,
+    Cut,
+}
+
+/// Kernel-shared file clipboard enabling cross-pane and cross-tab copy/cut/paste (Yazi-style!).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileClipboardState {
+    pub op: ClipboardOp,
+    pub uris: Vec<Uri>,
+}
+
+impl FileClipboardState {
+    pub fn is_empty(&self) -> bool {
+        self.uris.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.uris.len()
+    }
+
+    pub fn contains(&self, uri: &Uri) -> bool {
+        self.uris.iter().any(|u| u == uri)
+    }
+}
+
 /// Uniform node returned by any Semantic VFS provider.
 #[derive(Debug, Clone)]
 pub struct VfsEntry {

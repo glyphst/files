@@ -7,7 +7,9 @@ use glyphst_sdk::{
     OpenTarget, PluginView, RenderCtx, StyledSpan, ThemeToken, UiNode, Uri, ViewCtx, ViewFactory,
     ViewMessage,
 };
+use std::cell::Cell;
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 pub const ACTION_PAGER_QUIT: &str = "pager.quit";
 pub const ACTION_PAGER_EDIT: &str = "pager.edit";
@@ -18,6 +20,7 @@ pub const ACTION_PAGER_PAGE_UP: &str = "pager.page_up";
 pub const ACTION_PAGER_SEARCH_NEXT: &str = "pager.search_next";
 pub const ACTION_PAGER_SEARCH_PREV: &str = "pager.search_prev";
 pub const ACTION_PAGER_TOGGLE_MD: &str = "pager.toggle_markdown";
+pub const ACTION_PAGER_TOGGLE_WRAP: &str = "pager.toggle_wrap";
 
 pub(crate) struct PagerViewFactory {
     pub highlighter: Arc<TreeSitterHighlighter>,
@@ -70,6 +73,9 @@ pub struct PagerView {
 
     scroll_row: usize,
     scroll_col: usize,
+    soft_wrap: bool,
+    last_content_width: Cell<usize>,
+    last_visible_rows: Cell<usize>,
     markdown_reader_mode: bool,
 
     search_query: String,
@@ -99,6 +105,9 @@ impl PagerView {
             highlights: Vec::new(),
             scroll_row: 0,
             scroll_col: 0,
+            soft_wrap: false,
+            last_content_width: Cell::new(80),
+            last_visible_rows: Cell::new(24),
             markdown_reader_mode: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -137,6 +146,39 @@ impl PagerView {
 
     fn max_scroll_row(&self) -> usize {
         self.lines.len().saturating_sub(1)
+    }
+
+    /// Maximum legal horizontal scroll offset.
+    /// Returns `0` whenever soft-wrapping is enabled, Markdown Reader mode is active,
+    /// or no visible line actually overflows the current code-column width.
+    pub fn max_horizontal_scroll(&self) -> usize {
+        if self.soft_wrap || self.markdown_reader_mode || self.loading || self.binary_size.is_some()
+        {
+            return 0;
+        }
+        let content_width = self.last_content_width.get().max(1);
+        let vis_rows = self.last_visible_rows.get().max(1);
+        let max_line_width = self
+            .lines
+            .iter()
+            .skip(self.scroll_row)
+            .take(vis_rows)
+            .map(|l| UnicodeWidthStr::width(l.as_str()))
+            .max()
+            .unwrap_or(0);
+        max_line_width.saturating_sub(content_width)
+    }
+
+    pub fn scroll_col(&self) -> usize {
+        self.scroll_col
+    }
+
+    pub fn is_soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
+    fn clamp_horizontal_scroll(&mut self) {
+        self.scroll_col = self.scroll_col.min(self.max_horizontal_scroll());
     }
 
     fn recompute_matches(&mut self) {
@@ -325,11 +367,21 @@ impl PluginView for PagerView {
         let total = self.lines.len().max(1);
         let pct = ((self.scroll_row + 1) * 100 / total).min(100);
         let lang = self.language.unwrap_or("text");
+        let mut suffix = format!("[{lang}]");
+        if self.soft_wrap && !self.markdown_reader_mode {
+            suffix.push_str(" [wrap]");
+        } else if self.scroll_col > 0 {
+            suffix.push_str(&format!(" [+{}c]", self.scroll_col));
+        }
         if self.search_query.is_empty() {
-            Some(format!("Ln {}/{} ({pct}%)  [{lang}]", self.scroll_row + 1, total))
+            Some(format!(
+                "Ln {}/{} ({pct}%)  {suffix}",
+                self.scroll_row + 1,
+                total
+            ))
         } else {
             Some(format!(
-                "/{} ({} hits)  Ln {}/{}",
+                "/{} ({} hits)  Ln {}/{}  {suffix}",
                 self.search_query,
                 self.search_matches.len(),
                 self.scroll_row + 1,
@@ -372,7 +424,7 @@ impl PluginView for PagerView {
                         self.uri.file_name().unwrap_or(self.uri.path())
                     ))
                     .bold()],
-                    vec![StyledSpan::plain(format!("Size: {sz} bytes (press q or h to return)")).dim()],
+                    vec![StyledSpan::plain(format!("Size: {sz} bytes (press q to return)")).dim()],
                 ],
                 scroll_offset: 0,
                 wrap: true,
@@ -395,11 +447,20 @@ impl PluginView for PagerView {
         }
 
         let vis_rows = ctx.viewport_height.saturating_sub(2).max(1) as usize;
+        let total = self.lines.len().max(1);
+        let digits = total.to_string().len().max(3);
+        let gutter_width = digits + 4; // " {:>digits$} │ "
+        let content_width = (ctx.viewport_width as usize)
+            .saturating_sub(gutter_width)
+            .max(1);
+        self.last_content_width.set(content_width);
+        self.last_visible_rows.set(vis_rows);
+
         let lines = self.render_bat_lines(vis_rows);
         UiNode::RichText {
             lines,
             scroll_offset: 0,
-            wrap: false,
+            wrap: self.soft_wrap,
             bg: Some(ThemeToken::BgPanel.into()),
             border: None,
             title: None,
@@ -410,51 +471,71 @@ impl PluginView for PagerView {
         match action.id.as_str() {
             universal::NAV_DOWN => {
                 self.scroll_row = (self.scroll_row + 1).min(self.max_scroll_row());
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             universal::NAV_UP => {
                 self.scroll_row = self.scroll_row.saturating_sub(1);
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             universal::NAV_RIGHT => {
-                self.scroll_col = self.scroll_col.saturating_add(4);
+                let max_col = self.max_horizontal_scroll();
+                if max_col > 0 {
+                    self.scroll_col = (self.scroll_col + 4).min(max_col);
+                }
                 ActionResult::Handled
             }
             universal::NAV_LEFT => {
-                // Smart `h`: scroll left when scrolled horizontally, otherwise pop back to Miller!
-                if self.scroll_col > 0 {
+                if self.max_horizontal_scroll() > 0 && self.scroll_col > 0 {
                     self.scroll_col = self.scroll_col.saturating_sub(4);
-                } else {
-                    ctx.pop_buffer();
                 }
                 ActionResult::Handled
             }
             ACTION_PAGER_HALF_DOWN | universal::NAV_PAGE_DOWN => {
                 self.scroll_row = (self.scroll_row + 15).min(self.max_scroll_row());
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             ACTION_PAGER_HALF_UP | universal::NAV_PAGE_UP => {
                 self.scroll_row = self.scroll_row.saturating_sub(15);
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             ACTION_PAGER_PAGE_DOWN => {
                 self.scroll_row = (self.scroll_row + 30).min(self.max_scroll_row());
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             ACTION_PAGER_PAGE_UP => {
                 self.scroll_row = self.scroll_row.saturating_sub(30);
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             universal::NAV_TOP => {
                 self.scroll_row = 0;
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             universal::NAV_BOTTOM => {
                 self.scroll_row = self.max_scroll_row();
+                self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
             ACTION_PAGER_QUIT => {
                 ctx.pop_buffer();
+                ActionResult::Handled
+            }
+            ACTION_PAGER_TOGGLE_WRAP => {
+                self.soft_wrap = !self.soft_wrap;
+                if self.soft_wrap {
+                    self.scroll_col = 0;
+                }
+                ctx.set_status(if self.soft_wrap {
+                    "Soft wrap enabled"
+                } else {
+                    "Soft wrap disabled (horizontal scroll enabled on long lines)"
+                });
                 ActionResult::Handled
             }
             ACTION_PAGER_EDIT | universal::ITEM_EDIT => {

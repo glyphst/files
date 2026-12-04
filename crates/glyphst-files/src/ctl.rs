@@ -51,7 +51,7 @@ pub async fn run_ctl(args: &[String]) -> Result<()> {
         "open" => {
             let uri = args
                 .get(1)
-                .context("usage: glyphst-files ctl open <uri> [--view pager|editor|miller] [--split]")?;
+                .context("usage: glyphst-files ctl open <uri> [--view pager|editor|files] [--split]")?;
             let mut view: Option<String> = None;
             let mut target = "same_window";
             let mut i = 2;
@@ -127,7 +127,7 @@ fn print_usage() {
            glyphst-files ctl query <uri>        (e.g. state:///buffers, state:///jobs)\n  \
            glyphst-files ctl list <uri>         (e.g. state:///, file:///tmp)\n  \
            glyphst-files ctl dispatch <action> [json_args]\n  \
-           glyphst-files ctl open <uri> [--view pager|editor|miller] [--split]\n  \
+           glyphst-files ctl open <uri> [--view pager|editor|files] [--split]\n  \
            glyphst-files ctl events             (stream live JSON events)\n  \
            glyphst-files ctl reload             (trigger XMonad compile & --resume reload)"
     );

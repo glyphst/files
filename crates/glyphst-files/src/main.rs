@@ -1,9 +1,11 @@
+mod config_init;
 mod ctl;
 
 use anyhow::Result;
 use glyphst_core::{GlyphstApp, ReloadConfig, SessionSnapshot};
 use glyphst_plugin_editor::EditorPlugin;
-use glyphst_plugin_miller::{formatters, MillerPlugin, SortBy};
+use glyphst_plugin_files::{formatters, FilesPlugin, SortBy};
+use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_sdk::{
     glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, Uri,
@@ -14,8 +16,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Pure XMonad-Rust composition entry point for `glyphst-files`.
-/// Themes, chrome, edit schemes, plugins, conditional Miller rules, context menus,
-/// Which-Key delay, reload pipeline, and keybindings are all composed in one language: Rust.
+/// Themes, chrome, edit schemes, plugins (Files, Editor/Pager, Which-Key, Orderless),
+/// conditional rules, context menus, reload pipeline, and keybindings are all pure Rust.
 fn build_app() -> GlyphstApp {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -25,7 +27,7 @@ fn build_app() -> GlyphstApp {
         .join("debug")
         .join("glyphst-files");
 
-    let miller = MillerPlugin::default()
+    let files = FilesPlugin::default()
         .show_hidden(false)
         .default_open_target(OpenTarget::SameWindow) // Emacs open-on-top! (`o` opens in split)
         .row_formatter(formatters::media_aware_row)
@@ -84,12 +86,14 @@ fn build_app() -> GlyphstApp {
             reload_bin,
         ))
         .add_plugins((
-            miller,
+            files,
             EditorPlugin,
             WhichKeyPlugin::default()
                 .enabled(true)
                 .delay(Duration::from_millis(250))
                 .max_columns(4),
+            // Emacs-style Orderless completion plugin (loaded by default; omit to use basic substring match).
+            OrderlessPlugin::default(),
         ))
         .keymap(|km| {
             // Example user override layer (always beats plugin defaults):
@@ -97,13 +101,39 @@ fn build_app() -> GlyphstApp {
         })
 }
 
+fn print_help() {
+    println!(
+        "glyphst-files — Pure XMonad-Rust keyboard-first file manager & super-app\n\n\
+         USAGE:\n  \
+           glyphst-files [OPTIONS] [PATH|URI]\n  \
+           glyphst-files init-config [--dir <path>] [--local-workspace <path>] [--force]\n  \
+           glyphst-files ctl <ping|query|list|dispatch|open|events|reload>\n\n\
+         OPTIONS:\n  \
+           --stock               Bypass user-compiled custom binary and run stock defaults\n  \
+           --resume <snapshot>   Internal flag used by XMonad execve hot-reload\n  \
+           -h, --help            Show this help message"
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        print_help();
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("ctl") {
         return ctl::run_ctl(&args[1..]).await;
     }
+
+    if args.first().map(String::as_str) == Some("init-config") {
+        return config_init::run_init_config(&args[1..]);
+    }
+
+    // XMonad Launcher Auto-Dispatch: transparently exec into user's compiled binary if present.
+    config_init::maybe_exec_custom_binary(&args)?;
 
     let mut resume_snapshot: Option<SessionSnapshot> = None;
     let mut start_arg: Option<String> = None;
@@ -117,6 +147,9 @@ async fn main() -> Result<()> {
                 i += 2;
                 continue;
             }
+        } else if args[i] == "--stock" {
+            i += 1;
+            continue;
         } else if start_arg.is_none() {
             start_arg = Some(args[i].clone());
         }
@@ -170,42 +203,131 @@ mod tests {
     use std::time::Instant;
     use tokio::sync::mpsc;
 
+    async fn drain_tasks(
+        app: &mut GlyphstApp,
+        tx: &mpsc::UnboundedSender<(glyphst_sdk::BufferId, glyphst_sdk::ViewMessage)>,
+        rx: &mut mpsc::UnboundedReceiver<(glyphst_sdk::BufferId, glyphst_sdk::ViewMessage)>,
+        max_msgs: usize,
+    ) {
+        for _ in 0..max_msgs {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(Some((bid, msg))) => {
+                    let next = app.deliver_message(bid, msg);
+                    app.spawn_tasks(next, tx);
+                }
+                _ => break,
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn full_integration_pager_default_vertico_minibuffer_and_modern_shortcuts() {
+    async fn full_integration_files_independent_splits_tabs_orderless_pager_and_q_quit() {
         let tmp = std::env::temp_dir().join(format!("glyphst_files_it_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let sub_dir = tmp.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
         let md_path = tmp.join("notes.md");
         std::fs::write(&md_path, "# Hello Glyphst\n\n```rust\nfn main() {}\n```\n").unwrap();
+        std::fs::write(sub_dir.join("nested.txt"), "inside sub\n").unwrap();
 
         let mut app = build_app();
+        assert_eq!(app.completion_matcher_id(), "orderless");
+
         let (tx, mut rx) = mpsc::unbounded_channel();
         let init_tasks = app.bootstrap(Uri::file(&tmp));
         app.spawn_tasks(init_tasks, &tx);
-
-        for _ in 0..3 {
-            if let Ok(Some((bid, msg))) =
-                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
-            {
-                let next = app.deliver_message(bid, msg);
-                app.spawn_tasks(next, &tx);
-            }
-        }
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
 
         let backend = TestBackend::new(110, 30);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        // 1. Default `Enter` on `notes.md` opens `bat`/`less` PagerView ON TOP of Miller!
+        // 1. Modeline displays `FILES` (never `MILLER`) and tab bar stays hidden with 1 tab!
+        let snap_init = app.render_snapshot(110, 30);
+        assert_eq!(snap_init.tabs.len(), 1);
+        assert_eq!(snap_init.status_bar.mode_label, "FILES");
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap_init);
+            })
+            .unwrap();
+        let init_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(init_buf.contains("FILES"));
+        assert!(!init_buf.contains("MILLER"));
+
+        // 2. Splitting `Files` (`Alt-v`) creates TWO independent Files buffers (zero mirroring!)
+        let split_tasks = app.handle_key(KeyStroke::parse("alt-v").unwrap());
+        app.spawn_tasks(split_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+        assert_eq!(app.workspace().unwrap().buffers.len(), 2);
+
+        // Navigate Window 2 into `sub` directory; Window 1 MUST stay in `tmp`!
+        let enter_sub = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(enter_sub, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::file(&sub_dir)
+        );
+        // Switch focus back to Window 1 -> still in `tmp`, NOT mirrored!
+        app.handle_key(KeyStroke::parse("alt-h").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::file(&tmp)
+        );
+
+        // Close split Window 2 (`alt-l`, `alt-q`)
+        app.handle_key(KeyStroke::parse("alt-l").unwrap());
+        app.handle_key(KeyStroke::parse("alt-q").unwrap());
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+
+        // 3. Open a 2nd independent Tab (`Alt-t`) -> top Tab Bar appears!
+        let tab_tasks = app.handle_key(KeyStroke::parse("alt-t").unwrap());
+        app.spawn_tasks(tab_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        let snap_tabs = app.render_snapshot(110, 30);
+        assert_eq!(snap_tabs.tabs.len(), 2);
+        assert!(snap_tabs.tabs[1].active);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap_tabs);
+            })
+            .unwrap();
+        let tab_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(tab_buf.contains("1:") && tab_buf.contains("2:"));
+
+        // Yank `notes.md` in Tab 2 (move down past `sub` dir to `notes.md`), verify shared clipboard pill in Tab 1!
+        let down_tasks = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(down_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        app.handle_key(KeyStroke::char('y'));
+        assert_eq!(app.clipboard().len(), 1);
+
+        // Switch back to Tab 1 (`Alt-1`) -> clipboard badge visible across tabs!
+        app.handle_key(KeyStroke::parse("alt-1").unwrap());
+        let snap_t1 = app.render_snapshot(110, 30);
+        assert!(snap_t1.tabs[0].active);
+        assert!(snap_t1.status_bar.clipboard_summary.is_some());
+
+        // 4. Move to `notes.md` and press `Enter` -> opens `PagerView` ON TOP of `Files`!
+        let mv_tasks = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(mv_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
         let open_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
         app.spawn_tasks(open_tasks, &tx);
-        if let Ok(Some((bid, msg))) =
-            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
-        {
-            let next = app.deliver_message(bid, msg);
-            app.spawn_tasks(next, &tx);
-        }
-        assert_eq!(app.workspace().unwrap().windows.len(), 1);
-        assert_eq!(app.workspace().unwrap().buffers.len(), 2);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
         assert_eq!(
             app.workspace().unwrap().active_view().unwrap().view_type(),
             "pager"
@@ -227,67 +349,101 @@ mod tests {
         assert!(pager_buf.contains("PAGER"));
         assert!(pager_buf.contains("Hello Glyphst"));
 
-        // 2. Press `e` in PagerView -> transitions seamlessly into `EditorView`!
-        let edit_tasks = app.handle_key(KeyStroke::parse("e").unwrap());
-        app.spawn_tasks(edit_tasks, &tx);
-        if let Ok(Some((bid, msg))) =
-            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
-        {
-            let next = app.deliver_message(bid, msg);
-            app.spawn_tasks(next, &tx);
-        }
+        // `h` / `Left` does NOT quit Pager; `q` cleanly pops back to `Files`!
+        app.handle_key(KeyStroke::char('h'));
         assert_eq!(
             app.workspace().unwrap().active_view().unwrap().view_type(),
-            "editor"
+            "pager"
+        );
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
         );
 
-        // 3. Open bottom Vertico Minibuffer via `Alt-x` EVEN WHILE IN `modern` editor, navigate with C-n / C-p!
+        // 5. Command Palette (`Alt-x`) powered by `OrderlessPlugin` + keybinding shortcut hints!
         app.handle_key(KeyStroke::parse("alt-x").unwrap());
-        app.handle_key(KeyStroke::parse("ctrl-n").unwrap());
-        let snap_mini = app.render_snapshot(110, 30);
-        match &snap_mini.minibuffer {
-            MinibufferRenderData::Vertico { selected, .. } => assert_eq!(*selected, 1),
-            other => panic!("expected Vertico minibuffer, got {other:?}"),
+        for ch in "split pane".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        let snap_orderless = app.render_snapshot(110, 30);
+        match &snap_orderless.minibuffer {
+            MinibufferRenderData::Vertico { title, rows, .. } => {
+                assert!(title.contains("orderless"));
+                assert!(!rows.is_empty());
+                assert!(rows.iter().any(|r| r.primary == "pane.split_h"
+                    && r.shortcut.as_deref() == Some("M-v")
+                    && !r.primary_highlights.is_empty()));
+            }
+            other => panic!("expected Vertico, got {other:?}"),
         }
         terminal
             .draw(|f| {
-                render_workspace(f, &snap_mini);
+                render_workspace(f, &snap_orderless);
             })
             .unwrap();
-        let mini_buf: String = terminal
+        let pal_buf: String = terminal
             .backend()
             .buffer()
             .content()
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(mini_buf.contains("C-n/C-p select"));
+        assert!(pal_buf.contains("[M-v]"));
         app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
 
-        // 4. Protected Alt-v / Alt-q work cleanly inside `modern` editor, and Alt-[ pops back!
-        app.handle_key(KeyStroke::parse("alt-v").unwrap());
-        assert_eq!(app.workspace().unwrap().windows.len(), 2);
-        app.handle_key(KeyStroke::parse("alt-q").unwrap());
-        assert_eq!(app.workspace().unwrap().windows.len(), 1);
-        app.handle_key(KeyStroke::parse("alt-[").unwrap());
-        assert_eq!(
-            app.workspace().unwrap().active_view().unwrap().view_type(),
-            "pager"
-        );
-        // Smart `h` in Pager pops right back to Miller!
-        app.handle_key(KeyStroke::parse("h").unwrap());
-        assert_eq!(
-            app.workspace().unwrap().active_view().unwrap().view_type(),
-            "miller"
-        );
+        // 6. Searchable Key Inspector (`?`) filtered by Orderless (`"new tab"`) executes on `Enter`!
+        app.handle_key(KeyStroke::char('?'));
+        for ch in "new tab".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        match &app.render_snapshot(110, 30).minibuffer {
+            MinibufferRenderData::Vertico { title, rows, .. } => {
+                assert!(title.contains("Keys [orderless]"));
+                assert!(!rows.is_empty());
+                assert!(rows[0].primary.contains("tab.new"));
+            }
+            other => panic!("expected Vertico Key Inspector, got {other:?}"),
+        }
+        let new_tab_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(new_tab_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert_eq!(app.render_snapshot(110, 30).tabs.len(), 3);
 
-        // 5. Decoupled WhichKeyPlugin still respects delay & renders full-width dock!
+        // 7. Decoupled WhichKeyPlugin respects delay & renders full-width dock!
         let t0 = Instant::now();
         app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
         assert!(app.render_snapshot(110, 30).dock_overlays.is_empty());
         assert!(app.tick(t0 + Duration::from_millis(300)));
         assert_eq!(app.render_snapshot(110, 30).dock_overlays.len(), 1);
+        app.handle_key(KeyStroke::parse("esc").unwrap());
 
+        // 8. Pressing `q` in `Files` normal mode quits cleanly!
+        assert!(!app.should_quit);
+        app.handle_key(KeyStroke::char('q'));
+        assert!(app.should_quit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_config_scaffolds_valid_xmonad_rust_user_crate() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_init_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let res = config_init::scaffold_user_config(&tmp, Some(&ws), false).unwrap();
+        assert!(res.cargo_toml.exists());
+        assert!(res.main_rs.exists());
+        let cargo = std::fs::read_to_string(&res.cargo_toml).unwrap();
+        let main = std::fs::read_to_string(&res.main_rs).unwrap();
+        assert!(cargo.contains("glyphst-plugin-files"));
+        assert!(cargo.contains("glyphst-plugin-orderless"));
+        assert!(main.contains("OrderlessPlugin::default()"));
+        assert!(main.contains("with_install_path"));
+        // Refuses accidental overwrite without `--force`
+        assert!(config_init::scaffold_user_config(&tmp, Some(&ws), false).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

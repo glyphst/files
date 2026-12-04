@@ -128,6 +128,33 @@ impl KeymapEngine {
         resolved
     }
 
+    /// Return formatted active key shortcuts bound to `action_id` in `ctx`
+    /// (used to display Emacs Marginalia-style shortcut hints inside Command Palette).
+    pub fn shortcuts_for_action(&self, ctx: &KeyContext, action_id: &str) -> Vec<String> {
+        let mut matches: Vec<ResolvedBinding> = self
+            .active_bindings(ctx)
+            .into_iter()
+            .filter(|b| b.action.id.as_str() == action_id)
+            .collect();
+        // Prefer concise single-stroke shortcuts first, then higher priority, then alphabetical.
+        matches.sort_by(|a, b| {
+            a.chord
+                .0
+                .len()
+                .cmp(&b.chord.0.len())
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.chord.to_string().cmp(&b.chord.to_string()))
+        });
+        let mut out = Vec::new();
+        for m in matches {
+            let s = m.chord.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
     /// Check only ShellProtected bindings (escape hatches plugins can never swallow).
     pub fn match_shell_protected(&self, key: KeyStroke, ctx: &KeyContext) -> Option<ActionInvocation> {
         if !self.pending.is_empty() {
@@ -210,16 +237,16 @@ mod tests {
     fn user_override_and_unbind_beat_plugin_defaults() {
         let mut engine = KeymapEngine::new();
 
-        let mut plugin = KeymapBuilder::new(BindingPriority::PluginDefault, "miller");
-        plugin.bind("view == 'miller'", "d", "item.delete");
-        plugin.bind("view == 'miller'", "g g", "nav.top");
+        let mut plugin = KeymapBuilder::new(BindingPriority::PluginDefault, "files");
+        plugin.bind("view == 'files'", "d", "item.delete");
+        plugin.bind("view == 'files'", "g g", "nav.top");
         engine.add_bindings(plugin.into_bindings());
 
         let mut user = KeymapBuilder::new(BindingPriority::UserOverride, "user");
-        user.unbind("view == 'miller'", "d");
+        user.unbind("view == 'files'", "d");
         engine.add_bindings(user.into_bindings());
 
-        let ctx = KeyContext::new().with("view", "miller");
+        let ctx = KeyContext::new().with("view", "files");
         assert!(matches!(
             engine.step(KeyStroke::char('d'), &ctx),
             KeyDispatch::Unbound
@@ -234,6 +261,10 @@ mod tests {
             KeyDispatch::Matched(inv) => assert_eq!(inv.id.as_str(), "nav.top"),
             other => panic!("expected Matched, got {other:?}"),
         }
+
+        // Shortcut lookup respects unbinds and reports live chords!
+        assert!(engine.shortcuts_for_action(&ctx, "item.delete").is_empty());
+        assert_eq!(engine.shortcuts_for_action(&ctx, "nav.top"), vec!["g g"]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::markdown::render_markdown_reader;
 use crate::pager::{
     PagerViewFactory, ACTION_PAGER_EDIT, ACTION_PAGER_HALF_DOWN, ACTION_PAGER_HALF_UP,
     ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP, ACTION_PAGER_QUIT, ACTION_PAGER_SEARCH_NEXT,
-    ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD,
+    ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD, ACTION_PAGER_TOGGLE_WRAP,
 };
 use glyphst_edit::{Selection, TextEditorState};
 use glyphst_sdk::action::universal;
@@ -51,6 +51,7 @@ impl AppPlugin for EditorPlugin {
             (ACTION_PAGER_SEARCH_NEXT, "Jump to next search match in pager", "pager"),
             (ACTION_PAGER_SEARCH_PREV, "Jump to previous search match in pager", "pager"),
             (ACTION_PAGER_TOGGLE_MD, "Toggle Markdown Reader inside pager", "pager"),
+            (ACTION_PAGER_TOGGLE_WRAP, "Toggle soft line wrapping inside pager", "pager"),
         ];
         for (id, desc, cat) in actions {
             reg.register_action(ActionMeta {
@@ -88,6 +89,7 @@ impl AppPlugin for EditorPlugin {
                     .bind("view == 'pager' && mode == 'normal'", "n", ACTION_PAGER_SEARCH_NEXT)
                     .bind("view == 'pager' && mode == 'normal'", "N", ACTION_PAGER_SEARCH_PREV)
                     .bind("view == 'pager' && mode == 'normal'", "r", ACTION_PAGER_TOGGLE_MD)
+                    .bind("view == 'pager' && mode == 'normal'", "w", ACTION_PAGER_TOGGLE_WRAP)
                     .bind("view == 'pager'", "alt-p", ACTION_PAGER_TOGGLE_MD);
             }),
         );
@@ -446,7 +448,9 @@ mod tests {
     }
 
     #[test]
-    fn pager_view_scroll_search_smart_back_and_edit_handoff() {
+    fn pager_view_scroll_search_overflow_gate_and_q_quit() {
+        use glyphst_sdk::{FileClipboardState, ShellChromeConfig, WindowId};
+
         let hl = Arc::new(TreeSitterHighlighter::new());
         let uri = Uri::file("/tmp/sample.rs");
         let mut pager = PagerView::new(uri.clone(), FocusId(1), "modern", hl);
@@ -460,6 +464,53 @@ mod tests {
             },
             &mut ctx,
         );
+
+        let rctx_wide = RenderCtx {
+            window_id: WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 80,
+            viewport_height: 20,
+            terminal_caps: TerminalCaps::default(),
+            chrome: ShellChromeConfig::default(),
+            clipboard: FileClipboardState::default(),
+        };
+        let _ = pager.render(&rctx_wide);
+
+        // Short lines do NOT overflow 80-col viewport -> NAV_RIGHT stays at 0!
+        assert_eq!(pager.max_horizontal_scroll(), 0);
+        pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
+        assert_eq!(pager.scroll_col(), 0);
+
+        // NAV_LEFT (`h` / `Left`) NEVER quits the pager!
+        let mut left_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        pager.handle_action(&ActionInvocation::new(universal::NAV_LEFT), &mut left_ctx);
+        assert!(!left_ctx
+            .into_commands()
+            .iter()
+            .any(|c| matches!(c, ViewCommand::PopBuffer)));
+
+        // Narrow viewport (20 cols -> content_width = 13) causes `fn target_fn() {}` (17 chars) to overflow!
+        let rctx_narrow = RenderCtx {
+            viewport_width: 20,
+            ..rctx_wide
+        };
+        let _ = pager.render(&rctx_narrow);
+        assert_eq!(pager.max_horizontal_scroll(), 4);
+        pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
+        assert_eq!(pager.scroll_col(), 4);
+        // Does not scroll past max_horizontal_scroll
+        pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
+        assert_eq!(pager.scroll_col(), 4);
+        pager.handle_action(&ActionInvocation::new(universal::NAV_LEFT), &mut ctx);
+        assert_eq!(pager.scroll_col(), 0);
+
+        // Enabling soft-wrap disables horizontal scroll even in narrow viewport!
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_TOGGLE_WRAP), &mut ctx);
+        assert!(pager.is_soft_wrap());
+        assert_eq!(pager.max_horizontal_scroll(), 0);
+        pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
+        assert_eq!(pager.scroll_col(), 0);
 
         // Search via `/` -> jumps to line 2 (`target_fn`)
         pager.handle_action(&ActionInvocation::new(universal::SEARCH_START), &mut ctx);
@@ -480,10 +531,10 @@ mod tests {
             } if v == "editor"
         )));
 
-        // Smart `h` when scroll_col == 0 pops back cleanly!
-        let mut back_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
-        pager.handle_action(&ActionInvocation::new(universal::NAV_LEFT), &mut back_ctx);
-        assert!(back_ctx
+        // Pressing `q` (`pager.quit`) pops back cleanly!
+        let mut quit_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_QUIT), &mut quit_ctx);
+        assert!(quit_ctx
             .into_commands()
             .iter()
             .any(|c| matches!(c, ViewCommand::PopBuffer)));

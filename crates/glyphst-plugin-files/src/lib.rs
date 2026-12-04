@@ -2,22 +2,22 @@ use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
-    AppPlugin, Axis, Badge, ContextMenuItem, ContextMenuSpec, EditTarget, EditorRenderData,
-    FocusId, KeyContext, ListRow, MenuContext, OpenTarget, PluginRegistrar, PluginView, RenderCtx,
-    RowElement, StyledSpan, TerminalCaps, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory,
-    ViewMessage, WindowBorderStyle,
+    AppPlugin, Axis, Badge, ClipboardOp, ContextMenuItem, ContextMenuSpec, EditTarget,
+    EditorRenderData, FileClipboardState, FocusId, KeyContext, ListRow, MenuContext, OpenTarget,
+    PluginRegistrar, PluginView, RenderCtx, RowElement, StyledSpan, TerminalCaps, ThemeToken,
+    UiNode, Uri, VfsEntry, ViewCtx, ViewFactory, ViewMessage, WindowBorderStyle,
 };
 use serde_json::json;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const ACTION_TOGGLE_HIDDEN: &str = "miller.toggle_hidden";
-pub const ACTION_CYCLE_SORT: &str = "miller.cycle_sort";
+pub const ACTION_TOGGLE_HIDDEN: &str = "files.toggle_hidden";
+pub const ACTION_CYCLE_SORT: &str = "files.cycle_sort";
 
-/// Environment & directory context passed to Miller's conditional rules, sorters, and row formatters.
+/// Environment & directory context passed to Files' conditional rules, sorters, and row formatters.
 #[derive(Debug, Clone)]
-pub struct MillerDirContext {
+pub struct FilesDirContext {
     pub uri: Uri,
     pub scheme: String,
     pub entry_count: usize,
@@ -100,14 +100,14 @@ impl SortBy {
 
 /// Pluggable GUI-future-proof row builder producing rich `Vec<RowElement>` (Icons, Text, Badges, Images, ProgressBars).
 pub type RowFormatter =
-    Arc<dyn Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync>;
+    Arc<dyn Fn(&FilesDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync>;
 
 /// Pluggable custom comparator for conditional sorting.
 pub type CustomSorter =
-    Arc<dyn Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync>;
+    Arc<dyn Fn(&FilesDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync>;
 
-/// Pluggable context-menu contributor for Miller's Context Menu (`m` / `Alt-Enter`).
-pub type MillerMenuContributor =
+/// Pluggable context-menu contributor for Files' Context Menu (`m` / `Alt-Enter`).
+pub type FilesMenuContributor =
     Arc<dyn Fn(&MenuContext) -> Vec<ContextMenuItem> + Send + Sync>;
 
 /// Built-in composable row formatters users can select or wrap in Pure Rust config.
@@ -116,7 +116,7 @@ pub mod formatters {
 
     /// Default Yazi-style row: Nerd Icon + Name + Spacer + Badges + Size.
     pub fn default_row(
-        _ctx: &MillerDirContext,
+        _ctx: &FilesDirContext,
         entry: &VfsEntry,
         badges: &[Badge],
     ) -> Vec<RowElement> {
@@ -148,7 +148,7 @@ pub mod formatters {
 
     /// Compact row for virtual schemes (`state:///`) or narrow columns: Icon + Name + Badges.
     pub fn compact_row(
-        _ctx: &MillerDirContext,
+        _ctx: &FilesDirContext,
         entry: &VfsEntry,
         badges: &[Badge],
     ) -> Vec<RowElement> {
@@ -173,7 +173,7 @@ pub mod formatters {
 
     /// Media-aware row showcasing GUI-ready `RowElement::Image` for image files (renders `[img]` in TUI, thumbnail in GUI).
     pub fn media_aware_row(
-        ctx: &MillerDirContext,
+        ctx: &FilesDirContext,
         entry: &VfsEntry,
         badges: &[Badge],
     ) -> Vec<RowElement> {
@@ -200,7 +200,7 @@ pub mod formatters {
 
 /// Conditional per-directory overrides (Emacs `dir-locals` / hook style).
 #[derive(Clone, Default)]
-pub struct MillerDirOverride {
+pub struct FilesDirOverride {
     pub show_hidden: Option<bool>,
     pub sort_by: Option<SortBy>,
     pub dirs_first: Option<bool>,
@@ -208,7 +208,7 @@ pub struct MillerDirOverride {
     pub row_formatter: Option<RowFormatter>,
 }
 
-impl MillerDirOverride {
+impl FilesDirOverride {
     pub fn show_hidden(mut self, show: bool) -> Self {
         self.show_hidden = Some(show);
         self
@@ -226,7 +226,7 @@ impl MillerDirOverride {
 
     pub fn custom_sorter(
         mut self,
-        f: impl Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
+        f: impl Fn(&FilesDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
     ) -> Self {
         self.custom_sorter = Some(Arc::new(f));
         self
@@ -234,7 +234,7 @@ impl MillerDirOverride {
 
     pub fn row_formatter(
         mut self,
-        f: impl Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
+        f: impl Fn(&FilesDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
     ) -> Self {
         self.row_formatter = Some(Arc::new(f));
         self
@@ -242,24 +242,24 @@ impl MillerDirOverride {
 }
 
 #[derive(Clone)]
-struct MillerRule {
-    predicate: Arc<dyn Fn(&MillerDirContext) -> bool + Send + Sync>,
-    overrides: MillerDirOverride,
+struct FilesRule {
+    predicate: Arc<dyn Fn(&FilesDirContext) -> bool + Send + Sync>,
+    overrides: FilesDirOverride,
 }
 
 #[derive(Clone)]
-pub struct MillerConfig {
+pub struct FilesConfig {
     pub show_hidden: bool,
     pub sort_by: SortBy,
     pub dirs_first: bool,
     pub default_open_target: OpenTarget,
     pub row_formatter: RowFormatter,
     pub custom_sorter: Option<CustomSorter>,
-    rules: Vec<MillerRule>,
-    menu_contributors: Vec<MillerMenuContributor>,
+    rules: Vec<FilesRule>,
+    menu_contributors: Vec<FilesMenuContributor>,
 }
 
-impl Default for MillerConfig {
+impl Default for FilesConfig {
     fn default() -> Self {
         Self {
             show_hidden: false,
@@ -274,8 +274,8 @@ impl Default for MillerConfig {
     }
 }
 
-impl MillerConfig {
-    fn resolve_for(&self, ctx: &MillerDirContext) -> ResolvedDirSettings {
+impl FilesConfig {
+    fn resolve_for(&self, ctx: &FilesDirContext) -> ResolvedDirSettings {
         let mut s = ResolvedDirSettings {
             show_hidden: self.show_hidden,
             sort_by: self.sort_by,
@@ -314,14 +314,14 @@ struct ResolvedDirSettings {
     row_formatter: RowFormatter,
 }
 
-/// Yazi-style 3-column spatial VFS browser plugin with Emacs-grade conditional customization
-/// and customizable Context Menus.
+/// Yazi-style 3-column spatial VFS browser plugin (`Files`) with Emacs-grade conditional
+/// customization, Kernel-shared clipboard (cross-pane/cross-tab copy & cut), and Context Menus.
 #[derive(Clone, Default)]
-pub struct MillerPlugin {
-    config: MillerConfig,
+pub struct FilesPlugin {
+    config: FilesConfig,
 }
 
-impl MillerPlugin {
+impl FilesPlugin {
     pub fn show_hidden(mut self, show: bool) -> Self {
         self.config.show_hidden = show;
         self
@@ -337,7 +337,7 @@ impl MillerPlugin {
         self
     }
 
-    /// Choose whether `Enter` opens files on top of Miller (`SameWindow`, Emacs default) or in a split.
+    /// Choose whether `Enter` opens files on top of Files (`SameWindow`, Emacs default) or in a split.
     pub fn default_open_target(mut self, target: OpenTarget) -> Self {
         self.config.default_open_target = target;
         self
@@ -345,7 +345,7 @@ impl MillerPlugin {
 
     pub fn row_formatter(
         mut self,
-        f: impl Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
+        f: impl Fn(&FilesDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
     ) -> Self {
         self.config.row_formatter = Arc::new(f);
         self
@@ -353,7 +353,7 @@ impl MillerPlugin {
 
     pub fn custom_sorter(
         mut self,
-        f: impl Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
+        f: impl Fn(&FilesDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
     ) -> Self {
         self.config.custom_sorter = Some(Arc::new(f));
         self
@@ -362,18 +362,18 @@ impl MillerPlugin {
     /// Emacs-style conditional configuration rule evaluated per directory/environment.
     pub fn when(
         mut self,
-        predicate: impl Fn(&MillerDirContext) -> bool + Send + Sync + 'static,
-        configure: impl FnOnce(MillerDirOverride) -> MillerDirOverride,
+        predicate: impl Fn(&FilesDirContext) -> bool + Send + Sync + 'static,
+        configure: impl FnOnce(FilesDirOverride) -> FilesDirOverride,
     ) -> Self {
-        let overrides = configure(MillerDirOverride::default());
-        self.config.rules.push(MillerRule {
+        let overrides = configure(FilesDirOverride::default());
+        self.config.rules.push(FilesRule {
             predicate: Arc::new(predicate),
             overrides,
         });
         self
     }
 
-    /// Add custom conditional items to Miller's Context Menu (`m` / `Alt-Enter`).
+    /// Add custom conditional items to Files' Context Menu (`m` / `Alt-Enter`).
     pub fn context_menu(
         mut self,
         contributor: impl Fn(&MenuContext) -> Vec<ContextMenuItem> + Send + Sync + 'static,
@@ -383,43 +383,51 @@ impl MillerPlugin {
     }
 }
 
-impl AppPlugin for MillerPlugin {
+impl AppPlugin for FilesPlugin {
     fn id(&self) -> &'static str {
-        "miller"
+        "files"
     }
 
     fn build(&self, reg: &mut dyn PluginRegistrar) {
-        reg.register_view_factory(Arc::new(MillerViewFactory {
+        reg.register_view_factory(Arc::new(FilesViewFactory {
             config: Arc::new(self.config.clone()),
         }));
         reg.register_action(ActionMeta {
             id: ActionId::new(ACTION_TOGGLE_HIDDEN),
-            description: "Toggle hidden files in Miller browser".into(),
-            category: "miller".into(),
+            description: "Toggle hidden files in Files browser".into(),
+            category: "files".into(),
         });
         reg.register_action(ActionMeta {
             id: ActionId::new(ACTION_CYCLE_SORT),
-            description: "Cycle Miller directory sort order (name/mtime/size/ext)".into(),
-            category: "miller".into(),
+            description: "Cycle Files directory sort order (name/mtime/size/ext)".into(),
+            category: "files".into(),
         });
         reg.register_keybindings(
-            "miller",
+            "files",
             Box::new(|km| {
-                km.bind("view == 'miller' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN)
-                    .bind("view == 'miller' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
-                    .bind("view == 'miller' && mode == 'normal'", "e", universal::ITEM_EDIT);
+                km.bind("view == 'files' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN)
+                    .bind("view == 'files' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
+                    .bind("view == 'files' && mode == 'normal'", "e", universal::ITEM_EDIT)
+                    .bind("view == 'files' && mode == 'normal'", "x", universal::ITEM_CUT)
+                    .bind("view == 'files' && mode == 'normal'", "q", universal::APP_QUIT)
+                    .bind("view == 'files' && mode == 'normal'", "Q", universal::APP_FORCE_QUIT);
             }),
         );
     }
 }
 
-struct MillerViewFactory {
-    config: Arc<MillerConfig>,
+struct FilesViewFactory {
+    config: Arc<FilesConfig>,
 }
 
-impl ViewFactory for MillerViewFactory {
+impl ViewFactory for FilesViewFactory {
     fn view_type(&self) -> &'static str {
-        "miller"
+        "files"
+    }
+
+    fn reusable(&self) -> bool {
+        // Every Files split window or tab gets its own independent browser instance (never mirrors!).
+        false
     }
 
     fn supports_uri(&self, uri: &Uri, is_dir_hint: Option<bool>) -> Option<u32> {
@@ -439,7 +447,7 @@ impl ViewFactory for MillerViewFactory {
         edit_scheme: &str,
         ctx: &mut ViewCtx,
     ) -> Box<dyn PluginView> {
-        let mut view = MillerView::new(uri, focus_id, self.config.clone(), edit_scheme);
+        let mut view = FilesView::new(uri, focus_id, self.config.clone(), edit_scheme);
         view.request_refresh(ctx);
         Box::new(view)
     }
@@ -467,10 +475,10 @@ enum PreviewState {
     Error(String),
 }
 
-pub struct MillerView {
+pub struct FilesView {
     current_dir: Uri,
     focus_id: FocusId,
-    config: Arc<MillerConfig>,
+    config: Arc<FilesConfig>,
     manual_show_hidden: Option<bool>,
     manual_sort_by: Option<SortBy>,
     edit_scheme: String,
@@ -485,17 +493,17 @@ pub struct MillerView {
     preferred_select_name: Option<String>,
     filter_query: String,
     marked: HashSet<Uri>,
-    yanked: Vec<Uri>,
+    pending_invalidate_dirs: Vec<Uri>,
 
     preview: PreviewState,
     prompt: Option<InlinePrompt>,
 }
 
-impl MillerView {
+impl FilesView {
     pub fn new(
         uri: Uri,
         focus_id: FocusId,
-        config: Arc<MillerConfig>,
+        config: Arc<FilesConfig>,
         edit_scheme: &str,
     ) -> Self {
         Self {
@@ -514,14 +522,14 @@ impl MillerView {
             preferred_select_name: None,
             filter_query: String::new(),
             marked: HashSet::new(),
-            yanked: Vec::new(),
+            pending_invalidate_dirs: Vec::new(),
             preview: PreviewState::Empty,
             prompt: None,
         }
     }
 
-    fn dir_context(&self, viewport_width: u16, caps: TerminalCaps) -> MillerDirContext {
-        MillerDirContext {
+    fn dir_context(&self, viewport_width: u16, caps: TerminalCaps) -> FilesDirContext {
+        FilesDirContext {
             uri: self.current_dir.clone(),
             scheme: self.current_dir.scheme().to_string(),
             entry_count: self.current_entries.len(),
@@ -530,7 +538,7 @@ impl MillerView {
         }
     }
 
-    fn resolved_settings(&self, ctx: &MillerDirContext) -> ResolvedDirSettings {
+    fn resolved_settings(&self, ctx: &FilesDirContext) -> ResolvedDirSettings {
         let mut s = self.config.resolve_for(ctx);
         if let Some(h) = self.manual_show_hidden {
             s.show_hidden = h;
@@ -577,6 +585,18 @@ impl MillerView {
         vis.get(self.selected_idx).cloned()
     }
 
+    fn selected_or_hovered_uris(&mut self) -> Vec<Uri> {
+        if !self.marked.is_empty() {
+            let uris: Vec<Uri> = self.marked.iter().cloned().collect();
+            self.marked.clear();
+            uris
+        } else if let Some(entry) = self.hovered_entry() {
+            vec![entry.uri]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn clamp_selection(&mut self) {
         let len = self.visible_entries().len();
         if len == 0 {
@@ -620,15 +640,22 @@ impl MillerView {
         self.prompt = Some(InlinePrompt { kind, editor });
     }
 
-    fn build_context_menu(&self) -> (ContextMenuSpec, MenuContext) {
+    fn build_context_menu(
+        &self,
+        clipboard: &FileClipboardState,
+    ) -> (ContextMenuSpec, MenuContext) {
         let hovered = self.hovered_entry();
         let menu_ctx = MenuContext {
-            view_type: "miller".into(),
+            view_type: "files".into(),
             current_uri: self.current_dir.clone(),
             entry: hovered.clone(),
             marked_count: self.marked.len(),
             extra: json!({
-                "yanked_count": self.yanked.len(),
+                "clipboard_count": clipboard.len(),
+                "clipboard_op": match clipboard.op {
+                    ClipboardOp::Copy => "copy",
+                    ClipboardOp::Cut => "cut",
+                },
             }),
         };
 
@@ -679,17 +706,22 @@ impl MillerView {
                     .key('y')
                     .icon(glyphs::COPY),
             );
+            items.push(
+                ContextMenuItem::new("cut", "Cut / Move", universal::ITEM_CUT)
+                    .key('x')
+                    .icon(glyphs::COPY),
+            );
         }
 
-        if !self.yanked.is_empty() {
+        if !clipboard.is_empty() {
+            let label = match clipboard.op {
+                ClipboardOp::Copy => format!("Paste {} Copied Item(s)", clipboard.len()),
+                ClipboardOp::Cut => format!("Move {} Cut Item(s) Here", clipboard.len()),
+            };
             items.push(
-                ContextMenuItem::new(
-                    "paste",
-                    format!("Paste {} Yanked Item(s)", self.yanked.len()),
-                    universal::ITEM_PASTE,
-                )
-                .key('p')
-                .icon(glyphs::PASTE),
+                ContextMenuItem::new("paste", label, universal::ITEM_PASTE)
+                    .key('p')
+                    .icon(glyphs::PASTE),
             );
         }
 
@@ -734,14 +766,22 @@ impl MillerView {
 
     fn format_entry_row(
         &self,
-        dctx: &MillerDirContext,
+        dctx: &FilesDirContext,
         settings: &ResolvedDirSettings,
         entry: &VfsEntry,
         selected: bool,
+        clipboard: &FileClipboardState,
     ) -> ListRow {
         let mut all_badges = entry.badges.clone();
         if let Some(extra) = self.badges.get(&entry.uri) {
             all_badges.extend(extra.iter().cloned());
+        }
+        if clipboard.contains(&entry.uri) {
+            let badge = match clipboard.op {
+                ClipboardOp::Copy => Badge::new("Y", ThemeToken::AccentSecondary),
+                ClipboardOp::Cut => Badge::new("X", ThemeToken::StatusWarning),
+            };
+            all_badges.push(badge);
         }
         let elements = (settings.row_formatter)(dctx, entry, &all_badges);
         ListRow::from_elements(
@@ -753,9 +793,9 @@ impl MillerView {
     }
 }
 
-impl PluginView for MillerView {
+impl PluginView for FilesView {
     fn view_type(&self) -> &'static str {
-        "miller"
+        "files"
     }
 
     fn title(&self) -> String {
@@ -764,9 +804,9 @@ impl PluginView for MillerView {
             .file_name()
             .unwrap_or_else(|| self.current_dir.path());
         if self.filter_query.is_empty() {
-            format!("Files: {base}")
+            base.to_string()
         } else {
-            format!("Files: {base} [/{}]", self.filter_query)
+            format!("{base} [/{}]", self.filter_query)
         }
     }
 
@@ -780,7 +820,7 @@ impl PluginView for MillerView {
 
     fn key_context(&self) -> KeyContext {
         let mut ctx = KeyContext::new()
-            .with("view", "miller")
+            .with("view", "files")
             .with("uri.scheme", self.current_dir.scheme());
         if let Some(ref p) = self.prompt {
             ctx.set(
@@ -804,7 +844,7 @@ impl PluginView for MillerView {
                 p.editor.mode_token(),
             )
         } else {
-            ("MILLER".into(), ThemeToken::ModeNormal)
+            ("FILES".into(), ThemeToken::ModeNormal)
         }
     }
 
@@ -844,7 +884,15 @@ impl PluginView for MillerView {
             .parent_entries
             .iter()
             .filter(|e| settings.show_hidden || !e.is_hidden)
-            .map(|e| self.format_entry_row(&dctx, &compact_settings, e, e.name == current_name))
+            .map(|e| {
+                self.format_entry_row(
+                    &dctx,
+                    &compact_settings,
+                    e,
+                    e.name == current_name,
+                    &ctx.clipboard,
+                )
+            })
             .collect();
         let parent_sel = parent_rows.iter().position(|r| r.selected).unwrap_or(0);
         let parent_scroll = compute_scroll(parent_sel, vis_height);
@@ -865,7 +913,9 @@ impl PluginView for MillerView {
         let cur_rows: Vec<ListRow> = vis
             .iter()
             .enumerate()
-            .map(|(i, e)| self.format_entry_row(&dctx, &settings, e, i == self.selected_idx))
+            .map(|(i, e)| {
+                self.format_entry_row(&dctx, &settings, e, i == self.selected_idx, &ctx.clipboard)
+            })
             .collect();
 
         let current_col = UiNode::VirtualList {
@@ -904,7 +954,15 @@ impl PluginView for MillerView {
                 let rows: Vec<ListRow> = entries
                     .iter()
                     .filter(|e| settings.show_hidden || !e.is_hidden)
-                    .map(|e| self.format_entry_row(&dctx, &compact_settings, e, false))
+                    .map(|e| {
+                        self.format_entry_row(
+                            &dctx,
+                            &compact_settings,
+                            e,
+                            false,
+                            &ctx.clipboard,
+                        )
+                    })
                     .collect();
                 UiNode::VirtualList {
                     items: rows,
@@ -1029,13 +1087,13 @@ impl PluginView for MillerView {
             }
             universal::ITEM_OPEN_SPLIT => {
                 if let Some(entry) = self.hovered_entry() {
-                    let pref = if entry.is_dir() { "miller" } else { "pager" };
+                    let pref = if entry.is_dir() { "files" } else { "pager" };
                     ctx.open_uri(entry.uri, Some(pref.into()), OpenTarget::SplitHorizontal);
                 }
                 ActionResult::Handled
             }
             universal::CONTEXT_MENU_OPEN => {
-                let (spec, mctx) = self.build_context_menu();
+                let (spec, mctx) = self.build_context_menu(ctx.clipboard());
                 ctx.open_context_menu(spec, mctx);
                 ActionResult::Handled
             }
@@ -1054,26 +1112,69 @@ impl PluginView for MillerView {
                 ActionResult::Handled
             }
             universal::ITEM_YANK => {
-                if !self.marked.is_empty() {
-                    self.yanked = self.marked.iter().cloned().collect();
-                    self.marked.clear();
-                } else if let Some(entry) = self.hovered_entry() {
-                    self.yanked = vec![entry.uri];
+                let uris = self.selected_or_hovered_uris();
+                if uris.is_empty() {
+                    ctx.set_status("Nothing selected to copy");
+                } else {
+                    let count = uris.len();
+                    ctx.set_clipboard(ClipboardOp::Copy, uris);
+                    ctx.set_status(format!(
+                        "Copied {count} item(s) to shared clipboard (press p in any pane or tab)"
+                    ));
                 }
-                ctx.set_status(format!("Yanked {} item(s)", self.yanked.len()));
+                ActionResult::Handled
+            }
+            universal::ITEM_CUT => {
+                let uris = self.selected_or_hovered_uris();
+                if uris.is_empty() {
+                    ctx.set_status("Nothing selected to cut");
+                } else {
+                    let count = uris.len();
+                    ctx.set_clipboard(ClipboardOp::Cut, uris);
+                    ctx.set_status(format!(
+                        "Cut {count} item(s) to shared clipboard (press p in any pane or tab to move)"
+                    ));
+                }
                 ActionResult::Handled
             }
             universal::ITEM_PASTE => {
-                if self.yanked.is_empty() {
-                    ctx.set_status("Nothing yanked");
+                let clip = ctx.clipboard().clone();
+                if clip.is_empty() {
+                    ctx.set_status("Clipboard is empty");
                 } else {
-                    for src in &self.yanked {
-                        if let Some(name) = src.file_name() {
-                            let mut dst = self.current_dir.join(name);
-                            if dst == *src {
-                                dst = self.current_dir.join(&format!("{name}.copy"));
+                    match clip.op {
+                        ClipboardOp::Copy => {
+                            for src in &clip.uris {
+                                if let Some(name) = src.file_name() {
+                                    let mut dst = self.current_dir.join(name);
+                                    if dst == *src {
+                                        dst = self.current_dir.join(&format!("{name}.copy"));
+                                    }
+                                    ctx.copy_uri("paste", src.clone(), dst);
+                                }
                             }
-                            ctx.copy_uri("paste", src.clone(), dst);
+                        }
+                        ClipboardOp::Cut => {
+                            let mut moved_any = false;
+                            for src in &clip.uris {
+                                if let Some(name) = src.file_name() {
+                                    let dst = self.current_dir.join(name);
+                                    if dst != *src {
+                                        if let Some(src_parent) = src.parent()
+                                            && !self.pending_invalidate_dirs.contains(&src_parent)
+                                        {
+                                            self.pending_invalidate_dirs.push(src_parent);
+                                        }
+                                        ctx.rename_uri("move", src.clone(), dst);
+                                        moved_any = true;
+                                    }
+                                }
+                            }
+                            if moved_any {
+                                ctx.clear_clipboard();
+                            } else {
+                                ctx.set_status("Cut item(s) already in this directory");
+                            }
                         }
                     }
                 }
@@ -1199,6 +1300,16 @@ impl PluginView for MillerView {
                     ctx.set_status(msg);
                     self.marked.clear();
                     self.request_refresh(ctx);
+                    for dir in std::mem::take(&mut self.pending_invalidate_dirs) {
+                        ctx.push(glyphst_sdk::ViewCommand::EmitEvent(
+                            AppEvent::VfsInvalidated { uri: dir },
+                        ));
+                    }
+                    ctx.push(glyphst_sdk::ViewCommand::EmitEvent(
+                        AppEvent::VfsInvalidated {
+                            uri: self.current_dir.clone(),
+                        },
+                    ));
                 }
                 Err(e) => ctx.set_error(e),
             },
@@ -1223,6 +1334,12 @@ impl PluginView for MillerView {
                 if self.hovered_entry().map(|e| e.uri == *uri).unwrap_or(false) =>
             {
                 self.trigger_preview(ctx);
+            }
+            AppEvent::VfsInvalidated { uri }
+                if *uri == self.current_dir
+                    || self.current_dir.parent().as_ref() == Some(uri) =>
+            {
+                self.request_refresh(ctx);
             }
             _ => {}
         }
@@ -1329,11 +1446,11 @@ fn style_preview_line(ext: Option<&str>, line: &str) -> Vec<StyledSpan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glyphst_sdk::{BufferId, EditRouteOutcome, EntryKind, KeyStroke};
+    use glyphst_sdk::{BufferId, EditRouteOutcome, EntryKind, KeyStroke, TaskRequest, ViewCommand};
 
-    fn make_entry(name: &str, kind: EntryKind, size: u64, mtime: i64) -> VfsEntry {
+    fn make_entry(dir: &str, name: &str, kind: EntryKind, size: u64, mtime: i64) -> VfsEntry {
         VfsEntry {
-            uri: Uri::file(format!("/tmp/Downloads/{name}")),
+            uri: Uri::file(format!("{dir}/{name}")),
             name: name.to_string(),
             kind,
             size: Some(size),
@@ -1346,8 +1463,17 @@ mod tests {
     }
 
     #[test]
+    fn files_factory_is_non_reusable_so_panes_never_mirror() {
+        let factory = FilesViewFactory {
+            config: Arc::new(FilesConfig::default()),
+        };
+        assert_eq!(factory.view_type(), "files");
+        assert!(!factory.reusable());
+    }
+
+    #[test]
     fn conditional_rules_sorting_row_elements_and_custom_context_menu() {
-        let plugin = MillerPlugin::default()
+        let plugin = FilesPlugin::default()
             .when(
                 |ctx| ctx.uri.path().contains("Downloads"),
                 |cfg| {
@@ -1369,7 +1495,7 @@ mod tests {
             });
 
         let dir = Uri::file("/tmp/Downloads");
-        let mut view = MillerView::new(dir.clone(), FocusId(1), Arc::new(plugin.config), "modern");
+        let mut view = FilesView::new(dir.clone(), FocusId(1), Arc::new(plugin.config), "modern");
         let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
 
         view.on_message(
@@ -1377,12 +1503,14 @@ mod tests {
                 tag: "current".into(),
                 uri: dir.clone(),
                 result: Ok(vec![
-                    make_entry("older.rs", EntryKind::File, 100, 1000),
-                    make_entry("newer.png", EntryKind::File, 5000, 9999),
+                    make_entry("/tmp/Downloads", "older.rs", EntryKind::File, 100, 1000),
+                    make_entry("/tmp/Downloads", "newer.png", EntryKind::File, 5000, 9999),
                 ]),
             },
             &mut ctx,
         );
+
+        assert_eq!(view.mode_badge().0, "FILES");
 
         // Conditional rule sorted Downloads by ModifiedDesc -> newer.png comes FIRST!
         let vis = view.visible_entries();
@@ -1392,11 +1520,17 @@ mod tests {
         // Conditional media_aware_row emits GUI-ready RowElement::Image for newer.png!
         let dctx = view.dir_context(100, TerminalCaps::default());
         let settings = view.resolved_settings(&dctx);
-        let row = view.format_entry_row(&dctx, &settings, &vis[0], true);
+        let row = view.format_entry_row(
+            &dctx,
+            &settings,
+            &vis[0],
+            true,
+            &FileClipboardState::default(),
+        );
         assert!(row.elements.iter().any(|e| matches!(e, RowElement::Image { .. })));
 
         // Context menu includes our conditional custom item for `.png`!
-        let (spec, _) = view.build_context_menu();
+        let (spec, _) = view.build_context_menu(&FileClipboardState::default());
         assert!(spec.items.iter().any(|i| i.id == "custom_img" && i.key_hint == Some('I')));
 
         // Inline Filter uses shared glyphst-edit
@@ -1415,5 +1549,57 @@ mod tests {
         view.on_editor_submitted("o".into(), &mut ctx);
         assert_eq!(view.visible_entries().len(), 1);
         assert_eq!(view.visible_entries()[0].name, "older.rs");
+    }
+
+    #[test]
+    fn cross_pane_cut_and_paste_uses_shared_clipboard() {
+        let src_dir = Uri::file("/tmp/pane_a");
+        let dst_dir = Uri::file("/tmp/pane_b");
+        let cfg = Arc::new(FilesConfig::default());
+
+        let mut pane_a = FilesView::new(src_dir.clone(), FocusId(1), cfg.clone(), "modern");
+        let mut pane_b = FilesView::new(dst_dir.clone(), FocusId(2), cfg, "modern");
+
+        let mut ctx_a = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        pane_a.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: src_dir.clone(),
+                result: Ok(vec![make_entry(
+                    "/tmp/pane_a",
+                    "report.md",
+                    EntryKind::File,
+                    42,
+                    100,
+                )]),
+            },
+            &mut ctx_a,
+        );
+
+        // Cut in Pane A
+        let mut cut_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        assert_eq!(
+            pane_a.handle_action(&ActionInvocation::new(universal::ITEM_CUT), &mut cut_ctx),
+            ActionResult::Handled
+        );
+        let shared_clip = cut_ctx.clipboard().clone();
+        assert_eq!(shared_clip.op, ClipboardOp::Cut);
+        assert_eq!(shared_clip.uris, vec![Uri::file("/tmp/pane_a/report.md")]);
+
+        // Paste in Pane B with shared clipboard -> emits Rename + ClearClipboard!
+        let mut paste_ctx = ViewCtx::new(BufferId(2), "modern".into(), TerminalCaps::default())
+            .with_clipboard(shared_clip);
+        assert_eq!(
+            pane_b.handle_action(&ActionInvocation::new(universal::ITEM_PASTE), &mut paste_ctx),
+            ActionResult::Handled
+        );
+        let cmds = paste_ctx.into_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            ViewCommand::Task(TaskRequest::Rename { from, to, .. })
+                if *from == Uri::file("/tmp/pane_a/report.md")
+                    && *to == Uri::file("/tmp/pane_b/report.md")
+        )));
+        assert!(cmds.iter().any(|c| matches!(c, ViewCommand::ClearClipboard)));
     }
 }

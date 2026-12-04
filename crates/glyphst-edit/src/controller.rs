@@ -3,7 +3,7 @@ use crate::scheme::{create_scheme, EditKeyOutcome, EditScheme, ModernScheme};
 use glyphst_sdk::{EditRouteOutcome, EditTarget, EditorRenderData, KeyStroke, ThemeToken};
 
 /// Shared text input & code editor controller embedded by ANY plugin
-/// (Miller inline rename/filter, Command Palette, Code/Markdown Editor, future Git/Email composers).
+/// (Files inline rename/filter, Command Palette, Code/Markdown Editor, future Git/Email composers).
 pub struct TextEditorState {
     pub doc: TextDocument,
     scheme: Box<dyn EditScheme>,

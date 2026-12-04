@@ -2,20 +2,21 @@ use crate::ipc::{default_runtime_dir, format_ipc_event, write_resume_snapshot, I
 use crate::jobs::JobManager;
 use crate::keymap::{KeyDispatch, KeymapEngine};
 use crate::overlay::{
-    ActiveOverlay, BufferSwitcherState, CommandPaletteState, ContextMenuState, JobOverlayState,
-    KeyInspectorState, MinibufferRenderData, OverlayRenderData, VerticoRow,
+    ActiveOverlay, BufferSwitcherState, CommandPaletteEntry, CommandPaletteState, ContextMenuState,
+    JobOverlayState, KeyInspectorEntry, KeyInspectorState, MinibufferRenderData, OverlayRenderData,
+    VerticoRow,
 };
 use crate::reload::{ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
 use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
-use crate::workspace::{SessionSnapshot, SplitNode, WindowState, Workspace};
+use crate::workspace::{SessionSnapshot, SplitNode, TabState, TabSummary, WindowState, Workspace};
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, Axis, BindingPriority,
-    BufferId, ContextMenuContributor, DockOverlay, EditRouteOutcome, EditTarget, FocusId,
-    GlobalPluginHook, JobStatus, KeyCode, KeyContext, KeyStroke, KeymapBuilder, OpenTarget,
-    PluginGroup, PluginRegistrar, PluginView, RenderCtx, ShellChromeConfig, TaskRequest,
-    TerminalCaps, Theme, ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage,
-    WindowId, themes,
+    BufferId, ClipboardOp, CompletionMatcher, ContextMenuContributor, DockOverlay,
+    EditRouteOutcome, EditTarget, FileClipboardState, FocusId, GlobalPluginHook, JobStatus,
+    KeyCode, KeyContext, KeyStroke, KeymapBuilder, OpenTarget, PluginGroup, PluginRegistrar,
+    PluginView, RenderCtx, ShellChromeConfig, SubstringMatcher, TaskRequest, TerminalCaps, Theme,
+    ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, WindowId, themes,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender};
 /// Frontend-agnostic render tree handed to Ratatui TUI today or GPUI GUI tomorrow.
 #[derive(Debug, Clone)]
 pub struct WorkspaceRenderSnapshot {
+    pub tabs: Vec<TabSummary>,
     pub layout: SplitNode,
     pub active_window: WindowId,
     pub zoomed: bool,
@@ -65,6 +67,7 @@ pub struct StatusBarRenderData {
     pub active_dirty: bool,
     pub active_history_depth: usize,
     pub status_right: Option<String>,
+    pub clipboard_summary: Option<String>,
     pub buffer_count: usize,
     pub active_jobs: usize,
     pub zoomed: bool,
@@ -88,6 +91,8 @@ pub struct GlyphstApp {
     scratch_fs: ScratchFsProvider,
     introspection: Arc<RwLock<AppIntrospection>>,
     jobs: JobManager,
+    clipboard: FileClipboardState,
+    completion_matcher: Arc<dyn CompletionMatcher>,
     view_factories: Vec<Arc<dyn ViewFactory>>,
     hooks: Vec<Box<dyn GlobalPluginHook>>,
     context_menu_contributors: Vec<ContextMenuContributor>,
@@ -131,6 +136,8 @@ impl GlyphstApp {
             scratch_fs,
             introspection,
             jobs: JobManager::new(),
+            clipboard: FileClipboardState::default(),
+            completion_matcher: Arc::new(SubstringMatcher),
             view_factories: Vec::new(),
             hooks: Vec::new(),
             context_menu_contributors: Vec::new(),
@@ -238,6 +245,23 @@ impl GlyphstApp {
         self.workspace.as_ref()
     }
 
+    pub fn clipboard(&self) -> &FileClipboardState {
+        &self.clipboard
+    }
+
+    pub fn completion_matcher_id(&self) -> &'static str {
+        self.completion_matcher.id()
+    }
+
+    fn make_view_ctx(&self, buffer_id: BufferId) -> ViewCtx {
+        ViewCtx::new(
+            buffer_id,
+            self.edit_scheme_id.clone(),
+            self.terminal_caps.clone(),
+        )
+        .with_clipboard(self.clipboard.clone())
+    }
+
     pub fn snapshot(&self) -> Option<SessionSnapshot> {
         self.workspace
             .as_ref()
@@ -299,7 +323,7 @@ impl GlyphstApp {
         let win_id = WindowId(1);
         let buf_id = BufferId(1);
         let focus_id = self.alloc_focus_id();
-        let mut ctx = ViewCtx::new(buf_id, self.edit_scheme_id.clone(), self.terminal_caps.clone());
+        let mut ctx = self.make_view_ctx(buf_id);
         let view = self
             .instantiate_view(initial_uri, Some(true), None, focus_id, &mut ctx)
             .expect("at least one ViewFactory plugin must be registered");
@@ -309,7 +333,7 @@ impl GlyphstApp {
         tasks
     }
 
-    /// Restore a full XMonad `--resume` `SessionSnapshot` (windows, splits, buffer stacks,
+    /// Restore a full XMonad `--resume` `SessionSnapshot` (tabs, windows, splits, buffer stacks,
     /// edit scheme, theme, cursor lines, and unsaved dirty buffer contents!).
     pub fn restore_snapshot(&mut self, snap: SessionSnapshot) -> Vec<TaskRequest> {
         self.finalize_vfs();
@@ -331,11 +355,7 @@ impl GlyphstApp {
                 .as_file_path()
                 .map(|p| p.is_dir())
                 .or_else(|| (bsnap.uri.scheme() == "state" && bsnap.uri.path() == "/").then_some(true));
-            let mut ctx = ViewCtx::new(
-                bsnap.id,
-                self.edit_scheme_id.clone(),
-                self.terminal_caps.clone(),
-            );
+            let mut ctx = self.make_view_ctx(bsnap.id);
             if let Some(mut view) = self.instantiate_view(
                 bsnap.uri.clone(),
                 is_dir_hint,
@@ -359,36 +379,44 @@ impl GlyphstApp {
             return self.bootstrap(Uri::state("/"));
         }
 
-        let mut windows: HashMap<WindowId, WindowState> = HashMap::new();
-        for w in snap.windows {
-            if buffers.contains_key(&w.active_buffer) {
-                windows.insert(w.id, w);
+        let mut restored_tabs: Vec<TabState> = Vec::new();
+        for tsnap in snap.tabs {
+            let mut windows: HashMap<WindowId, WindowState> = HashMap::new();
+            for w in tsnap.windows {
+                if buffers.contains_key(&w.active_buffer) {
+                    windows.insert(w.id, w);
+                }
             }
-        }
-        if windows.is_empty() {
-            let first_bid = mru[0];
-            windows.insert(WindowId(1), WindowState::new(WindowId(1), first_bid));
-            self.workspace = Some(Workspace::from_restored(
-                SplitNode::Leaf(WindowId(1)),
-                WindowId(1),
-                windows,
-                buffers,
-                mru,
-            ));
-        } else {
-            let active = if windows.contains_key(&snap.active_window) {
-                snap.active_window
+            if windows.is_empty() {
+                continue;
+            }
+            let active = if windows.contains_key(&tsnap.active_window) {
+                tsnap.active_window
             } else {
-                snap.layout.first_leaf()
+                tsnap.layout.first_leaf()
             };
-            self.workspace = Some(Workspace::from_restored(
-                snap.layout,
-                active,
-                windows,
-                buffers,
-                mru,
+            let mut tab = TabState::new(tsnap.id, active, windows[&active].active_buffer);
+            tab.layout = tsnap.layout;
+            tab.active_window = active;
+            tab.windows = windows;
+            restored_tabs.push(tab);
+        }
+
+        if restored_tabs.is_empty() {
+            let first_bid = mru[0];
+            restored_tabs.push(TabState::new(
+                glyphst_sdk::TabId(1),
+                WindowId(1),
+                first_bid,
             ));
         }
+
+        self.workspace = Some(Workspace::from_restored(
+            restored_tabs,
+            snap.active_tab,
+            buffers,
+            mru,
+        ));
 
         self.status_message = Some(("Session resumed after XMonad reload".into(), false));
         let tasks = self.process_view_commands(all_cmds);
@@ -598,6 +626,7 @@ impl GlyphstApp {
                 }
                 EditRouteOutcome::Submitted(text) => {
                     let mut collected = Vec::new();
+                    let clip = self.clipboard.clone();
                     if let Some(ws) = self.workspace.as_mut()
                         && let Some(bid) = ws.active_buffer_id()
                     {
@@ -605,7 +634,8 @@ impl GlyphstApp {
                             bid,
                             self.edit_scheme_id.clone(),
                             self.terminal_caps.clone(),
-                        );
+                        )
+                        .with_clipboard(clip);
                         if let Some(v) = ws.active_view_mut() {
                             v.on_editor_submitted(text, &mut ctx);
                         }
@@ -617,6 +647,7 @@ impl GlyphstApp {
                 }
                 EditRouteOutcome::Cancelled => {
                     let mut collected = Vec::new();
+                    let clip = self.clipboard.clone();
                     if let Some(ws) = self.workspace.as_mut()
                         && let Some(bid) = ws.active_buffer_id()
                     {
@@ -624,7 +655,8 @@ impl GlyphstApp {
                             bid,
                             self.edit_scheme_id.clone(),
                             self.terminal_caps.clone(),
-                        );
+                        )
+                        .with_clipboard(clip);
                         if let Some(v) = ws.active_view_mut() {
                             v.on_editor_cancelled(&mut ctx);
                         }
@@ -644,12 +676,14 @@ impl GlyphstApp {
 
     pub fn deliver_message(&mut self, buffer_id: BufferId, msg: ViewMessage) -> Vec<TaskRequest> {
         let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
         if let Some(ws) = self.workspace.as_mut() {
             let mut ctx = ViewCtx::new(
                 buffer_id,
                 self.edit_scheme_id.clone(),
                 self.terminal_caps.clone(),
-            );
+            )
+            .with_clipboard(clip);
             if let Some(view) = ws.buffers.get_mut(&buffer_id) {
                 view.on_message(msg, &mut ctx);
             }
@@ -665,6 +699,7 @@ impl GlyphstApp {
 
         let mut handled = false;
         let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
         if let Some(ws) = self.workspace.as_mut()
             && let Some(bid) = ws.active_buffer_id()
         {
@@ -672,7 +707,8 @@ impl GlyphstApp {
                 bid,
                 self.edit_scheme_id.clone(),
                 self.terminal_caps.clone(),
-            );
+            )
+            .with_clipboard(clip);
             let res = ws
                 .active_view_mut()
                 .map(|v| v.handle_action(&inv, &mut ctx))
@@ -694,6 +730,7 @@ impl GlyphstApp {
     pub fn render_snapshot(&self, width: u16, height: u16) -> WorkspaceRenderSnapshot {
         let mut window_renders = HashMap::new();
         let (
+            tabs,
             layout,
             active_window,
             zoomed,
@@ -707,15 +744,16 @@ impl GlyphstApp {
             buffer_count,
             inline_prompt,
         ) = if let Some(ws) = &self.workspace {
-            let eff_layout = ws.effective_layout();
+            let tab = ws.active_tab_state();
+            let eff_layout = tab.effective_layout();
             let mut visible_wins = Vec::new();
             eff_layout.collect_leaves(&mut visible_wins);
 
             for wid in visible_wins {
-                if let Some(win) = ws.windows.get(&wid)
+                if let Some(win) = tab.windows.get(&wid)
                     && let Some(view) = ws.buffers.get(&win.active_buffer)
                 {
-                    let focused = wid == ws.active_window && self.overlay.is_none();
+                    let focused = wid == tab.active_window && self.overlay.is_none();
                     let rctx = RenderCtx {
                         window_id: wid,
                         buffer_id: win.active_buffer,
@@ -724,6 +762,7 @@ impl GlyphstApp {
                         viewport_height: height,
                         terminal_caps: self.terminal_caps.clone(),
                         chrome: self.chrome.clone(),
+                        clipboard: self.clipboard.clone(),
                     };
                     let (ml, mt) = view.mode_badge();
                     window_renders.insert(
@@ -733,7 +772,7 @@ impl GlyphstApp {
                             buffer_id: win.active_buffer,
                             title: view.title(),
                             uri: view.uri().to_string(),
-                            focused: wid == ws.active_window,
+                            focused: wid == tab.active_window,
                             dirty: view.is_dirty(),
                             history_depth: win.back_stack.len(),
                             mode_label: ml,
@@ -744,9 +783,9 @@ impl GlyphstApp {
                     );
                 }
             }
-            let hist_depth = ws
+            let hist_depth = tab
                 .windows
-                .get(&ws.active_window)
+                .get(&tab.active_window)
                 .map(|w| w.back_stack.len())
                 .unwrap_or(0);
             let inline = ws
@@ -776,9 +815,10 @@ impl GlyphstApp {
                     )
                 });
             (
+                ws.tab_summaries(),
                 eff_layout,
-                ws.active_window,
-                ws.zoomed_window.is_some(),
+                tab.active_window,
+                tab.zoomed_window.is_some(),
                 ml,
                 mt,
                 uri,
@@ -791,6 +831,7 @@ impl GlyphstApp {
             )
         } else {
             (
+                Vec::new(),
                 SplitNode::Leaf(WindowId(0)),
                 WindowId(0),
                 false,
@@ -818,23 +859,27 @@ impl GlyphstApp {
             None
         };
 
-        // Split ActiveOverlay cleanly: CommandPalette & BufferSwitcher live in bottom Vertico Minibuffer!
+        let matcher = self.completion_matcher.as_ref();
+
+        // CommandPalette, BufferSwitcher, and KeyInspector all render bottom-anchored as Vertico Minibuffers!
         let mut modal_overlay = None;
         let minibuffer = match self.overlay.as_ref() {
             Some(ActiveOverlay::CommandPalette(cp)) => {
-                let filtered = cp.filtered();
+                let filtered = cp.filtered(matcher);
                 let total = filtered.len();
                 let rows = filtered
                     .into_iter()
-                    .map(|m| VerticoRow {
-                        primary: m.id.0.clone(),
-                        tag: m.category.clone(),
-                        detail: m.description.clone(),
+                    .map(|(entry, m)| VerticoRow {
+                        primary: entry.meta.id.0.clone(),
+                        tag: entry.meta.category.clone(),
+                        detail: entry.meta.description.clone(),
+                        shortcut: entry.shortcut.clone(),
+                        primary_highlights: m.primary_spans,
                         active_mark: false,
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
-                    title: "Command".into(),
+                    title: format!("Command [{}]", matcher.id()),
                     editor: cp.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: cp.selected,
@@ -842,25 +887,49 @@ impl GlyphstApp {
                 }
             }
             Some(ActiveOverlay::BufferSwitcher(bs)) => {
-                let filtered = bs.filtered();
+                let filtered = bs.filtered(matcher);
                 let total = filtered.len();
                 let rows = filtered
                     .into_iter()
-                    .map(|b| {
+                    .map(|(b, m)| {
                         let dirty = if b.dirty { " ●" } else { "" };
                         VerticoRow {
                             primary: format!("{}{dirty}", b.title),
                             tag: b.view_type.clone(),
                             detail: b.uri.to_string(),
+                            shortcut: None,
+                            primary_highlights: m.primary_spans,
                             active_mark: b.active_in_focused_window,
                         }
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
-                    title: "Buffers".into(),
+                    title: format!("Buffers [{}]", matcher.id()),
                     editor: bs.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: bs.selected,
+                    total_count: total,
+                }
+            }
+            Some(ActiveOverlay::KeyInspector(ki)) => {
+                let filtered = ki.filtered(matcher);
+                let total = filtered.len();
+                let rows = filtered
+                    .into_iter()
+                    .map(|(entry, m)| VerticoRow {
+                        primary: entry.primary_display.clone(),
+                        tag: entry.binding.source.clone(),
+                        detail: format!("{}  ({})", entry.description, entry.binding.context),
+                        shortcut: None,
+                        primary_highlights: m.primary_spans,
+                        active_mark: false,
+                    })
+                    .collect();
+                MinibufferRenderData::Vertico {
+                    title: format!("Keys [{}] ({})", matcher.id(), ki.context_summary),
+                    editor: ki.input.to_render_data(true, Vec::new()),
+                    rows,
+                    selected: ki.selected,
                     total_count: total,
                 }
             }
@@ -875,24 +944,10 @@ impl GlyphstApp {
                             jobs: self.jobs.list(),
                             selected: jm.selected,
                         },
-                        ActiveOverlay::KeyInspector(ki) => OverlayRenderData::KeyInspector {
-                            context_summary: ki.context_summary.clone(),
-                            rows: ki
-                                .bindings
-                                .iter()
-                                .map(|b| {
-                                    (
-                                        b.chord.to_string(),
-                                        b.action.id.0.clone(),
-                                        b.source.clone(),
-                                        b.context.clone(),
-                                    )
-                                })
-                                .collect(),
-                            scroll: ki.scroll,
-                        },
                         ActiveOverlay::Transient(spec) => OverlayRenderData::Transient(spec.clone()),
-                        ActiveOverlay::CommandPalette(_) | ActiveOverlay::BufferSwitcher(_) => {
+                        ActiveOverlay::CommandPalette(_)
+                        | ActiveOverlay::BufferSwitcher(_)
+                        | ActiveOverlay::KeyInspector(_) => {
                             unreachable!()
                         }
                     });
@@ -914,7 +969,30 @@ impl GlyphstApp {
             .filter_map(|h| h.dock_overlay(width))
             .collect();
 
+        let clipboard_summary = if self.clipboard.is_empty() {
+            None
+        } else {
+            let icon = match self.clipboard.op {
+                ClipboardOp::Copy => {
+                    if self.terminal_caps.nerd_icons {
+                        "󰆏"
+                    } else {
+                        "CP"
+                    }
+                }
+                ClipboardOp::Cut => {
+                    if self.terminal_caps.nerd_icons {
+                        "󰆐"
+                    } else {
+                        "MV"
+                    }
+                }
+            };
+            Some(format!("{icon} {}", self.clipboard.len()))
+        };
+
         WorkspaceRenderSnapshot {
+            tabs,
             layout,
             active_window,
             zoomed,
@@ -929,6 +1007,7 @@ impl GlyphstApp {
                 active_dirty,
                 active_history_depth,
                 status_right,
+                clipboard_summary,
                 buffer_count,
                 active_jobs: self.jobs.active_count(),
                 zoomed,
@@ -1232,7 +1311,8 @@ impl GlyphstApp {
             self.emit_ipc(
                 "window_focused",
                 json!({
-                    "window_id": ws.active_window.0,
+                    "tab_index": ws.active_tab,
+                    "window_id": ws.active_window_id().0,
                     "buffer_id": bid.0,
                     "view_type": view.view_type(),
                     "uri": view.uri().to_string(),
@@ -1310,18 +1390,19 @@ impl GlyphstApp {
             key.code == KeyCode::PageUp || (key.mods.alt && key.code == KeyCode::Char('v'));
         let is_cancel = key.code == KeyCode::Esc || (key.mods.ctrl && key.code == KeyCode::Char('g'));
 
+        let matcher = self.completion_matcher.clone();
         let mut next = OverlayAction::None;
         if let Some(ov) = self.overlay.as_mut() {
             match ov {
                 ActiveOverlay::CommandPalette(cp) => {
                     if is_next {
-                        cp.move_selection(1);
+                        cp.move_selection(1, matcher.as_ref());
                     } else if is_prev {
-                        cp.move_selection(-1);
+                        cp.move_selection(-1, matcher.as_ref());
                     } else if is_page_down {
-                        cp.move_selection(5);
+                        cp.move_selection(5, matcher.as_ref());
                     } else if is_page_up {
-                        cp.move_selection(-5);
+                        cp.move_selection(-5, matcher.as_ref());
                     } else {
                         match cp.input.handle_key(key) {
                             EditRouteOutcome::Consumed => cp.selected = 0,
@@ -1330,9 +1411,11 @@ impl GlyphstApp {
                                 let trimmed = raw.trim();
                                 if let Some(rest) = trimmed.strip_prefix("open ") {
                                     next = OverlayAction::OpenUriStr(rest.trim().to_string());
-                                } else if let Some(item) = cp.filtered().get(cp.selected) {
+                                } else if let Some((entry, _)) =
+                                    cp.filtered(matcher.as_ref()).get(cp.selected)
+                                {
                                     next = OverlayAction::Dispatch(ActionInvocation::new(
-                                        item.id.clone(),
+                                        entry.meta.id.clone(),
                                     ));
                                 } else if !trimmed.is_empty() {
                                     next = OverlayAction::Dispatch(ActionInvocation::new(trimmed));
@@ -1350,23 +1433,23 @@ impl GlyphstApp {
                 }
                 ActiveOverlay::BufferSwitcher(bs) => {
                     if key.mods.ctrl && key.code == KeyCode::Char('k') {
-                        if let Some(bid) = bs.selected_buffer_id() {
+                        if let Some(bid) = bs.selected_buffer_id(matcher.as_ref()) {
                             next = OverlayAction::KillBuffer(bid);
                         }
                     } else if is_next {
-                        bs.move_selection(1);
+                        bs.move_selection(1, matcher.as_ref());
                     } else if is_prev {
-                        bs.move_selection(-1);
+                        bs.move_selection(-1, matcher.as_ref());
                     } else if is_page_down {
-                        bs.move_selection(5);
+                        bs.move_selection(5, matcher.as_ref());
                     } else if is_page_up {
-                        bs.move_selection(-5);
+                        bs.move_selection(-5, matcher.as_ref());
                     } else {
                         match bs.input.handle_key(key) {
                             EditRouteOutcome::Consumed => bs.selected = 0,
                             EditRouteOutcome::Cancelled => next = OverlayAction::Close,
                             EditRouteOutcome::Submitted(_) => {
-                                if let Some(bid) = bs.selected_buffer_id() {
+                                if let Some(bid) = bs.selected_buffer_id(matcher.as_ref()) {
                                     next = OverlayAction::SwitchBuffer(bid);
                                 } else {
                                     next = OverlayAction::Close;
@@ -1423,14 +1506,35 @@ impl GlyphstApp {
                     }
                 }
                 ActiveOverlay::KeyInspector(ki) => {
-                    if is_cancel
-                        || matches!(key.code, KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1))
-                    {
+                    if key.code == KeyCode::F(1) {
                         next = OverlayAction::Close;
-                    } else if is_next || (key.mods.is_empty() && key.code == KeyCode::Char('j')) {
-                        ki.scroll = (ki.scroll + 1).min(ki.bindings.len().saturating_sub(1));
-                    } else if is_prev || (key.mods.is_empty() && key.code == KeyCode::Char('k')) {
-                        ki.scroll = ki.scroll.saturating_sub(1);
+                    } else if is_next {
+                        ki.move_selection(1, matcher.as_ref());
+                    } else if is_prev {
+                        ki.move_selection(-1, matcher.as_ref());
+                    } else if is_page_down {
+                        ki.move_selection(5, matcher.as_ref());
+                    } else if is_page_up {
+                        ki.move_selection(-5, matcher.as_ref());
+                    } else {
+                        match ki.input.handle_key(key) {
+                            EditRouteOutcome::Consumed => ki.selected = 0,
+                            EditRouteOutcome::Cancelled => next = OverlayAction::Close,
+                            EditRouteOutcome::Submitted(_) => {
+                                if let Some((entry, _)) =
+                                    ki.filtered(matcher.as_ref()).get(ki.selected)
+                                {
+                                    next = OverlayAction::Dispatch(entry.binding.action.clone());
+                                } else {
+                                    next = OverlayAction::Close;
+                                }
+                            }
+                            EditRouteOutcome::Unhandled => {
+                                if is_cancel {
+                                    next = OverlayAction::Close;
+                                }
+                            }
+                        }
                     }
                 }
                 ActiveOverlay::Transient(spec) => {
@@ -1535,6 +1639,24 @@ impl GlyphstApp {
     fn handle_shell_action(&mut self, inv: ActionInvocation, _now: Instant) -> Vec<TaskRequest> {
         match inv.id.as_str() {
             universal::APP_QUIT => {
+                let dirty_count = self
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.has_dirty_buffers())
+                    .unwrap_or(0);
+                if dirty_count > 0 {
+                    self.status_message = Some((
+                        format!(
+                            "Unsaved edits in {dirty_count} buffer(s) — save (Ctrl-s) or press Q / :app.force_quit"
+                        ),
+                        true,
+                    ));
+                } else {
+                    self.should_quit = true;
+                }
+                Vec::new()
+            }
+            universal::APP_FORCE_QUIT => {
                 self.should_quit = true;
                 Vec::new()
             }
@@ -1553,8 +1675,22 @@ impl GlyphstApp {
                 Vec::new()
             }
             universal::CMD_PALETTE => {
+                let ctx = self.current_key_context();
+                let entries: Vec<CommandPaletteEntry> = self
+                    .actions
+                    .iter()
+                    .cloned()
+                    .map(|meta| {
+                        let shortcut = self
+                            .keymap
+                            .shortcuts_for_action(&ctx, meta.id.as_str())
+                            .into_iter()
+                            .next();
+                        CommandPaletteEntry { meta, shortcut }
+                    })
+                    .collect();
                 self.overlay = Some(ActiveOverlay::CommandPalette(CommandPaletteState::new(
-                    self.actions.clone(),
+                    entries,
                     &self.edit_scheme_id,
                 )));
                 Vec::new()
@@ -1567,12 +1703,39 @@ impl GlyphstApp {
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect::<Vec<_>>()
                     .join("  ");
-                let bindings = self.keymap.active_bindings(&ctx);
-                self.overlay = Some(ActiveOverlay::KeyInspector(KeyInspectorState {
-                    context_summary: summary,
-                    bindings,
-                    scroll: 0,
-                }));
+                let desc_map: HashMap<&str, &str> = self
+                    .actions
+                    .iter()
+                    .map(|a| (a.id.as_str(), a.description.as_str()))
+                    .collect();
+                let entries: Vec<KeyInspectorEntry> = self
+                    .keymap
+                    .active_bindings(&ctx)
+                    .into_iter()
+                    .map(|binding| {
+                        let description = binding
+                            .label
+                            .clone()
+                            .or_else(|| {
+                                desc_map
+                                    .get(binding.action.id.as_str())
+                                    .map(|s| (*s).to_string())
+                            })
+                            .unwrap_or_default();
+                        let primary_display =
+                            format!("{:<14} → {}", binding.chord, binding.action.id);
+                        KeyInspectorEntry {
+                            binding,
+                            description,
+                            primary_display,
+                        }
+                    })
+                    .collect();
+                self.overlay = Some(ActiveOverlay::KeyInspector(KeyInspectorState::new(
+                    summary,
+                    entries,
+                    &self.edit_scheme_id,
+                )));
                 Vec::new()
             }
             universal::BUFFER_SWITCH => {
@@ -1690,6 +1853,46 @@ impl GlyphstApp {
                 }
                 Vec::new()
             }
+            universal::TAB_NEW => self.open_new_tab(),
+            universal::TAB_CLOSE => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    if ws.close_active_tab() {
+                        self.emit_active_focus_ipc();
+                    } else {
+                        self.status_message = Some(("Cannot close the last tab".into(), false));
+                    }
+                }
+                Vec::new()
+            }
+            universal::TAB_NEXT => {
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.next_tab()
+                {
+                    self.emit_active_focus_ipc();
+                }
+                Vec::new()
+            }
+            universal::TAB_PREV => {
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.prev_tab()
+                {
+                    self.emit_active_focus_ipc();
+                }
+                Vec::new()
+            }
+            universal::TAB_SELECT => {
+                let idx = inv
+                    .args
+                    .as_u64()
+                    .or_else(|| inv.args.get("index").and_then(Value::as_u64));
+                if let Some(i) = idx
+                    && let Some(ws) = self.workspace.as_mut()
+                    && ws.switch_tab(i as usize)
+                {
+                    self.emit_active_focus_ipc();
+                }
+                Vec::new()
+            }
             universal::THEME_CYCLE => {
                 if !self.themes.is_empty() {
                     self.active_theme_idx = (self.active_theme_idx + 1) % self.themes.len();
@@ -1710,7 +1913,7 @@ impl GlyphstApp {
             }
             "state.inspect" => self.open_uri_in_workspace(
                 Uri::state("/"),
-                Some("miller".into()),
+                Some("files".into()),
                 OpenTarget::SameWindow,
                 None,
             ),
@@ -1734,6 +1937,7 @@ impl GlyphstApp {
             scheme_id: scheme_id.clone(),
         };
         let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
         if let Some(ws) = self.workspace.as_mut() {
             let ids: Vec<BufferId> = ws.buffers.keys().copied().collect();
             for bid in ids {
@@ -1741,7 +1945,8 @@ impl GlyphstApp {
                     bid,
                     self.edit_scheme_id.clone(),
                     self.terminal_caps.clone(),
-                );
+                )
+                .with_clipboard(clip.clone());
                 if let Some(view) = ws.buffers.get_mut(&bid) {
                     if let Some(ed) = view.active_editor_mut() {
                         ed.switch_scheme_by_id(&scheme_id);
@@ -1755,19 +1960,86 @@ impl GlyphstApp {
     }
 
     fn split_active_window(&mut self, axis: Axis) -> Vec<TaskRequest> {
-        let Some((uri, vtype)) = self
-            .workspace
-            .as_ref()
-            .and_then(|w| w.active_view())
-            .map(|v| (v.uri(), v.view_type().to_string()))
-        else {
+        let Some((active_bid, uri, vtype)) = self.workspace.as_ref().and_then(|w| {
+            let bid = w.active_buffer_id()?;
+            let v = w.buffers.get(&bid)?;
+            Some((bid, v.uri(), v.view_type().to_string()))
+        }) else {
             return Vec::new();
         };
+
+        if self.is_view_reusable(&uri, None, Some(&vtype)) {
+            if let Some(ws) = self.workspace.as_mut() {
+                ws.split_active_with_buffer(axis, active_bid);
+            }
+            self.emit_active_focus_ipc();
+            return Vec::new();
+        }
+
         let target = match axis {
             Axis::Horizontal => OpenTarget::SplitHorizontal,
             Axis::Vertical => OpenTarget::SplitVertical,
         };
         self.open_uri_in_workspace_force_new(uri, Some(vtype), target, None)
+    }
+
+    fn open_new_tab(&mut self) -> Vec<TaskRequest> {
+        let initial_uri = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.active_view())
+            .map(|v| {
+                let u = v.uri();
+                if u.as_file_path().is_some_and(|p| p.is_file()) {
+                    u.parent().unwrap_or(u)
+                } else if u.scheme() == "scratch" {
+                    Uri::state("/")
+                } else {
+                    u
+                }
+            })
+            .unwrap_or_else(|| Uri::state("/"));
+
+        let focus_id = self.alloc_focus_id();
+        let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) else {
+            return Vec::new();
+        };
+        let mut ctx = self.make_view_ctx(new_bid);
+        let preferred = self
+            .view_factories
+            .iter()
+            .any(|f| f.view_type() == "files")
+            .then_some("files");
+        if let Some(view) =
+            self.instantiate_view(initial_uri, Some(true), preferred, focus_id, &mut ctx)
+        {
+            if let Some(ws) = self.workspace.as_mut() {
+                ws.register_buffer(new_bid, view);
+                ws.new_tab(new_bid);
+            }
+            self.emit_active_focus_ipc();
+            return self.process_view_commands(ctx.into_commands());
+        }
+        Vec::new()
+    }
+
+    fn is_view_reusable(
+        &self,
+        uri: &Uri,
+        is_dir_hint: Option<bool>,
+        preferred_view: Option<&str>,
+    ) -> bool {
+        if let Some(pref) = preferred_view
+            && let Some(f) = self.view_factories.iter().find(|f| f.view_type() == pref)
+        {
+            return f.reusable();
+        }
+        self.view_factories
+            .iter()
+            .filter_map(|f| f.supports_uri(uri, is_dir_hint).map(|score| (score, f)))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, f)| f.reusable())
+            .unwrap_or(true)
     }
 
     fn open_uri_in_workspace(
@@ -1777,10 +2049,17 @@ impl GlyphstApp {
         target: OpenTarget,
         line: Option<usize>,
     ) -> Vec<TaskRequest> {
-        if let Some(existing_bid) = self
-            .workspace
-            .as_ref()
-            .and_then(|w| w.find_buffer_by_uri(&uri, preferred_view.as_deref()))
+        let is_dir_hint = uri
+            .as_file_path()
+            .map(|p| p.is_dir())
+            .or_else(|| (uri.scheme() == "state" && uri.path() == "/").then_some(true))
+            .or_else(|| (uri.scheme() == "scratch").then_some(false));
+
+        if self.is_view_reusable(&uri, is_dir_hint, preferred_view.as_deref())
+            && let Some(existing_bid) = self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.find_buffer_by_uri(&uri, preferred_view.as_deref()))
         {
             if let Some(ws) = self.workspace.as_mut() {
                 if let Some(l) = line
@@ -1822,11 +2101,7 @@ impl GlyphstApp {
         let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) else {
             return Vec::new();
         };
-        let mut ctx = ViewCtx::new(
-            new_bid,
-            self.edit_scheme_id.clone(),
-            self.terminal_caps.clone(),
-        );
+        let mut ctx = self.make_view_ctx(new_bid);
         if let Some(mut view) =
             self.instantiate_view(uri, is_dir_hint, preferred_view.as_deref(), focus_id, &mut ctx)
         {
@@ -1888,6 +2163,7 @@ impl GlyphstApp {
                     }
                     self.notify_hooks(&ev, Instant::now());
                     let mut collected = Vec::new();
+                    let clip = self.clipboard.clone();
                     if let Some(ws) = self.workspace.as_mut() {
                         let ids: Vec<BufferId> = ws.buffers.keys().copied().collect();
                         for bid in ids {
@@ -1895,7 +2171,8 @@ impl GlyphstApp {
                                 bid,
                                 self.edit_scheme_id.clone(),
                                 self.terminal_caps.clone(),
-                            );
+                            )
+                            .with_clipboard(clip.clone());
                             if let Some(view) = ws.buffers.get_mut(&bid) {
                                 view.on_event(&ev, &mut ctx);
                             }
@@ -1918,6 +2195,12 @@ impl GlyphstApp {
                         }
                     }
                     self.overlay = Some(ActiveOverlay::ContextMenu(ContextMenuState::new(base)));
+                }
+                ViewCommand::SetClipboard(state) => {
+                    self.clipboard = state;
+                }
+                ViewCommand::ClearClipboard => {
+                    self.clipboard = FileClipboardState::default();
                 }
                 ViewCommand::Task(t) => tasks.push(t),
             }
@@ -1982,22 +2265,29 @@ impl GlyphstApp {
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            let mut win_ids: Vec<WindowId> = ws.windows.keys().copied().collect();
-            win_ids.sort_by_key(|w| w.0);
-            guard.windows = win_ids
-                .into_iter()
-                .filter_map(|wid| {
-                    let w = ws.windows.get(&wid)?;
-                    let cur = if wid == ws.active_window { "*" } else { " " };
-                    Some(format!(
-                        "{cur} win#{:<2}  -> buf#{:<2}  (stack depth: {})",
-                        wid.0,
-                        w.active_buffer.0,
-                        w.back_stack.len()
-                    ))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut win_lines = Vec::new();
+            for (tidx, tab) in ws.tabs.iter().enumerate() {
+                let tmark = if tidx == ws.active_tab { "*" } else { " " };
+                let mut win_ids: Vec<WindowId> = tab.windows.keys().copied().collect();
+                win_ids.sort_by_key(|w| w.0);
+                for wid in win_ids {
+                    if let Some(w) = tab.windows.get(&wid) {
+                        let wmark = if tidx == ws.active_tab && wid == tab.active_window {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        win_lines.push(format!(
+                            "{tmark}tab#{} {wmark}win#{:<2}  -> buf#{:<2}  (stack depth: {})",
+                            tidx + 1,
+                            wid.0,
+                            w.active_buffer.0,
+                            w.back_stack.len()
+                        ));
+                    }
+                }
+            }
+            guard.windows = win_lines.join("\n");
         }
         let job_list = self.jobs.list();
         guard.jobs = if job_list.is_empty() {
@@ -2047,9 +2337,10 @@ impl GlyphstApp {
             .join("\n");
         guard.plugins = self.plugin_ids.join("\n");
         guard.theme = format!(
-            "active_theme = {}\nedit_scheme = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
+            "active_theme = {}\nedit_scheme = {}\ncompletion_matcher = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
             self.active_theme().name,
             self.edit_scheme_id,
+            self.completion_matcher.id(),
             self.chrome.modeline,
             self.chrome.borders,
             self.terminal_caps.nerd_icons,
@@ -2079,11 +2370,19 @@ impl GlyphstApp {
 
     fn register_core_actions_and_bindings(&mut self) {
         let core_actions = [
-            (universal::APP_QUIT, "Quit glyphst-files", "shell"),
+            (universal::APP_QUIT, "Quit glyphst-files (guards unsaved edits)", "shell"),
+            (universal::APP_FORCE_QUIT, "Force quit glyphst-files immediately", "shell"),
             (universal::APP_RELOAD, "Recompile & XMonad --resume hot-reload", "shell"),
             (universal::CMD_PALETTE, "Open Minibuffer Command Palette (M-x)", "shell"),
-            (universal::HELP_WHICH_KEY, "Inspect active keybindings for current focus", "shell"),
+            (universal::HELP_WHICH_KEY, "Search active keybindings (Key Inspector)", "shell"),
             (universal::CONTEXT_MENU_OPEN, "Open context menu for hovered item", "menu"),
+            (universal::ITEM_YANK, "Copy selected/hovered item(s) to shared clipboard", "files"),
+            (universal::ITEM_CUT, "Cut selected/hovered item(s) to shared clipboard", "files"),
+            (universal::ITEM_PASTE, "Paste/move shared clipboard items into directory", "files"),
+            (universal::TAB_NEW, "Open a new independent workspace tab", "tab"),
+            (universal::TAB_CLOSE, "Close active workspace tab", "tab"),
+            (universal::TAB_NEXT, "Switch to next workspace tab", "tab"),
+            (universal::TAB_PREV, "Switch to previous workspace tab", "tab"),
             (universal::BUFFER_SWITCH, "Switch buffer in active window (Emacs)", "buffer"),
             (universal::BUFFER_PREV, "Pop back to previous buffer in active window", "buffer"),
             (universal::BUFFER_NEXT, "Step forward in window buffer history", "buffer"),
@@ -2115,7 +2414,6 @@ impl GlyphstApp {
         // Protected Shell Escape Hatches: ALWAYS work in `modern`, `emacs`, `insert`, AND `normal`!
         let mut shell = KeymapBuilder::new(BindingPriority::ShellProtected, "shell");
         shell
-            .bind("global", "ctrl-q", universal::APP_QUIT)
             .bind("global", "alt-x", universal::CMD_PALETTE)
             .bind("global", "f1", universal::HELP_WHICH_KEY)
             .bind("global", "alt-h", universal::PANE_FOCUS_LEFT)
@@ -2129,7 +2427,16 @@ impl GlyphstApp {
             .bind("global", "alt-b", universal::BUFFER_SWITCH)
             .bind("global", "alt-[", universal::BUFFER_PREV)
             .bind("global", "alt-]", universal::BUFFER_NEXT)
+            .bind("global", "alt-t", universal::TAB_NEW)
             .bind("global", "alt-enter", universal::CONTEXT_MENU_OPEN);
+        for idx in 1..=9usize {
+            shell.bind_with_args(
+                "global",
+                &format!("alt-{idx}"),
+                universal::TAB_SELECT,
+                json!(idx - 1),
+            );
+        }
         self.keymap.add_bindings(shell.into_bindings());
 
         // Universal Action Vocabulary (Normal mode + Space Leader; NO default chrome bindings!)
@@ -2143,6 +2450,8 @@ impl GlyphstApp {
             .bind("mode == 'normal'", "l", universal::NAV_RIGHT)
             .bind("mode == 'normal'", "right", universal::NAV_RIGHT)
             .bind("mode == 'normal'", "g g", universal::NAV_TOP)
+            .bind("mode == 'normal'", "g t", universal::TAB_NEXT)
+            .bind("mode == 'normal'", "g T", universal::TAB_PREV)
             .bind("mode == 'normal'", "G", universal::NAV_BOTTOM)
             .bind("mode == 'normal'", "ctrl-d", universal::NAV_PAGE_DOWN)
             .bind("mode == 'normal'", "ctrl-u", universal::NAV_PAGE_UP)
@@ -2160,6 +2469,34 @@ impl GlyphstApp {
             .bind("mode == 'normal'", "?", universal::HELP_WHICH_KEY)
             .bind("mode == 'normal'", ":", universal::CMD_PALETTE)
             // Global Leader (`Space`) — Emacs/Spacemacs hierarchy
+            .bind_labeled(
+                "mode == 'normal'",
+                "space tab n",
+                universal::TAB_NEW,
+                Value::Null,
+                Some("New workspace tab".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space tab q",
+                universal::TAB_CLOSE,
+                Value::Null,
+                Some("Close active tab".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space tab l",
+                universal::TAB_NEXT,
+                Value::Null,
+                Some("Next workspace tab".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space tab h",
+                universal::TAB_PREV,
+                Value::Null,
+                Some("Previous workspace tab".into()),
+            )
             .bind_labeled(
                 "mode == 'normal'",
                 "space w v",
@@ -2278,6 +2615,13 @@ impl GlyphstApp {
                 universal::APP_QUIT,
                 Value::Null,
                 Some("Quit".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space Q",
+                universal::APP_FORCE_QUIT,
+                Value::Null,
+                Some("Force quit (discard unsaved)".into()),
             );
         self.keymap.add_bindings(univ.into_bindings());
     }
@@ -2326,5 +2670,12 @@ impl PluginRegistrar for GlyphstApp {
 
     fn register_context_menu_contributor(&mut self, contributor: ContextMenuContributor) {
         self.context_menu_contributors.push(contributor);
+    }
+
+    fn register_completion_matcher(&mut self, matcher: Arc<dyn CompletionMatcher>) {
+        if !self.plugin_ids.iter().any(|p| p == matcher.id()) {
+            self.plugin_ids.push(matcher.id().to_string());
+        }
+        self.completion_matcher = matcher;
     }
 }

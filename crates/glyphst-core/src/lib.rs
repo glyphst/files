@@ -15,8 +15,8 @@ pub use overlay::{MinibufferRenderData, OverlayRenderData, VerticoRow};
 pub use reload::{run_reload_build, ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
 pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 pub use workspace::{
-    AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, WindowState,
-    Workspace,
+    AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, TabSnapshot,
+    TabState, TabSummary, WindowState, Workspace,
 };
 
 #[cfg(test)]
@@ -172,13 +172,87 @@ mod tests {
 
         let mut restored = GlyphstApp::new().add_plugins(DummyPlugin);
         restored.restore_snapshot(parsed);
-        assert_eq!(restored.workspace().unwrap().windows.len(), 2);
+        assert_eq!(restored.workspace().unwrap().active_windows().len(), 2);
         assert!(restored
             .workspace()
             .unwrap()
             .buffers
             .values()
             .any(|v| v.export_dirty_content().as_deref() == Some("unsaved content!")));
+    }
+
+    #[test]
+    fn tabs_dirty_quit_guard_palette_shortcuts_and_searchable_key_inspector() {
+        let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
+        app.bootstrap(Uri::state("/"));
+
+        // Initially 1 tab (tab bar auto-hides when len == 1)
+        assert_eq!(app.render_snapshot(100, 30).tabs.len(), 1);
+
+        // Alt-t creates a 2nd independent tab; Alt-1 switches back to tab 1!
+        app.handle_key(KeyStroke::parse("alt-t").unwrap());
+        let snap2 = app.render_snapshot(100, 30);
+        assert_eq!(snap2.tabs.len(), 2);
+        assert!(snap2.tabs[1].active);
+
+        app.handle_key(KeyStroke::parse("alt-1").unwrap());
+        assert!(app.render_snapshot(100, 30).tabs[0].active);
+
+        // Command Palette (`alt-x`) exposes active keybinding shortcuts on rows!
+        app.handle_key(KeyStroke::parse("alt-x").unwrap());
+        match app.render_snapshot(100, 30).minibuffer {
+            MinibufferRenderData::Vertico { rows, .. } => {
+                let split_row = rows
+                    .iter()
+                    .find(|r| r.primary == "pane.split_h")
+                    .expect("pane.split_h in palette");
+                assert!(
+                    split_row.shortcut.as_deref() == Some("M-v"),
+                    "expected M-v shortcut on pane.split_h, got {:?}",
+                    split_row.shortcut
+                );
+            }
+            other => panic!("expected Vertico, got {other:?}"),
+        }
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // Searchable Key Inspector (`?` / `F1`) filters live and executes on `Enter`!
+        let initial_theme = app.active_theme().name.clone();
+        app.handle_key(KeyStroke::parse("f1").unwrap());
+        for ch in "theme.cycle".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        match app.render_snapshot(100, 30).minibuffer {
+            MinibufferRenderData::Vertico { rows, .. } => {
+                assert!(!rows.is_empty());
+                assert!(rows[0].primary.contains("theme.cycle"));
+                assert!(!rows[0].primary_highlights.is_empty());
+            }
+            other => panic!("expected Vertico Key Inspector, got {other:?}"),
+        }
+        app.handle_key(KeyStroke::parse("enter").unwrap());
+        assert_ne!(app.active_theme().name, initial_theme);
+
+        // Dirty-buffer safety guard on `app.quit` (`Ctrl-q` is NO LONGER bound!)
+        app.dispatch_action(
+            ActionInvocation::new("dummy.make_dirty"),
+            std::time::Instant::now(),
+        );
+        app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        assert!(!app.should_quit);
+
+        app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::APP_QUIT),
+            std::time::Instant::now(),
+        );
+        assert!(!app.should_quit, "app.quit must guard unsaved dirty buffers");
+
+        // Force quit discards dirty edits cleanly
+        app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::APP_FORCE_QUIT),
+            std::time::Instant::now(),
+        );
+        assert!(app.should_quit);
     }
 
     #[tokio::test]

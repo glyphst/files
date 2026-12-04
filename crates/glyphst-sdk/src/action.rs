@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-/// Strongly-named action identifier (e.g., `"nav.down"`, `"miller.rename"`, `"editor.save"`).
+/// Strongly-named action identifier (e.g., `"nav.down"`, `"files.rename"`, `"editor.save"`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ActionId(pub String);
 
@@ -84,6 +84,7 @@ pub mod universal {
     pub const ITEM_OPEN_SPLIT: &str = "item.open_split";
     pub const ITEM_EDIT: &str = "item.edit";
     pub const ITEM_YANK: &str = "item.yank";
+    pub const ITEM_CUT: &str = "item.cut";
     pub const ITEM_PASTE: &str = "item.paste";
     pub const ITEM_DELETE: &str = "item.delete";
     pub const ITEM_CREATE: &str = "item.create";
@@ -113,6 +114,13 @@ pub mod universal {
     pub const PANE_FOCUS_UP: &str = "pane.focus_up";
     pub const PANE_FOCUS_DOWN: &str = "pane.focus_down";
 
+    // Yazi / Emacs tab-bar Workspace Tabs
+    pub const TAB_NEW: &str = "tab.new";
+    pub const TAB_CLOSE: &str = "tab.close";
+    pub const TAB_NEXT: &str = "tab.next";
+    pub const TAB_PREV: &str = "tab.prev";
+    pub const TAB_SELECT: &str = "tab.select";
+
     // Background Job Manager
     pub const JOBS_OPEN: &str = "jobs.open";
 
@@ -125,6 +133,7 @@ pub mod universal {
     pub const THEME_CYCLE: &str = "theme.cycle";
     pub const APP_RELOAD: &str = "app.reload";
     pub const APP_QUIT: &str = "app.quit";
+    pub const APP_FORCE_QUIT: &str = "app.force_quit";
 }
 
 /// Declarative Magit-style Transient Popup specification (flags + suffix actions).
