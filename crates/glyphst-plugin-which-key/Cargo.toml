@@ -1,0 +1,8 @@
+[package]
+name = "glyphst-plugin-which-key"
+version.workspace = true
+edition.workspace = true
+description = "Decoupled Emacs-style full-width Which-Key plugin with customizable delay"
+
+[dependencies]
+glyphst-sdk.workspace = true

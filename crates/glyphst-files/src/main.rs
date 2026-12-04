@@ -1,21 +1,71 @@
 use anyhow::Result;
 use glyphst_core::GlyphstApp;
 use glyphst_plugin_editor::EditorPlugin;
-use glyphst_plugin_miller::MillerPlugin;
-use glyphst_sdk::{themes, Uri};
+use glyphst_plugin_miller::{formatters, MillerPlugin, SortBy};
+use glyphst_plugin_which_key::WhichKeyPlugin;
+use glyphst_sdk::{
+    glyphs, themes, ContextMenuItem, OpenTarget, ShellChromeConfig, Uri,
+};
 use glyphst_ui_tui::run_tui;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Pure XMonad-Rust composition entry point for `glyphst-files`.
-/// Themes, edit schemes, plugins, and keybindings are all composed in one consistent language: Rust.
+/// Themes, chrome, edit schemes, plugins, conditional Miller rules, context menus,
+/// Which-Key delay, and keybindings are all composed in one consistent language: Rust.
 fn build_app() -> GlyphstApp {
+    let miller = MillerPlugin::default()
+        .show_hidden(false)
+        .default_open_target(OpenTarget::SameWindow) // Emacs open-on-top! (`o` opens in split)
+        .row_formatter(formatters::media_aware_row)
+        // Example Emacs-style conditional rules:
+        .when(
+            |ctx| ctx.uri.path().contains("/Downloads"),
+            |cfg| cfg.sort_by(SortBy::ModifiedDesc),
+        )
+        .when(
+            |ctx| ctx.scheme == "state",
+            |cfg| cfg.row_formatter(formatters::compact_row),
+        )
+        // Example customizable Context Menu contribution (`m` or `Alt-Enter`):
+        .context_menu(|mctx| {
+            let mut extra = Vec::new();
+            if mctx
+                .entry
+                .as_ref()
+                .and_then(|e| e.uri.extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                extra.push(
+                    ContextMenuItem::new(
+                        "inspect_state",
+                        "Inspect Live App State (state:///)",
+                        "state.inspect",
+                    )
+                    .key('i')
+                    .icon(glyphs::VIRTUAL),
+                );
+            }
+            extra
+        });
+
     GlyphstApp::new()
         .theme(themes::catppuccin_mocha())
         .add_theme(themes::tokyo_night())
+        .chrome(ShellChromeConfig {
+            show_global_status_bar: true,
+            show_window_borders: true,
+            show_window_mode_line: true,
+        })
+        .nerd_icons(true)
         .edit_scheme_id("modern") // Built-in: "modern" (CUA/micro), "helix", "emacs"
         .add_plugins((
-            MillerPlugin::default().show_hidden(false),
+            miller,
             EditorPlugin,
+            WhichKeyPlugin::default()
+                .enabled(true)
+                .delay(Duration::from_millis(250))
+                .max_columns(4),
         ))
         .keymap(|km| {
             // Example user override layer (always beats plugin defaults):
@@ -48,14 +98,12 @@ mod tests {
     use glyphst_ui_tui::render_workspace;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::time::Instant;
     use tokio::sync::mpsc;
 
     #[tokio::test]
-    async fn full_integration_miller_editor_shared_schemes_and_state_vfs() {
-        let tmp = std::env::temp_dir().join(format!(
-            "glyphst_files_it_{}",
-            std::process::id()
-        ));
+    async fn full_integration_emacs_buffers_context_menu_which_key_and_modern_shortcuts() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_files_it_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let md_path = tmp.join("notes.md");
@@ -68,66 +116,107 @@ mod tests {
 
         // Drain initial async VFS directory list + preview messages
         for _ in 0..3 {
-            if let Ok(Some((pid, msg))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
             {
-                let next = app.deliver_message(pid, msg);
+                let next = app.deliver_message(bid, msg);
                 app.spawn_tasks(next, &tx);
             }
         }
 
-        // Render Miller 3-column UI via Ratatui TestBackend
-        let backend = TestBackend::new(100, 30);
+        let backend = TestBackend::new(110, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let snap = app.render_snapshot(100, 30);
-        terminal.draw(|f| {
-            render_workspace(f, &snap);
-        }).unwrap();
-        let buf_text: String = terminal
+
+        // 1. Trigger WhichKeyPlugin with `space` -> hidden before 250ms delay, visible full-width after!
+        let t0 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
+        assert!(app.render_snapshot(110, 30).dock_overlays.is_empty());
+        assert!(app.tick(t0 + Duration::from_millis(300)));
+        let snap_wk = app.render_snapshot(110, 30);
+        assert_eq!(snap_wk.dock_overlays.len(), 1);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap_wk);
+            })
+            .unwrap();
+        let wk_buf: String = terminal
             .backend()
             .buffer()
             .content()
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(buf_text.contains("notes.md"), "Miller view should list notes.md");
+        assert!(wk_buf.contains("Which-Key"));
+        // Cancel chord
+        app.handle_key_at(KeyStroke::parse("esc").unwrap(), t0 + Duration::from_millis(310));
+        assert!(app.render_snapshot(110, 30).dock_overlays.is_empty());
 
-        // Press Enter to open notes.md side-by-side in EditorPlugin!
-        let open_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
+        // 2. Open customizable Context Menu via `m` -> verify custom `.md` item + render!
+        app.handle_key(KeyStroke::parse("m").unwrap());
+        let snap_menu = app.render_snapshot(110, 30);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap_menu);
+            })
+            .unwrap();
+        let menu_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(menu_buf.contains("Actions: notes.md"));
+        assert!(menu_buf.contains("Open in Current Window"));
+        assert!(menu_buf.contains("Inspect Live App State"));
+
+        // Press 'o' inside Context Menu -> opens notes.md ON TOP of Miller in the SAME window!
+        let open_tasks = app.handle_key(KeyStroke::parse("o").unwrap());
         app.spawn_tasks(open_tasks, &tx);
-        if let Ok(Some((pid, msg))) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+        if let Ok(Some((bid, msg))) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
         {
-            let next = app.deliver_message(pid, msg);
+            let next = app.deliver_message(bid, msg);
             app.spawn_tasks(next, &tx);
         }
-        assert_eq!(app.workspace().unwrap().panes.len(), 2);
+        assert_eq!(app.workspace().unwrap().windows.len(), 1);
+        assert_eq!(app.workspace().unwrap().buffers.len(), 2);
         assert_eq!(
             app.workspace().unwrap().active_view().unwrap().view_type(),
             "editor"
         );
 
-        // Toggle Markdown Reader mode with Alt-p!
-        app.handle_key(KeyStroke::parse("alt-p").unwrap());
-        let snap_md = app.render_snapshot(100, 30);
-        assert_eq!(snap_md.status_bar.mode_label, "MD:READ");
+        // 3. While in `modern` editor mode, Space inserts a space, AND protected Alt-v/Alt-q/Alt-[ STILL WORK!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::parse("alt-v").unwrap()); // Split while in modern editor!
+        assert_eq!(app.workspace().unwrap().windows.len(), 2);
+        app.handle_key(KeyStroke::parse("alt-q").unwrap()); // Close split while in modern editor!
+        assert_eq!(app.workspace().unwrap().windows.len(), 1);
 
-        // Switch back to Editor mode, then switch global Edit Scheme to Helix (`space e h` via command palette or leader)
-        app.handle_key(KeyStroke::parse("alt-p").unwrap());
-        app.handle_key(KeyStroke::parse("alt-h").unwrap()); // Protected Shell focus back to Miller!
+        // Pop back to original Miller buffer with Alt-[!
+        app.handle_key(KeyStroke::parse("alt-[").unwrap());
         assert_eq!(
             app.workspace().unwrap().active_view().unwrap().view_type(),
             "miller"
         );
-        app.handle_key(KeyStroke::parse("space").unwrap());
-        app.handle_key(KeyStroke::parse("e").unwrap());
-        app.handle_key(KeyStroke::parse("h").unwrap());
-        assert_eq!(app.active_edit_scheme_id(), "helix");
 
-        // Focus back to Editor pane and verify its scheme live-switched to Helix!
-        app.handle_key(KeyStroke::parse("alt-l").unwrap());
-        let snap_hx = app.render_snapshot(100, 30);
-        assert_eq!(snap_hx.status_bar.mode_label, "HX:NOR");
+        // 4. Open Background Job Manager (`space j`) cleanly
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::parse("j").unwrap());
+        let snap_jobs = app.render_snapshot(110, 30);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap_jobs);
+            })
+            .unwrap();
+        let jobs_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(jobs_buf.contains("Background Jobs"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

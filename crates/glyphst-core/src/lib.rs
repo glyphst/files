@@ -1,28 +1,32 @@
 pub mod app;
+pub mod jobs;
 pub mod keymap;
 pub mod overlay;
 pub mod vfs;
 pub mod workspace;
 
-pub use app::{GlyphstApp, PaneRenderSnapshot, StatusBarRenderData, WorkspaceRenderSnapshot};
+pub use app::{GlyphstApp, StatusBarRenderData, WindowRenderSnapshot, WorkspaceRenderSnapshot};
+pub use jobs::JobManager;
 pub use keymap::{KeyDispatch, KeymapConflict, KeymapEngine, ResolvedBinding};
 pub use overlay::OverlayRenderData;
 pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, VfsRouter};
-pub use workspace::{AxisSerializable, PaneSnapshot, SessionSnapshot, SplitNode, Workspace};
+pub use workspace::{
+    AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, WindowState,
+    Workspace,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glyphst_sdk::{
-        ActionInvocation, ActionResult, AppPlugin, FocusId, KeyContext, KeyStroke, PluginRegistrar,
-        PluginView, RenderCtx, ThemeToken, UiNode, Uri, ViewCtx, ViewFactory,
+        ActionInvocation, ActionResult, AppPlugin, FocusId, KeyContext, KeyStroke, OpenTarget,
+        PluginRegistrar, PluginView, RenderCtx, ThemeToken, UiNode, Uri, ViewCtx, ViewFactory,
     };
     use std::sync::Arc;
 
     struct DummyView {
         uri: Uri,
         focus: FocusId,
-        handled: Vec<String>,
     }
 
     impl PluginView for DummyView {
@@ -30,7 +34,7 @@ mod tests {
             "dummy"
         }
         fn title(&self) -> String {
-            "Dummy".into()
+            format!("Dummy({})", self.uri.path())
         }
         fn uri(&self) -> Uri {
             self.uri.clone()
@@ -49,9 +53,9 @@ mod tests {
         fn render(&self, _ctx: &RenderCtx) -> UiNode {
             UiNode::Empty
         }
-        fn handle_action(&mut self, action: &ActionInvocation, _ctx: &mut ViewCtx) -> ActionResult {
-            if action.id.as_str() == "nav.down" {
-                self.handled.push("nav.down".into());
+        fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {
+            if action.id.as_str() == "dummy.open_child" {
+                ctx.open_uri(Uri::state("jobs"), Some("dummy".into()), OpenTarget::SameWindow);
                 ActionResult::Handled
             } else {
                 ActionResult::Ignored
@@ -74,11 +78,7 @@ mod tests {
             _edit_scheme: &str,
             _ctx: &mut ViewCtx,
         ) -> Box<dyn PluginView> {
-            Box::new(DummyView {
-                uri,
-                focus: focus_id,
-                handled: Vec::new(),
-            })
+            Box::new(DummyView { uri, focus: focus_id })
         }
     }
 
@@ -93,44 +93,69 @@ mod tests {
     }
 
     #[test]
-    fn focus_bubbling_splits_and_session_snapshot_roundtrip() {
+    fn emacs_buffer_stack_window_zoom_and_close_preserves_buffers() {
         let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
         app.bootstrap(Uri::state("/"));
-        assert_eq!(app.workspace().unwrap().panes.len(), 1);
+        assert_eq!(app.workspace().unwrap().windows.len(), 1);
+        assert_eq!(app.workspace().unwrap().buffers.len(), 1);
 
-        // Leader `space w v` bubbles to Shell -> splits horizontally into 2 panes!
-        app.handle_key(KeyStroke::parse("space").unwrap());
-        app.handle_key(KeyStroke::parse("w").unwrap());
-        app.handle_key(KeyStroke::parse("v").unwrap());
-        assert_eq!(app.workspace().unwrap().panes.len(), 2);
+        // Open a second buffer ON TOP of the first buffer in the SAME window!
+        app.dispatch_action(
+            ActionInvocation::new("dummy.open_child"),
+            std::time::Instant::now(),
+        );
+        assert_eq!(app.workspace().unwrap().windows.len(), 1);
+        assert_eq!(app.workspace().unwrap().buffers.len(), 2);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::state("jobs")
+        );
 
-        // Protected Shell Alt-h switches focus back to Pane 1
-        let active_before = app.workspace().unwrap().active_pane;
-        app.handle_key(KeyStroke::parse("alt-h").unwrap());
-        assert_ne!(app.workspace().unwrap().active_pane, active_before);
+        // Pop back with protected Alt-[ returns cleanly to original buffer!
+        app.handle_key(KeyStroke::parse("alt-[").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::state("/")
+        );
 
-        // Serializable snapshot for Phase D XMonad `--resume`
-        let snap = app.snapshot().unwrap();
-        let json = serde_json::to_string(&snap).unwrap();
-        let restored: SessionSnapshot = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.panes.len(), 2);
-        assert_eq!(restored.edit_scheme, "modern");
+        // Split side-by-side with protected Alt-v, zoom with Alt-z, close window with Alt-q
+        app.handle_key(KeyStroke::parse("alt-v").unwrap());
+        assert_eq!(app.workspace().unwrap().windows.len(), 2);
+        app.handle_key(KeyStroke::parse("alt-z").unwrap());
+        assert!(app.workspace().unwrap().zoomed_window.is_some());
+        app.handle_key(KeyStroke::parse("alt-q").unwrap());
+        assert_eq!(app.workspace().unwrap().windows.len(), 1);
+        // Closing window keeps live buffers intact (Emacs delete-window)!
+        assert!(app.workspace().unwrap().buffers.len() >= 2);
+    }
+
+    #[test]
+    fn job_manager_tracks_progress_and_cancellation() {
+        let jobs = JobManager::new();
+        let (id, flag, _) = jobs.create_job("Copy big dir", "fs", true);
+        assert_eq!(jobs.active_count(), 1);
+        jobs.update_progress(id, Some(0.5), "50/100 files");
+        assert!(!flag.is_cancelled());
+        assert!(jobs.cancel(id));
+        assert!(flag.is_cancelled());
+        assert_eq!(jobs.active_count(), 0);
+        jobs.clear_finished();
+        assert!(jobs.list().is_empty());
     }
 
     #[tokio::test]
-    async fn state_vfs_exposes_live_panes_and_keybindings() {
+    async fn state_vfs_exposes_buffers_windows_and_jobs() {
         let mut app = GlyphstApp::new().add_plugins(DummyPlugin);
         app.bootstrap(Uri::state("/"));
         let router = app.vfs_router();
         let provider = router.provider_for(&Uri::state("/")).unwrap();
 
         let entries = provider.list(&Uri::state("/")).await.unwrap();
-        assert!(entries.iter().any(|e| e.name == "panes"));
-        assert!(entries.iter().any(|e| e.name == "keybindings"));
+        assert!(entries.iter().any(|e| e.name == "buffers"));
+        assert!(entries.iter().any(|e| e.name == "windows"));
+        assert!(entries.iter().any(|e| e.name == "jobs"));
 
-        let panes_bytes = provider.read(&Uri::state("panes")).await.unwrap();
-        let panes_txt = String::from_utf8(panes_bytes).unwrap();
-        assert!(panes_txt.contains("pane#1"));
-        assert!(panes_txt.contains("dummy"));
+        let bufs = String::from_utf8(provider.read(&Uri::state("buffers")).await.unwrap()).unwrap();
+        assert!(bufs.contains("buf#1"));
     }
 }

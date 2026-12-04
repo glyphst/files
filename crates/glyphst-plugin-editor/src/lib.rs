@@ -178,6 +178,19 @@ impl PluginView for EditorView {
         }
     }
 
+    fn pane_status_right(&self) -> Option<String> {
+        let (line, col) = self
+            .editor
+            .doc
+            .char_to_line_col(self.editor.doc.selections().primary().head);
+        let lang = self.language.unwrap_or("text");
+        Some(format!("Ln {}, Col {}  [{lang}]", line + 1, col + 1))
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.editor.doc.is_dirty()
+    }
+
     fn render(&self, ctx: &RenderCtx) -> UiNode {
         if self.loading {
             return UiNode::RichText {

@@ -1,4 +1,6 @@
+use crate::icons::IconGlyph;
 use crate::theme::{ThemeToken, TokenRef};
+use crate::uri::Uri;
 use crate::vfs::Badge;
 
 /// Unique focus node identifier inspired by GPUI's `FocusHandle`.
@@ -16,6 +18,24 @@ pub enum CursorShape {
     Block,
     Bar,
     Underline,
+}
+
+/// Customizable shell chrome toggles (global status bar vs per-pane borders & mode lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellChromeConfig {
+    pub show_global_status_bar: bool,
+    pub show_window_borders: bool,
+    pub show_window_mode_line: bool,
+}
+
+impl Default for ShellChromeConfig {
+    fn default() -> Self {
+        Self {
+            show_global_status_bar: true,
+            show_window_borders: true,
+            show_window_mode_line: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,16 +88,56 @@ impl StyledSpan {
     }
 }
 
+/// GUI-future-proof rich element inside a list row (not restricted to text-only templates!).
+/// TUI renders Nerd Icons, Badges, ProgressBars, and Image fallbacks;
+/// future GPUI GUI renders actual textures/SVGs/thumbnails/rounded pills from the exact same IR.
+#[derive(Debug, Clone)]
+pub enum RowElement {
+    Text(StyledSpan),
+    Icon {
+        glyph: IconGlyph,
+        fg: Option<TokenRef>,
+    },
+    Badge(Badge),
+    /// Flex-grow spacer separating left-aligned content from right-aligned columns.
+    Spacer,
+    /// Future-proof media/thumbnail element (TUI shows fallback or Kitty graphics; GUI renders image).
+    Image {
+        uri: Uri,
+        fallback: String,
+        width: u16,
+        height: u16,
+    },
+    /// Portable progress bar (used in Job Manager & transfer rows).
+    ProgressBar {
+        ratio: f32,
+        width: u16,
+        fg: ThemeToken,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ListRow {
     pub id: String,
-    pub primary: String,
-    pub secondary: Option<String>,
-    pub icon: Option<String>,
-    pub badges: Vec<Badge>,
+    pub elements: Vec<RowElement>,
     pub selected: bool,
     pub marked: bool,
-    pub fg: Option<TokenRef>,
+}
+
+impl ListRow {
+    pub fn from_elements(
+        id: impl Into<String>,
+        elements: Vec<RowElement>,
+        selected: bool,
+        marked: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            elements,
+            selected,
+            marked,
+        }
+    }
 }
 
 /// Visual hint overlay hook (designed for Emacs-Meow `1..9` expand labels & jump hints).
@@ -97,7 +157,6 @@ pub struct TextSelectionRange {
 }
 
 /// Portable render snapshot of an embedded `glyphst-edit` text input or code editor.
-/// Rendered identically by Ratatui TUI today and GPUI GUI in the future.
 #[derive(Debug, Clone)]
 pub struct EditorRenderData {
     pub lines: Vec<String>,
@@ -132,6 +191,23 @@ pub enum LayoutSize {
     Percent(u16),
 }
 
+/// Multi-column key/value grid cell (used by full-width Emacs-style `WhichKeyPlugin` & dashboards).
+#[derive(Debug, Clone)]
+pub struct GridCell {
+    pub key: String,
+    pub label: String,
+    pub accent: ThemeToken,
+}
+
+/// Full-width dock panel contributed by an independent `GlobalPluginHook` (e.g., `WhichKeyPlugin`).
+#[derive(Debug, Clone)]
+pub struct DockOverlay {
+    pub plugin_id: String,
+    pub title: String,
+    pub height: u16,
+    pub node: UiNode,
+}
+
 /// Frontend-agnostic declarative UI IR (GPUI-inspired fluent builder).
 /// Plugins build `UiNode` trees styled exclusively with semantic `ThemeToken`s.
 #[derive(Debug, Clone)]
@@ -142,6 +218,8 @@ pub enum UiNode {
         bg: Option<TokenRef>,
         border: Option<TokenRef>,
         title: Option<String>,
+        border_bottom_left: Option<String>,
+        border_bottom_right: Option<String>,
         key_context: Vec<(String, String)>,
         focus_id: Option<FocusId>,
     },
@@ -173,6 +251,13 @@ pub enum UiNode {
         count: Option<usize>,
         collapsed: bool,
     },
+    Grid {
+        columns: usize,
+        cells: Vec<GridCell>,
+        bg: Option<TokenRef>,
+        border: Option<TokenRef>,
+        title: Option<String>,
+    },
     Empty,
 }
 
@@ -190,6 +275,8 @@ pub struct ContainerBuilder {
     bg: Option<TokenRef>,
     border: Option<TokenRef>,
     title: Option<String>,
+    border_bottom_left: Option<String>,
+    border_bottom_right: Option<String>,
     key_context: Vec<(String, String)>,
     focus_id: Option<FocusId>,
 }
@@ -202,6 +289,8 @@ impl ContainerBuilder {
             bg: None,
             border: None,
             title: None,
+            border_bottom_left: None,
+            border_bottom_right: None,
             key_context: Vec::new(),
             focus_id: None,
         }
@@ -219,6 +308,16 @@ impl ContainerBuilder {
 
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    pub fn border_bottom_left(mut self, text: impl Into<String>) -> Self {
+        self.border_bottom_left = Some(text.into());
+        self
+    }
+
+    pub fn border_bottom_right(mut self, text: impl Into<String>) -> Self {
+        self.border_bottom_right = Some(text.into());
         self
     }
 
@@ -263,6 +362,8 @@ impl ContainerBuilder {
             bg: self.bg,
             border: self.border,
             title: self.title,
+            border_bottom_left: self.border_bottom_left,
+            border_bottom_right: self.border_bottom_right,
             key_context: self.key_context,
             focus_id: self.focus_id,
         }

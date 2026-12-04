@@ -226,10 +226,12 @@ async fn copy_recursive(src: &Path, dst: &Path) -> Result<(), VfsError> {
     Ok(())
 }
 
-/// Live snapshot exposed as virtual files under `state://` (Plan 9 / Acme style introspection).
+/// Live snapshot exposed as virtual files under `state:///` (Plan 9 / Acme introspection).
 #[derive(Debug, Default, Clone)]
 pub struct AppIntrospection {
-    pub panes: String,
+    pub buffers: String,
+    pub windows: String,
+    pub jobs: String,
     pub keybindings: String,
     pub commands: String,
     pub plugins: String,
@@ -248,7 +250,16 @@ impl AppStateProvider {
     }
 
     fn virtual_files() -> &'static [&'static str] {
-        &["panes", "keybindings", "commands", "plugins", "theme", "conflicts"]
+        &[
+            "buffers",
+            "windows",
+            "jobs",
+            "keybindings",
+            "commands",
+            "plugins",
+            "theme",
+            "conflicts",
+        ]
     }
 }
 
@@ -267,7 +278,9 @@ impl VfsProvider for AppStateProvider {
             .iter()
             .map(|name| {
                 let content = match *name {
-                    "panes" => &guard.panes,
+                    "buffers" => &guard.buffers,
+                    "windows" => &guard.windows,
+                    "jobs" => &guard.jobs,
                     "keybindings" => &guard.keybindings,
                     "commands" => &guard.commands,
                     "plugins" => &guard.plugins,
@@ -295,7 +308,9 @@ impl VfsProvider for AppStateProvider {
         let name = uri.path().trim_start_matches('/');
         let guard = self.state.read().unwrap();
         let body = match name {
-            "panes" => &guard.panes,
+            "buffers" => &guard.buffers,
+            "windows" => &guard.windows,
+            "jobs" => &guard.jobs,
             "keybindings" => &guard.keybindings,
             "commands" => &guard.commands,
             "plugins" => &guard.plugins,

@@ -81,6 +81,7 @@ pub mod universal {
     pub const SELECT_CLEAR: &str = "select.clear";
 
     pub const ITEM_OPEN: &str = "item.open";
+    pub const ITEM_OPEN_SPLIT: &str = "item.open_split";
     pub const ITEM_YANK: &str = "item.yank";
     pub const ITEM_PASTE: &str = "item.paste";
     pub const ITEM_DELETE: &str = "item.delete";
@@ -90,17 +91,34 @@ pub mod universal {
 
     pub const SEARCH_START: &str = "search.start";
     pub const FILTER_START: &str = "filter.start";
+    pub const CONTEXT_MENU_OPEN: &str = "menu.context";
 
     pub const HELP_WHICH_KEY: &str = "help.which_key";
     pub const CMD_PALETTE: &str = "cmd.palette";
 
+    // Modernized Emacs Buffer & Window management
+    pub const BUFFER_SWITCH: &str = "buffer.switch";
+    pub const BUFFER_PREV: &str = "buffer.prev";
+    pub const BUFFER_NEXT: &str = "buffer.next";
+    pub const BUFFER_KILL: &str = "buffer.kill";
+
     pub const PANE_SPLIT_H: &str = "pane.split_h";
     pub const PANE_SPLIT_V: &str = "pane.split_v";
     pub const PANE_CLOSE: &str = "pane.close";
+    pub const PANE_ZOOM: &str = "pane.zoom";
+    pub const PANE_LAYOUT_UNDO: &str = "pane.layout_undo";
     pub const PANE_FOCUS_LEFT: &str = "pane.focus_left";
     pub const PANE_FOCUS_RIGHT: &str = "pane.focus_right";
     pub const PANE_FOCUS_UP: &str = "pane.focus_up";
     pub const PANE_FOCUS_DOWN: &str = "pane.focus_down";
+
+    // Background Job Manager
+    pub const JOBS_OPEN: &str = "jobs.open";
+
+    // Chrome customization toggles (global status line vs per-pane borders/mode lines)
+    pub const CHROME_TOGGLE_GLOBAL_STATUS: &str = "chrome.toggle_global_status";
+    pub const CHROME_TOGGLE_PANE_BORDERS: &str = "chrome.toggle_pane_borders";
+    pub const CHROME_TOGGLE_PANE_MODE_LINE: &str = "chrome.toggle_pane_mode_line";
 
     pub const EDIT_SWITCH_SCHEME: &str = "edit.switch_scheme";
     pub const THEME_CYCLE: &str = "theme.cycle";

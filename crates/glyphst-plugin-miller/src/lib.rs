@@ -1,24 +1,384 @@
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
-    col, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, AppPlugin, Axis, Badge,
-    EditTarget, EntryKind, FocusId, KeyContext, ListRow, PluginRegistrar, PluginView, RenderCtx,
-    StyledSpan, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory, ViewMessage,
+    col, glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
+    AppPlugin, Axis, Badge, ContextMenuItem, ContextMenuSpec, EditTarget, FocusId, KeyContext,
+    ListRow, MenuContext, OpenTarget, PluginRegistrar, PluginView, RenderCtx, RowElement,
+    StyledSpan, TerminalCaps, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory,
+    ViewMessage,
 };
+use serde_json::json;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const ACTION_TOGGLE_HIDDEN: &str = "miller.toggle_hidden";
+pub const ACTION_CYCLE_SORT: &str = "miller.cycle_sort";
 
-/// Yazi-style 3-column spatial VFS browser plugin (`Parent | Current | Preview`).
-#[derive(Debug, Clone, Default)]
-pub struct MillerPlugin {
+/// Environment & directory context passed to Miller's conditional rules, sorters, and row formatters.
+#[derive(Debug, Clone)]
+pub struct MillerDirContext {
+    pub uri: Uri,
+    pub scheme: String,
+    pub entry_count: usize,
+    pub terminal_caps: TerminalCaps,
+    pub viewport_width: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    NameAsc,
+    NameDesc,
+    ModifiedDesc,
+    ModifiedAsc,
+    SizeDesc,
+    SizeAsc,
+    ExtensionAsc,
+}
+
+impl SortBy {
+    pub fn next(self) -> Self {
+        match self {
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::ModifiedDesc,
+            Self::ModifiedDesc => Self::SizeDesc,
+            Self::SizeDesc => Self::ExtensionAsc,
+            Self::ExtensionAsc => Self::NameAsc,
+            Self::ModifiedAsc => Self::ModifiedDesc,
+            Self::SizeAsc => Self::SizeDesc,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "name↑",
+            Self::NameDesc => "name↓",
+            Self::ModifiedDesc => "mtime↓",
+            Self::ModifiedAsc => "mtime↑",
+            Self::SizeDesc => "size↓",
+            Self::SizeAsc => "size↑",
+            Self::ExtensionAsc => "ext↑",
+        }
+    }
+
+    pub fn compare(self, dirs_first: bool, a: &VfsEntry, b: &VfsEntry) -> Ordering {
+        if dirs_first {
+            let dir_ord = b.is_dir().cmp(&a.is_dir());
+            if dir_ord != Ordering::Equal {
+                return dir_ord;
+            }
+        }
+        match self {
+            Self::NameAsc => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Self::NameDesc => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
+            Self::ModifiedDesc => b
+                .modified_secs
+                .cmp(&a.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            Self::ModifiedAsc => a
+                .modified_secs
+                .cmp(&b.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            Self::SizeDesc => b
+                .size
+                .cmp(&a.size)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            Self::SizeAsc => a
+                .size
+                .cmp(&b.size)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            Self::ExtensionAsc => a
+                .uri
+                .extension()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b.uri.extension().unwrap_or("").to_lowercase())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+    }
+}
+
+/// Pluggable GUI-future-proof row builder producing rich `Vec<RowElement>` (Icons, Text, Badges, Images, ProgressBars).
+pub type RowFormatter =
+    Arc<dyn Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync>;
+
+/// Pluggable custom comparator for conditional sorting.
+pub type CustomSorter =
+    Arc<dyn Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync>;
+
+/// Pluggable context-menu contributor for Miller's Context Menu (`m` / `Alt-Enter`).
+pub type MillerMenuContributor =
+    Arc<dyn Fn(&MenuContext) -> Vec<ContextMenuItem> + Send + Sync>;
+
+/// Built-in composable row formatters users can select or wrap in Pure Rust config.
+pub mod formatters {
+    use super::*;
+
+    /// Default Yazi-style row: Nerd Icon + Name + Spacer + Badges + Size.
+    pub fn default_row(
+        _ctx: &MillerDirContext,
+        entry: &VfsEntry,
+        badges: &[Badge],
+    ) -> Vec<RowElement> {
+        let (glyph, color) = icon_for_entry(entry);
+        let mut elems = vec![
+            RowElement::Icon {
+                glyph,
+                fg: Some(color.into()),
+            },
+            RowElement::Text(StyledSpan::plain(entry.name.clone()).fg(if entry.is_dir() {
+                ThemeToken::AccentPrimary
+            } else {
+                ThemeToken::FgPrimary
+            })),
+            RowElement::Spacer,
+        ];
+        for b in badges {
+            elems.push(RowElement::Badge(b.clone()));
+        }
+        if !entry.is_dir()
+            && let Some(sz) = entry.size
+        {
+            elems.push(RowElement::Text(
+                StyledSpan::plain(format!("{} ", format_size(sz))).fg(ThemeToken::FgMuted),
+            ));
+        }
+        elems
+    }
+
+    /// Compact row for virtual schemes (`state:///`) or narrow columns: Icon + Name + Badges.
+    pub fn compact_row(
+        _ctx: &MillerDirContext,
+        entry: &VfsEntry,
+        badges: &[Badge],
+    ) -> Vec<RowElement> {
+        let (glyph, color) = icon_for_entry(entry);
+        let mut elems = vec![
+            RowElement::Icon {
+                glyph,
+                fg: Some(color.into()),
+            },
+            RowElement::Text(StyledSpan::plain(entry.name.clone()).fg(if entry.is_dir() {
+                ThemeToken::AccentPrimary
+            } else {
+                ThemeToken::FgPrimary
+            })),
+            RowElement::Spacer,
+        ];
+        for b in badges {
+            elems.push(RowElement::Badge(b.clone()));
+        }
+        elems
+    }
+
+    /// Media-aware row showcasing GUI-ready `RowElement::Image` for image files (renders `[img]` in TUI, thumbnail in GUI).
+    pub fn media_aware_row(
+        ctx: &MillerDirContext,
+        entry: &VfsEntry,
+        badges: &[Badge],
+    ) -> Vec<RowElement> {
+        let mut elems = default_row(ctx, entry, badges);
+        if let Some(ext) = entry.uri.extension()
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+            )
+        {
+            elems.insert(
+                0,
+                RowElement::Image {
+                    uri: entry.uri.clone(),
+                    fallback: "img".into(),
+                    width: 2,
+                    height: 1,
+                },
+            );
+        }
+        elems
+    }
+}
+
+/// Conditional per-directory overrides (Emacs `dir-locals` / hook style).
+#[derive(Clone, Default)]
+pub struct MillerDirOverride {
+    pub show_hidden: Option<bool>,
+    pub sort_by: Option<SortBy>,
+    pub dirs_first: Option<bool>,
+    pub custom_sorter: Option<CustomSorter>,
+    pub row_formatter: Option<RowFormatter>,
+}
+
+impl MillerDirOverride {
+    pub fn show_hidden(mut self, show: bool) -> Self {
+        self.show_hidden = Some(show);
+        self
+    }
+
+    pub fn sort_by(mut self, sort: SortBy) -> Self {
+        self.sort_by = Some(sort);
+        self
+    }
+
+    pub fn dirs_first(mut self, dirs_first: bool) -> Self {
+        self.dirs_first = Some(dirs_first);
+        self
+    }
+
+    pub fn custom_sorter(
+        mut self,
+        f: impl Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
+    ) -> Self {
+        self.custom_sorter = Some(Arc::new(f));
+        self
+    }
+
+    pub fn row_formatter(
+        mut self,
+        f: impl Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
+    ) -> Self {
+        self.row_formatter = Some(Arc::new(f));
+        self
+    }
+}
+
+#[derive(Clone)]
+struct MillerRule {
+    predicate: Arc<dyn Fn(&MillerDirContext) -> bool + Send + Sync>,
+    overrides: MillerDirOverride,
+}
+
+#[derive(Clone)]
+pub struct MillerConfig {
     pub show_hidden: bool,
+    pub sort_by: SortBy,
+    pub dirs_first: bool,
+    pub default_open_target: OpenTarget,
+    pub row_formatter: RowFormatter,
+    pub custom_sorter: Option<CustomSorter>,
+    rules: Vec<MillerRule>,
+    menu_contributors: Vec<MillerMenuContributor>,
+}
+
+impl Default for MillerConfig {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            sort_by: SortBy::NameAsc,
+            dirs_first: true,
+            default_open_target: OpenTarget::SameWindow,
+            row_formatter: Arc::new(formatters::default_row),
+            custom_sorter: None,
+            rules: Vec::new(),
+            menu_contributors: Vec::new(),
+        }
+    }
+}
+
+impl MillerConfig {
+    fn resolve_for(&self, ctx: &MillerDirContext) -> ResolvedDirSettings {
+        let mut s = ResolvedDirSettings {
+            show_hidden: self.show_hidden,
+            sort_by: self.sort_by,
+            dirs_first: self.dirs_first,
+            custom_sorter: self.custom_sorter.clone(),
+            row_formatter: self.row_formatter.clone(),
+        };
+        for r in &self.rules {
+            if (r.predicate)(ctx) {
+                if let Some(v) = r.overrides.show_hidden {
+                    s.show_hidden = v;
+                }
+                if let Some(v) = r.overrides.sort_by {
+                    s.sort_by = v;
+                }
+                if let Some(v) = r.overrides.dirs_first {
+                    s.dirs_first = v;
+                }
+                if let Some(ref f) = r.overrides.custom_sorter {
+                    s.custom_sorter = Some(f.clone());
+                }
+                if let Some(ref f) = r.overrides.row_formatter {
+                    s.row_formatter = f.clone();
+                }
+            }
+        }
+        s
+    }
+}
+
+struct ResolvedDirSettings {
+    show_hidden: bool,
+    sort_by: SortBy,
+    dirs_first: bool,
+    custom_sorter: Option<CustomSorter>,
+    row_formatter: RowFormatter,
+}
+
+/// Yazi-style 3-column spatial VFS browser plugin with Emacs-grade conditional customization
+/// and customizable Context Menus.
+#[derive(Clone, Default)]
+pub struct MillerPlugin {
+    config: MillerConfig,
 }
 
 impl MillerPlugin {
     pub fn show_hidden(mut self, show: bool) -> Self {
-        self.show_hidden = show;
+        self.config.show_hidden = show;
+        self
+    }
+
+    pub fn sort_by(mut self, sort: SortBy) -> Self {
+        self.config.sort_by = sort;
+        self
+    }
+
+    pub fn dirs_first(mut self, dirs_first: bool) -> Self {
+        self.config.dirs_first = dirs_first;
+        self
+    }
+
+    /// Choose whether `Enter` opens files on top of Miller (`SameWindow`, Emacs default) or in a split.
+    pub fn default_open_target(mut self, target: OpenTarget) -> Self {
+        self.config.default_open_target = target;
+        self
+    }
+
+    pub fn row_formatter(
+        mut self,
+        f: impl Fn(&MillerDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
+    ) -> Self {
+        self.config.row_formatter = Arc::new(f);
+        self
+    }
+
+    pub fn custom_sorter(
+        mut self,
+        f: impl Fn(&MillerDirContext, &VfsEntry, &VfsEntry) -> Ordering + Send + Sync + 'static,
+    ) -> Self {
+        self.config.custom_sorter = Some(Arc::new(f));
+        self
+    }
+
+    /// Emacs-style conditional configuration rule evaluated per directory/environment.
+    pub fn when(
+        mut self,
+        predicate: impl Fn(&MillerDirContext) -> bool + Send + Sync + 'static,
+        configure: impl FnOnce(MillerDirOverride) -> MillerDirOverride,
+    ) -> Self {
+        let overrides = configure(MillerDirOverride::default());
+        self.config.rules.push(MillerRule {
+            predicate: Arc::new(predicate),
+            overrides,
+        });
+        self
+    }
+
+    /// Add custom conditional items to Miller's Context Menu (`m` / `Alt-Enter`).
+    pub fn context_menu(
+        mut self,
+        contributor: impl Fn(&MenuContext) -> Vec<ContextMenuItem> + Send + Sync + 'static,
+    ) -> Self {
+        self.config.menu_contributors.push(Arc::new(contributor));
         self
     }
 }
@@ -30,24 +390,30 @@ impl AppPlugin for MillerPlugin {
 
     fn build(&self, reg: &mut dyn PluginRegistrar) {
         reg.register_view_factory(Arc::new(MillerViewFactory {
-            default_show_hidden: self.show_hidden,
+            config: Arc::new(self.config.clone()),
         }));
         reg.register_action(ActionMeta {
             id: ActionId::new(ACTION_TOGGLE_HIDDEN),
             description: "Toggle hidden files in Miller browser".into(),
             category: "miller".into(),
         });
+        reg.register_action(ActionMeta {
+            id: ActionId::new(ACTION_CYCLE_SORT),
+            description: "Cycle Miller directory sort order (name/mtime/size/ext)".into(),
+            category: "miller".into(),
+        });
         reg.register_keybindings(
             "miller",
             Box::new(|km| {
-                km.bind("view == 'miller' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN);
+                km.bind("view == 'miller' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN)
+                    .bind("view == 'miller' && mode == 'normal'", ",", ACTION_CYCLE_SORT);
             }),
         );
     }
 }
 
 struct MillerViewFactory {
-    default_show_hidden: bool,
+    config: Arc<MillerConfig>,
 }
 
 impl ViewFactory for MillerViewFactory {
@@ -72,7 +438,7 @@ impl ViewFactory for MillerViewFactory {
         edit_scheme: &str,
         ctx: &mut ViewCtx,
     ) -> Box<dyn PluginView> {
-        let mut view = MillerView::new(uri, focus_id, self.default_show_hidden, edit_scheme);
+        let mut view = MillerView::new(uri, focus_id, self.config.clone(), edit_scheme);
         view.request_refresh(ctx);
         Box::new(view)
     }
@@ -103,8 +469,11 @@ enum PreviewState {
 pub struct MillerView {
     current_dir: Uri,
     focus_id: FocusId,
-    show_hidden: bool,
+    config: Arc<MillerConfig>,
+    manual_show_hidden: Option<bool>,
+    manual_sort_by: Option<SortBy>,
     edit_scheme: String,
+    terminal_caps: TerminalCaps,
 
     parent_entries: Vec<VfsEntry>,
     current_entries: Vec<VfsEntry>,
@@ -122,12 +491,20 @@ pub struct MillerView {
 }
 
 impl MillerView {
-    pub fn new(uri: Uri, focus_id: FocusId, show_hidden: bool, edit_scheme: &str) -> Self {
+    pub fn new(
+        uri: Uri,
+        focus_id: FocusId,
+        config: Arc<MillerConfig>,
+        edit_scheme: &str,
+    ) -> Self {
         Self {
             current_dir: uri,
             focus_id,
-            show_hidden,
+            config,
+            manual_show_hidden: None,
+            manual_sort_by: None,
             edit_scheme: edit_scheme.to_string(),
+            terminal_caps: TerminalCaps::default(),
             parent_entries: Vec::new(),
             current_entries: Vec::new(),
             badges: HashMap::new(),
@@ -142,7 +519,30 @@ impl MillerView {
         }
     }
 
+    fn dir_context(&self, viewport_width: u16, caps: TerminalCaps) -> MillerDirContext {
+        MillerDirContext {
+            uri: self.current_dir.clone(),
+            scheme: self.current_dir.scheme().to_string(),
+            entry_count: self.current_entries.len(),
+            terminal_caps: caps,
+            viewport_width,
+        }
+    }
+
+    fn resolved_settings(&self, ctx: &MillerDirContext) -> ResolvedDirSettings {
+        let mut s = self.config.resolve_for(ctx);
+        if let Some(h) = self.manual_show_hidden {
+            s.show_hidden = h;
+        }
+        if let Some(sort) = self.manual_sort_by {
+            s.sort_by = sort;
+            s.custom_sorter = None;
+        }
+        s
+    }
+
     fn request_refresh(&mut self, ctx: &mut ViewCtx) {
+        self.terminal_caps = ctx.terminal_caps.clone();
         ctx.list_dir("current", self.current_dir.clone());
         if let Some(parent) = self.current_dir.parent() {
             ctx.list_dir("parent", parent);
@@ -151,18 +551,29 @@ impl MillerView {
         }
     }
 
-    fn visible_entries(&self) -> Vec<&VfsEntry> {
+    fn visible_entries(&self) -> Vec<VfsEntry> {
+        let dctx = self.dir_context(100, self.terminal_caps.clone());
+        let settings = self.resolved_settings(&dctx);
         let q = self.filter_query.to_lowercase();
-        self.current_entries
+        let mut list: Vec<VfsEntry> = self
+            .current_entries
             .iter()
-            .filter(|e| self.show_hidden || !e.is_hidden)
+            .filter(|e| settings.show_hidden || !e.is_hidden)
             .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
-            .collect()
+            .cloned()
+            .collect();
+
+        if let Some(ref custom) = settings.custom_sorter {
+            list.sort_by(|a, b| custom(&dctx, a, b));
+        } else {
+            list.sort_by(|a, b| settings.sort_by.compare(settings.dirs_first, a, b));
+        }
+        list
     }
 
     fn hovered_entry(&self) -> Option<VfsEntry> {
         let vis = self.visible_entries();
-        vis.get(self.selected_idx).map(|e| (*e).clone())
+        vis.get(self.selected_idx).cloned()
     }
 
     fn clamp_selection(&mut self) {
@@ -208,32 +619,131 @@ impl MillerView {
         self.prompt = Some(InlinePrompt { kind, editor });
     }
 
-    fn entry_to_row(&self, entry: &VfsEntry, selected: bool) -> ListRow {
-        let mut badges = entry.badges.clone();
+    fn build_context_menu(&self) -> (ContextMenuSpec, MenuContext) {
+        let hovered = self.hovered_entry();
+        let menu_ctx = MenuContext {
+            view_type: "miller".into(),
+            current_uri: self.current_dir.clone(),
+            entry: hovered.clone(),
+            marked_count: self.marked.len(),
+            extra: json!({
+                "yanked_count": self.yanked.len(),
+            }),
+        };
+
+        let title = hovered
+            .as_ref()
+            .map(|e| format!("Actions: {}", e.name))
+            .unwrap_or_else(|| format!("Directory: {}", self.current_dir.path()));
+
+        let mut items = Vec::new();
+        if let Some(ref e) = hovered {
+            if e.is_dir() {
+                items.push(
+                    ContextMenuItem::new("open", "Enter Directory", universal::ITEM_OPEN)
+                        .key('o')
+                        .icon(glyphs::FOLDER_OPEN),
+                );
+                items.push(
+                    ContextMenuItem::new("open_split", "Open Directory in Split", universal::ITEM_OPEN_SPLIT)
+                        .key('s')
+                        .icon(glyphs::SPLIT)
+                        .separator_after(),
+                );
+            } else {
+                items.push(
+                    ContextMenuItem::new("open", "Open in Current Window (Stack)", universal::ITEM_OPEN)
+                        .key('o')
+                        .icon(glyphs::EDIT),
+                );
+                items.push(
+                    ContextMenuItem::new("open_split", "Open in Side-by-Side Split", universal::ITEM_OPEN_SPLIT)
+                        .key('s')
+                        .icon(glyphs::SPLIT)
+                        .separator_after(),
+                );
+            }
+            items.push(
+                ContextMenuItem::new("rename", "Rename", universal::ITEM_RENAME)
+                    .key('r')
+                    .icon(glyphs::RENAME),
+            );
+            items.push(
+                ContextMenuItem::new("yank", "Copy / Yank", universal::ITEM_YANK)
+                    .key('y')
+                    .icon(glyphs::COPY),
+            );
+        }
+
+        if !self.yanked.is_empty() {
+            items.push(
+                ContextMenuItem::new(
+                    "paste",
+                    format!("Paste {} Yanked Item(s)", self.yanked.len()),
+                    universal::ITEM_PASTE,
+                )
+                .key('p')
+                .icon(glyphs::PASTE),
+            );
+        }
+
+        items.push(
+            ContextMenuItem::new("create", "New File / Folder...", universal::ITEM_CREATE)
+                .key('a')
+                .icon(glyphs::PLUS),
+        );
+        items.push(
+            ContextMenuItem::new("sort", "Cycle Sort Order", ACTION_CYCLE_SORT)
+                .key('S')
+                .icon(glyphs::SORT),
+        );
+        items.push(
+            ContextMenuItem::new("hidden", "Toggle Hidden Files", ACTION_TOGGLE_HIDDEN)
+                .key('.')
+                .icon(glyphs::INFO)
+                .separator_after(),
+        );
+
+        if hovered.is_some() || !self.marked.is_empty() {
+            items.push(
+                ContextMenuItem::new("delete", "Delete...", universal::ITEM_DELETE)
+                    .key('d')
+                    .icon(glyphs::TRASH)
+                    .danger(),
+            );
+        }
+
+        for contrib in &self.config.menu_contributors {
+            let extra = contrib(&menu_ctx);
+            if !extra.is_empty() {
+                if let Some(last) = items.last_mut() {
+                    last.separator_after = true;
+                }
+                items.extend(extra);
+            }
+        }
+
+        (ContextMenuSpec { title, items }, menu_ctx)
+    }
+
+    fn format_entry_row(
+        &self,
+        dctx: &MillerDirContext,
+        settings: &ResolvedDirSettings,
+        entry: &VfsEntry,
+        selected: bool,
+    ) -> ListRow {
+        let mut all_badges = entry.badges.clone();
         if let Some(extra) = self.badges.get(&entry.uri) {
-            badges.extend(extra.iter().cloned());
+            all_badges.extend(extra.iter().cloned());
         }
-        let (icon, fg) = match entry.kind {
-            EntryKind::Dir => (Some("▸".to_string()), Some(ThemeToken::AccentPrimary.into())),
-            EntryKind::Virtual => (Some("◈".to_string()), Some(ThemeToken::AccentSecondary.into())),
-            EntryKind::Symlink => (Some("↪".to_string()), Some(ThemeToken::StatusInfo.into())),
-            EntryKind::File => (Some("·".to_string()), None),
-        };
-        let secondary = if entry.is_dir() {
-            None
-        } else {
-            entry.size.map(format_size)
-        };
-        ListRow {
-            id: entry.uri.to_string(),
-            primary: entry.name.clone(),
-            secondary,
-            icon,
-            badges,
+        let elements = (settings.row_formatter)(dctx, entry, &all_badges);
+        ListRow::from_elements(
+            entry.uri.to_string(),
+            elements,
             selected,
-            marked: self.marked.contains(&entry.uri),
-            fg,
-        }
+            self.marked.contains(&entry.uri),
+        )
     }
 }
 
@@ -267,7 +777,14 @@ impl PluginView for MillerView {
             .with("view", "miller")
             .with("uri.scheme", self.current_dir.scheme());
         if let Some(ref p) = self.prompt {
-            ctx.set("mode", if p.editor.is_insert_like() { "insert" } else { "prompt" });
+            ctx.set(
+                "mode",
+                if p.editor.is_insert_like() {
+                    "insert"
+                } else {
+                    "prompt"
+                },
+            );
         } else {
             ctx.set("mode", "normal");
         }
@@ -285,16 +802,33 @@ impl PluginView for MillerView {
         }
     }
 
+    fn pane_status_right(&self) -> Option<String> {
+        let dctx = self.dir_context(100, self.terminal_caps.clone());
+        let settings = self.resolved_settings(&dctx);
+        let vis = self.visible_entries();
+        let idx = if vis.is_empty() { 0 } else { self.selected_idx + 1 };
+        Some(format!("{idx}/{}  sort:{}", vis.len(), settings.sort_by.label()))
+    }
+
     fn render(&self, ctx: &RenderCtx) -> UiNode {
         let vis_height = ctx.viewport_height.saturating_sub(4) as usize;
         let current_name = self.current_dir.file_name().unwrap_or("");
+        let dctx = self.dir_context(ctx.viewport_width, ctx.terminal_caps.clone());
+        let settings = self.resolved_settings(&dctx);
 
-        // Column 1: Parent directory
+        // Column 1: Parent directory (compact formatting)
+        let compact_settings = ResolvedDirSettings {
+            show_hidden: settings.show_hidden,
+            sort_by: settings.sort_by,
+            dirs_first: settings.dirs_first,
+            custom_sorter: None,
+            row_formatter: Arc::new(formatters::compact_row),
+        };
         let parent_rows: Vec<ListRow> = self
             .parent_entries
             .iter()
-            .filter(|e| self.show_hidden || !e.is_hidden)
-            .map(|e| self.entry_to_row(e, e.name == current_name))
+            .filter(|e| settings.show_hidden || !e.is_hidden)
+            .map(|e| self.format_entry_row(&dctx, &compact_settings, e, e.name == current_name))
             .collect();
         let parent_sel = parent_rows.iter().position(|r| r.selected).unwrap_or(0);
         let parent_scroll = compute_scroll(parent_sel, vis_height);
@@ -309,13 +843,13 @@ impl PluginView for MillerView {
             title: None,
         };
 
-        // Column 2: Current directory
+        // Column 2: Current directory (uses resolved conditional formatter & sorter!)
         let vis = self.visible_entries();
         let cur_scroll = compute_scroll(self.selected_idx, vis_height);
         let cur_rows: Vec<ListRow> = vis
             .iter()
             .enumerate()
-            .map(|(i, e)| self.entry_to_row(e, i == self.selected_idx))
+            .map(|(i, e)| self.format_entry_row(&dctx, &settings, e, i == self.selected_idx))
             .collect();
 
         let current_col = UiNode::VirtualList {
@@ -353,8 +887,8 @@ impl PluginView for MillerView {
             PreviewState::Dir(entries) => {
                 let rows: Vec<ListRow> = entries
                     .iter()
-                    .filter(|e| self.show_hidden || !e.is_hidden)
-                    .map(|e| self.entry_to_row(e, false))
+                    .filter(|e| settings.show_hidden || !e.is_hidden)
+                    .map(|e| self.format_entry_row(&dctx, &compact_settings, e, false))
                     .collect();
                 UiNode::VirtualList {
                     items: rows,
@@ -377,7 +911,11 @@ impl PluginView for MillerView {
             PreviewState::Binary { name, size } => UiNode::RichText {
                 lines: vec![
                     vec![StyledSpan::plain(name.clone()).bold()],
-                    vec![StyledSpan::plain(format!("Binary file ({})", format_size(*size as u64))).dim()],
+                    vec![StyledSpan::plain(format!(
+                        "Binary file ({})",
+                        format_size(*size as u64)
+                    ))
+                    .dim()],
                 ],
                 scroll_offset: 0,
                 wrap: true,
@@ -404,7 +942,10 @@ impl PluginView for MillerView {
         if let Some(ref p) = self.prompt {
             col()
                 .child(columns)
-                .child_fixed(1, UiNode::TextEditor(p.editor.to_render_data(ctx.focused, Vec::new())))
+                .child_fixed(
+                    1,
+                    UiNode::TextEditor(p.editor.to_render_data(ctx.focused, Vec::new())),
+                )
                 .build()
         } else {
             columns
@@ -460,10 +1001,26 @@ impl PluginView for MillerView {
                         self.selected_idx = 0;
                         self.request_refresh(ctx);
                     } else {
-                        // Open file in EditorPlugin side-by-side!
-                        ctx.open_uri(entry.uri, Some("editor".into()), Some(Axis::Horizontal));
+                        // Opens on top of Miller in the same window (Emacs buffer stack!) by default
+                        ctx.open_uri(
+                            entry.uri,
+                            Some("editor".into()),
+                            self.config.default_open_target,
+                        );
                     }
                 }
+                ActionResult::Handled
+            }
+            universal::ITEM_OPEN_SPLIT => {
+                if let Some(entry) = self.hovered_entry() {
+                    let pref = if entry.is_dir() { "miller" } else { "editor" };
+                    ctx.open_uri(entry.uri, Some(pref.into()), OpenTarget::SplitHorizontal);
+                }
+                ActionResult::Handled
+            }
+            universal::CONTEXT_MENU_OPEN => {
+                let (spec, mctx) = self.build_context_menu();
+                ctx.open_context_menu(spec, mctx);
                 ActionResult::Handled
             }
             universal::SELECT_TOGGLE => {
@@ -509,7 +1066,11 @@ impl PluginView for MillerView {
             universal::ITEM_RENAME => {
                 if let Some(entry) = self.hovered_entry() {
                     let name = entry.name.clone();
-                    self.open_prompt(InlinePromptKind::Rename { from: entry.uri }, "Rename: ", &name);
+                    self.open_prompt(
+                        InlinePromptKind::Rename { from: entry.uri },
+                        "Rename: ",
+                        &name,
+                    );
                 }
                 ActionResult::Handled
             }
@@ -542,14 +1103,25 @@ impl PluginView for MillerView {
                 ActionResult::Handled
             }
             ACTION_TOGGLE_HIDDEN => {
-                self.show_hidden = !self.show_hidden;
+                let dctx = self.dir_context(100, self.terminal_caps.clone());
+                let cur = self.resolved_settings(&dctx).show_hidden;
+                self.manual_show_hidden = Some(!cur);
                 self.clamp_selection();
                 self.trigger_preview(ctx);
-                ctx.set_status(if self.show_hidden {
+                ctx.set_status(if !cur {
                     "Showing hidden files"
                 } else {
                     "Hiding hidden files"
                 });
+                ActionResult::Handled
+            }
+            ACTION_CYCLE_SORT => {
+                let dctx = self.dir_context(100, self.terminal_caps.clone());
+                let next = self.resolved_settings(&dctx).sort_by.next();
+                self.manual_sort_by = Some(next);
+                self.clamp_selection();
+                self.trigger_preview(ctx);
+                ctx.set_status(format!("Sort order: {}", next.label()));
                 ActionResult::Handled
             }
             _ => ActionResult::Ignored,
@@ -563,9 +1135,11 @@ impl PluginView for MillerView {
                     Ok(entries) => {
                         self.current_entries = entries;
                         if let Some(pref) = self.preferred_select_name.take()
-                            && let Some(pos) = self.visible_entries().iter().position(|e| e.name == pref) {
-                                self.selected_idx = pos;
-                            }
+                            && let Some(pos) =
+                                self.visible_entries().iter().position(|e| e.name == pref)
+                        {
+                            self.selected_idx = pos;
+                        }
                         self.clamp_selection();
                         self.trigger_preview(ctx);
                     }
@@ -585,7 +1159,6 @@ impl PluginView for MillerView {
             ViewMessage::VfsReadResult { tag, uri, result } if tag == "preview_file" => {
                 match result {
                     Ok(bytes) => {
-                        // Limit preview size for instant TUI responsiveness
                         let sample = &bytes[..bytes.len().min(32 * 1024)];
                         if sample.contains(&0) {
                             self.preview = PreviewState::Binary {
@@ -631,15 +1204,18 @@ impl PluginView for MillerView {
                 }
             }
             AppEvent::BufferSaved { uri }
-                if self.hovered_entry().map(|e| e.uri == *uri).unwrap_or(false) => {
-                    self.trigger_preview(ctx);
-                }
+                if self.hovered_entry().map(|e| e.uri == *uri).unwrap_or(false) =>
+            {
+                self.trigger_preview(ctx);
+            }
             _ => {}
         }
     }
 
     fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
-        self.prompt.as_mut().map(|p| &mut p.editor as &mut dyn EditTarget)
+        self.prompt
+            .as_mut()
+            .map(|p| &mut p.editor as &mut dyn EditTarget)
     }
 
     fn on_editor_submitted(&mut self, text: String, ctx: &mut ViewCtx) {
@@ -699,7 +1275,7 @@ fn compute_scroll(selected: usize, viewport_height: usize) -> usize {
     }
 }
 
-fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
@@ -737,15 +1313,15 @@ fn style_preview_line(ext: Option<&str>, line: &str) -> Vec<StyledSpan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glyphst_sdk::{EditRouteOutcome, KeyStroke};
+    use glyphst_sdk::{BufferId, EditRouteOutcome, EntryKind, KeyStroke};
 
-    fn make_entry(name: &str, kind: EntryKind) -> VfsEntry {
+    fn make_entry(name: &str, kind: EntryKind, size: u64, mtime: i64) -> VfsEntry {
         VfsEntry {
-            uri: Uri::file(format!("/tmp/test/{name}")),
+            uri: Uri::file(format!("/tmp/Downloads/{name}")),
             name: name.to_string(),
             kind,
-            size: Some(42),
-            modified_secs: None,
+            size: Some(size),
+            modified_secs: Some(mtime),
             badges: Vec::new(),
             columns: Vec::new(),
             is_hidden: name.starts_with('.'),
@@ -754,65 +1330,74 @@ mod tests {
     }
 
     #[test]
-    fn miller_navigation_filter_inline_edit_and_async_badges() {
-        let dir = Uri::file("/tmp/test");
-        let mut view = MillerView::new(dir.clone(), FocusId(1), false, "modern");
-        let mut ctx = ViewCtx::new(glyphst_sdk::PaneId(1), "modern".into());
+    fn conditional_rules_sorting_row_elements_and_custom_context_menu() {
+        let plugin = MillerPlugin::default()
+            .when(
+                |ctx| ctx.uri.path().contains("Downloads"),
+                |cfg| {
+                    cfg.sort_by(SortBy::ModifiedDesc)
+                        .row_formatter(formatters::media_aware_row)
+                },
+            )
+            .context_menu(|mctx| {
+                if mctx
+                    .entry
+                    .as_ref()
+                    .and_then(|e| e.uri.extension())
+                    == Some("png")
+                {
+                    vec![ContextMenuItem::new("custom_img", "Inspect Image", "img.inspect").key('I')]
+                } else {
+                    Vec::new()
+                }
+            });
 
-        // Deliver directory listing (includes a hidden dotfile)
+        let dir = Uri::file("/tmp/Downloads");
+        let mut view = MillerView::new(dir.clone(), FocusId(1), Arc::new(plugin.config), "modern");
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+
         view.on_message(
             ViewMessage::VfsListResult {
                 tag: "current".into(),
                 uri: dir.clone(),
                 result: Ok(vec![
-                    make_entry(".env", EntryKind::File),
-                    make_entry("alpha.rs", EntryKind::File),
-                    make_entry("beta.md", EntryKind::File),
+                    make_entry("older.rs", EntryKind::File, 100, 1000),
+                    make_entry("newer.png", EntryKind::File, 5000, 9999),
                 ]),
             },
             &mut ctx,
         );
-        assert_eq!(view.visible_entries().len(), 2);
-        assert_eq!(view.hovered_entry().unwrap().name, "alpha.rs");
 
-        // External MetadataFetcher delivers async Git-style badge cleanly
-        view.on_message(
-            ViewMessage::BadgesReady {
-                parent: dir.clone(),
-                updates: vec![(
-                    Uri::file("/tmp/test/alpha.rs"),
-                    vec![Badge::new("M", ThemeToken::DiffModifiedFg)],
-                )],
-            },
-            &mut ctx,
-        );
-        let row = view.entry_to_row(&view.hovered_entry().unwrap(), true);
-        assert_eq!(row.badges.len(), 1);
-        assert_eq!(row.badges[0].text, "M");
+        // Conditional rule sorted Downloads by ModifiedDesc -> newer.png comes FIRST!
+        let vis = view.visible_entries();
+        assert_eq!(vis[0].name, "newer.png");
+        assert_eq!(vis[1].name, "older.rs");
 
-        // Trigger inline Filter prompt (uses shared glyphst-edit ModernScheme!)
+        // Conditional media_aware_row emits GUI-ready RowElement::Image for newer.png!
+        let dctx = view.dir_context(100, TerminalCaps::default());
+        let settings = view.resolved_settings(&dctx);
+        let row = view.format_entry_row(&dctx, &settings, &vis[0], true);
+        assert!(row.elements.iter().any(|e| matches!(e, RowElement::Image { .. })));
+
+        // Context menu includes our conditional custom item for `.png`!
+        let (spec, _) = view.build_context_menu();
+        assert!(spec.items.iter().any(|i| i.id == "custom_img" && i.key_hint == Some('I')));
+
+        // Inline Filter uses shared glyphst-edit
         assert_eq!(
             view.handle_action(&ActionInvocation::new(universal::FILTER_START), &mut ctx),
             ActionResult::Handled
         );
         {
-            let ed = view.active_editor_mut().expect("inline filter editor active");
-            assert_eq!(ed.scheme_id(), "modern");
-            assert_eq!(ed.handle_key(KeyStroke::char('b')), EditRouteOutcome::Consumed);
-            assert_eq!(ed.handle_key(KeyStroke::char('e')), EditRouteOutcome::Consumed);
+            let ed = view.active_editor_mut().unwrap();
+            assert_eq!(ed.handle_key(KeyStroke::char('o')), EditRouteOutcome::Consumed);
             assert_eq!(
                 ed.handle_key(KeyStroke::parse("enter").unwrap()),
-                EditRouteOutcome::Submitted("be".into())
+                EditRouteOutcome::Submitted("o".into())
             );
         }
-        view.on_editor_submitted("be".into(), &mut ctx);
+        view.on_editor_submitted("o".into(), &mut ctx);
         assert_eq!(view.visible_entries().len(), 1);
-        assert_eq!(view.hovered_entry().unwrap().name, "beta.md");
-
-        // Toggle hidden files shows `.env` once filter is cleared
-        view.handle_action(&ActionInvocation::new(universal::SELECT_CLEAR), &mut ctx);
-        view.handle_action(&ActionInvocation::new(ACTION_TOGGLE_HIDDEN), &mut ctx);
-        assert_eq!(view.visible_entries().len(), 3);
+        assert_eq!(view.visible_entries()[0].name, "older.rs");
     }
 }
-

@@ -5,6 +5,7 @@ pub mod terminal;
 
 pub use renderer::render_workspace;
 pub use runner::run_tui;
+pub use terminal::detect_terminal_caps;
 
 #[cfg(test)]
 mod tests {
@@ -78,16 +79,18 @@ mod tests {
     }
 
     #[test]
-    fn renders_workspace_and_key_inspector_headlessly() {
+    fn renders_workspace_per_window_mode_line_and_overlays_headlessly() {
         let mut app = GlyphstApp::new().add_plugins(SamplePlugin);
         app.bootstrap(Uri::state("/"));
 
-        let backend = TestBackend::new(80, 24);
+        let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
-        let snap = app.render_snapshot(80, 24);
-        terminal.draw(|f| {
-            render_workspace(f, &snap);
-        }).unwrap();
+        let snap = app.render_snapshot(100, 24);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap);
+            })
+            .unwrap();
 
         let rendered: String = terminal
             .backend()
@@ -99,12 +102,14 @@ mod tests {
         assert!(rendered.contains("Hello glyphst-files!"));
         assert!(rendered.contains("SAMPLE"));
 
-        // Press '?' to open Key Inspector overlay and verify headless render
-        app.handle_key(KeyStroke::parse("?").unwrap());
-        let snap2 = app.render_snapshot(80, 24);
-        terminal.draw(|f| {
-            render_workspace(f, &snap2);
-        }).unwrap();
+        // Protected F1 opens Key Inspector from any mode!
+        app.handle_key(KeyStroke::parse("f1").unwrap());
+        let snap2 = app.render_snapshot(100, 24);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap2);
+            })
+            .unwrap();
         let rendered2: String = terminal
             .backend()
             .buffer()
@@ -113,5 +118,23 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered2.contains("Key Inspector"));
+
+        // Close inspector, open Buffer Switcher via protected Alt-b
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+        app.handle_key(KeyStroke::parse("alt-b").unwrap());
+        let snap3 = app.render_snapshot(100, 24);
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap3);
+            })
+            .unwrap();
+        let rendered3: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered3.contains("Buffers"));
     }
 }
