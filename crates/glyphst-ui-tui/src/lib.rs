@@ -404,6 +404,7 @@ mod tests {
                     selections: Vec::new(),
                     highlights: Vec::new(),
                     hints: Vec::new(),
+                    gutter_marks: Vec::new(),
                     mode_label: "MODERN".into(),
                     mode_token: ThemeToken::ModeModern,
                     single_line: false,
@@ -442,10 +443,10 @@ mod tests {
 
         let mut app = GlyphstApp::new().add_plugins(WrappedEdPlugin);
         app.bootstrap(Uri::file("/tmp/wrap.txt"));
-        // Width 16 => gutter is 6 ("  1 │ "), text_width is 10 => "abcdefghij" on row 0, "1234567890" on row 1
-        let backend = TestBackend::new(16, 6);
+        // Width 17 => canonical gutter is 7 ("   1 │ "), text_width is 10 => "abcdefghij" on row 0, "1234567890" on row 1
+        let backend = TestBackend::new(17, 6);
         let mut terminal = Terminal::new(backend).unwrap();
-        let snap = app.render_snapshot(16, 6);
+        let snap = app.render_snapshot(17, 6);
         terminal
             .draw(|f| {
                 render_workspace(f, &snap);
@@ -453,12 +454,12 @@ mod tests {
             .unwrap();
 
         let row_str = |y: u16| -> String {
-            (0..16)
+            (0..17)
                 .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                 .collect()
         };
-        assert_eq!(row_str(0), "  1 │ abcdefghij");
-        assert_eq!(row_str(1), "    ┆ 1234567890");
-        assert_eq!(row_str(2), "  2 │ second    ");
+        assert_eq!(row_str(0), "   1 │ abcdefghij");
+        assert_eq!(row_str(1), "     ┆ 1234567890");
+        assert_eq!(row_str(2), "   2 │ second    ");
     }
 }

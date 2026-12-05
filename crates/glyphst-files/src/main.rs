@@ -5,6 +5,7 @@ use anyhow::Result;
 use glyphst_core::{GlyphstApp, ReloadConfig, SessionSnapshot};
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{formatters, FilesPlugin, SortBy};
+use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_sdk::{
@@ -88,6 +89,7 @@ fn build_app() -> GlyphstApp {
         .add_plugins((
             files,
             EditorPlugin,
+            GitPlugin::default(),
             WhichKeyPlugin::default()
                 .enabled(true)
                 .delay(Duration::from_millis(250))
@@ -418,8 +420,15 @@ mod tests {
         assert_eq!(app.render_snapshot(110, 30).dock_overlays.len(), 1);
         app.handle_key(KeyStroke::parse("esc").unwrap());
 
-        // 8. Pressing `q` in `Files` normal mode quits cleanly!
+        // 8. Unified `q` (`view.quit`) unwinds extra tabs (3 -> 2 -> 1) before quitting on the sole local `Files` floor!
         assert!(!app.should_quit);
+        assert_eq!(app.render_snapshot(110, 30).tabs.len(), 3);
+        app.handle_key(KeyStroke::char('q'));
+        assert!(!app.should_quit);
+        assert_eq!(app.render_snapshot(110, 30).tabs.len(), 2);
+        app.handle_key(KeyStroke::char('q'));
+        assert!(!app.should_quit);
+        assert_eq!(app.render_snapshot(110, 30).tabs.len(), 1);
         app.handle_key(KeyStroke::char('q'));
         assert!(app.should_quit);
 
@@ -439,7 +448,9 @@ mod tests {
         let cargo = std::fs::read_to_string(&res.cargo_toml).unwrap();
         let main = std::fs::read_to_string(&res.main_rs).unwrap();
         assert!(cargo.contains("glyphst-plugin-files"));
+        assert!(cargo.contains("glyphst-plugin-git"));
         assert!(cargo.contains("glyphst-plugin-orderless"));
+        assert!(main.contains("GitPlugin::default()"));
         assert!(main.contains("OrderlessPlugin::default()"));
         assert!(main.contains("with_install_path"));
         // Refuses accidental overwrite without `--force`
@@ -643,6 +654,781 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(svg_buf.contains("24×24 · SVG"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_git_badges_diff_preview_spatial_magit_commits_branches_and_vfs() {
+        use glyphst_core::OverlayRenderData;
+        use std::process::Command;
+
+        fn git(dir: &std::path::Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_git_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        git(&tmp, &["init", "-b", "main"]);
+        git(&tmp, &["config", "user.name", "Glyphst E2E"]);
+        git(&tmp, &["config", "user.email", "e2e@glyphst.dev"]);
+        std::fs::write(tmp.join("README.md"), "# Initial\nline2\n").unwrap();
+        std::fs::write(tmp.join("src").join("lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-m", "initial commit"]);
+        git(&tmp, &["branch", "feature-ui"]);
+
+        // Make unstaged edits + untracked file
+        std::fs::write(tmp.join("README.md"), "# Updated\nline2\n").unwrap();
+        std::fs::write(
+            tmp.join("src").join("lib.rs"),
+            "fn a() {}\nfn b_one() {}\nfn b_two() {}\nfn c() {}\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("notes.txt"), "brand new\n").unwrap();
+
+        let mut app = build_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // 0. Zero keybinding conflicts across all registered plugins!
+        let snap0 = app.render_snapshot(120, 32);
+        assert_eq!(snap0.status_bar.conflict_count, 0);
+
+        // 1. FilesView displays recursive folder rollup badge (`~` on `src`), file badges (`M`/`?`),
+        //    AND modeline displays the live branch indicator (`main`)!
+        assert!(
+            snap0
+                .status_bar
+                .plugin_badges
+                .iter()
+                .any(|b| b.text.contains("main")),
+            "expected modeline git branch badge, got: {:?}",
+            snap0.status_bar.plugin_badges
+        );
+        terminal.draw(|f| { render_workspace(f, &snap0); }).unwrap();
+        let files_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(files_screen.contains("main"));
+
+        // 2. Move down from `src` to `README.md` (or `notes.txt`) and toggle `z d` Git diff preview in col 3!
+        let t = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        // Move to `README.md` (entries sorted dirs first: `src`, `notes.txt`, `README.md`)
+        let t = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        let t = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('d'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        let snap_diff = app.render_snapshot(120, 32);
+        terminal.draw(|f| { render_workspace(f, &snap_diff); }).unwrap();
+        let diff_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            diff_screen.contains("Git Diff: README.md") && diff_screen.contains("+# Updated"),
+            "expected column 3 git diff preview"
+        );
+
+        // 3. Press `Space g g` -> opens Hybrid Spatial Magit `GitView`!
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+
+        // 4. Move to `README.md` in Unstaged section (row 0 = section header, row 1 = README.md),
+        //    step right (`l`) into live diff pane, toggle stage hunk (`Tab`), verify index updated!
+        let t = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        let t = app.handle_key(KeyStroke::char('l'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::parse("tab").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        let cached = git(&tmp, &["diff", "--cached", "--name-only"]);
+        assert!(cached.contains("README.md"), "expected README.md staged via hunk `Tab`, got: {cached}");
+
+        // 4b. Step left (`h`), navigate to `src/lib.rs`, step right (`l`), jump to hunk, visually select
+        //     ONLY `fn b_one() {}` (`v` + `Tab`), verify surgical line-level staging, and test DWIM `e` jump-to-line!
+        app.handle_key(KeyStroke::char('h'));
+        // After README.md moved to Staged, move down to `src/lib.rs` under Unstaged:
+        // Rows: [0] Staged hdr, [1] README.md, [2] Unstaged hdr, [3] src/lib.rs
+        app.handle_key(KeyStroke::char('g'));
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        for _ in 0..3 {
+            let t = app.handle_key(KeyStroke::char('j'));
+            app.spawn_tasks(t, &tx);
+            drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        }
+        // Step into right diff pane (`l` auto-lands on hunk header), move down past context & deletion to `+fn b_one() {}`
+        app.handle_key(KeyStroke::char('l'));
+        app.handle_key(KeyStroke::char('j')); // context `fn a() {}`
+        app.handle_key(KeyStroke::char('j')); // deleted `-fn b() {}`
+        app.handle_key(KeyStroke::char('j')); // added `+fn b_one() {}`
+        app.handle_key(KeyStroke::char('v')); // start visual line selection on `fn b_one()`
+        let t = app.handle_key(KeyStroke::parse("tab").unwrap()); // toggle stage ONLY that line!
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        let cached_lib = git(&tmp, &["diff", "--cached", "--", "src/lib.rs"]);
+        assert!(cached_lib.contains("+fn b_one() {}"));
+        assert!(!cached_lib.contains("+fn b_two() {}"));
+
+        // Test DWIM `e` on diff line -> opens `src/lib.rs` in `EditorView`, `Ctrl-q` returns to `GitView`!
+        let t = app.handle_key(KeyStroke::char('e'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        app.handle_key(KeyStroke::char('h'));
+
+        // Test `Enter` section collapse/expand on `Staged Changes` header
+        app.handle_key(KeyStroke::char('g'));
+        app.handle_key(KeyStroke::char('g'));
+        app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.handle_key(KeyStroke::parse("enter").unwrap());
+
+        // 5. Lazygit 1-keystroke `c` opens Quick Minibuffer Commit prompt immediately!
+        app.handle_key(KeyStroke::char('c'));
+        for ch in "docs: update readme".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        let log_after_quick = git(&tmp, &["log", "-1", "--pretty=%s"]);
+        assert_eq!(log_after_quick.trim(), "docs: update readme");
+
+        // 6. Lazygit `a` toggles stage all remaining, then `C` opens Split EditorView commit beside live staged diff!
+        let t = app.handle_key(KeyStroke::char('a'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+
+        let t = app.handle_key(KeyStroke::char('C'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+
+        for ch in "feat: split editor commit".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        let t = app.handle_key(KeyStroke::parse("ctrl-s").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        let log_after_editor = git(&tmp, &["log", "-1", "--pretty=%s"]);
+        assert_eq!(log_after_editor.trim(), "feat: split editor commit");
+
+        // 6b. Test Lazygit Stash workflow (`S` options menu + `s` stash push + Lens `4` Stashes + `p` pop)!
+        std::fs::write(tmp.join("README.md"), "# Stash test\n").unwrap();
+        let t = app.handle_key(KeyStroke::char('r'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        // `S` opens bottom-docked Stash Options menu
+        app.handle_key(KeyStroke::char('S'));
+        assert!(matches!(
+            app.render_snapshot(120, 32).overlay,
+            Some(OverlayRenderData::Transient { .. })
+        ));
+        let snap_st = app.render_snapshot(120, 32);
+        terminal.draw(|f| { render_workspace(f, &snap_st); }).unwrap();
+        let st_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(st_screen.contains("Git Stash Options") && st_screen.contains("keep index"));
+        // Press `a` ("Stash all changes") inside Stash Options menu -> prompt for stash message
+        app.handle_key(KeyStroke::char('a'));
+        for ch in "wip-e2e".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        assert!(git(&tmp, &["stash", "list"]).contains("wip-e2e"));
+
+        // Switch to Lens `4` (Stashes) and pop with `p` + `y`!
+        let t = app.handle_key(KeyStroke::char('4'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        app.handle_key(KeyStroke::char('p'));
+        app.handle_key(KeyStroke::char('y'));
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        assert!(git(&tmp, &["stash", "list"]).trim().is_empty());
+        // Restore clean README so branch checkout succeeds cleanly
+        git(&tmp, &["checkout", "--", "README.md"]);
+        let t = app.handle_key(KeyStroke::char('1'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        // 7. Lazygit `b` -> Orderless Vertico Branch Picker -> checkout `feature-ui`!
+        let t = app.handle_key(KeyStroke::char('b'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        for ch in "feat ui".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        assert_eq!(
+            git(&tmp, &["branch", "--show-current"]).trim(),
+            "feature-ui"
+        );
+
+        // 8. Switch to Log lens (`2`) and press `T` -> Time-Travel browse `git://...@<sha>/` in `FilesView`!
+        let t = app.handle_key(KeyStroke::char('2'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        let t = app.handle_key(KeyStroke::char('T'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "git"
+        );
+
+        // Pressing `q` in `git://` time-travel `FilesView` pops back to `GitView` without quitting!
+        let q_tasks = app.handle_key(KeyStroke::char('q'));
+        app.spawn_tasks(q_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert!(!app.should_quit);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+
+        // 9. Press `$` -> opens transparent Git Process Log in PagerView!
+        let t = app.handle_key(KeyStroke::char('$'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        app.handle_key(KeyStroke::char('q'));
+
+        // 10. Press `z` -> Orderless Reflog Undo picker opens!
+        let t = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        match &app.render_snapshot(120, 32).minibuffer {
+            MinibufferRenderData::Vertico { title, rows, .. } => {
+                assert!(title.contains("Reflog Undo"));
+                assert!(!rows.is_empty());
+            }
+            other => panic!("expected Vertico reflog undo picker, got {other:?}"),
+        }
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+
+        // 11. Press `q` in GitView -> pops cleanly back to `FilesView`!
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_phase2_files_floor_q_cascade_graph_history_blame_and_editor_git() {
+        use std::process::Command;
+
+        fn git(dir: &std::path::Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Glyphst Phase2")
+                .env("GIT_AUTHOR_EMAIL", "p2@glyphst.dev")
+                .env("GIT_COMMITTER_NAME", "Glyphst Phase2")
+                .env("GIT_COMMITTER_EMAIL", "p2@glyphst.dev")
+                .output()
+                .expect("git installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+
+        fn render_text(app: &GlyphstApp, terminal: &mut Terminal<TestBackend>) -> String {
+            let snap = app.render_snapshot(120, 34);
+            terminal
+                .draw(|f| {
+                    render_workspace(f, &snap);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        }
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_git_p2_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        git(&tmp, &["init", "-b", "main"]);
+        let app_rs = tmp.join("src").join("app.rs");
+        std::fs::write(
+            &app_rs,
+            "fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\nfn five() {}\nfn six() {}\nfn seven() {}\nfn eight() {}\nfn nine() {}\nfn ten() {}\n",
+        )
+        .unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-m", "initial app"]);
+
+        // Create a real branch + merge commit so Git Graph has DAG lanes + connectors
+        git(&tmp, &["checkout", "-b", "feat/blame"]);
+        std::fs::write(
+            &app_rs,
+            "fn one() {}\nfn two_v2() {}\nfn three() {}\nfn four() {}\nfn five() {}\nfn six() {}\nfn seven() {}\nfn eight() {}\nfn nine() {}\nfn ten() {}\n",
+        )
+        .unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-m", "feat: update two"]);
+
+        git(&tmp, &["checkout", "main"]);
+        std::fs::write(tmp.join("README.md"), "# Phase 2\n").unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-m", "docs: readme"]);
+        git(&tmp, &["merge", "--no-ff", "feat/blame", "-m", "merge feat/blame"]);
+
+        // Now add a third commit modifying line 2 again so `blame` parent (`p`) jumps cleanly!
+        std::fs::write(
+            &app_rs,
+            "fn one() {}\nfn two_v3() {}\nfn three() {}\nfn four() {}\nfn five() {}\nfn six() {}\nfn seven() {}\nfn eight() {}\nfn nine() {}\nfn ten() {}\n",
+        )
+        .unwrap();
+        git(&tmp, &["add", "."]);
+        git(&tmp, &["commit", "-m", "refactor: two_v3"]);
+
+        // Leave TWO separate unstaged hunks in `src/app.rs` (line 0 + line 9) for gutter + hunk staging tests!
+        std::fs::write(
+            &app_rs,
+            "fn one_dirty() {}\nfn two_v3() {}\nfn three() {}\nfn four() {}\nfn five() {}\nfn six() {}\nfn seven() {}\nfn eight() {}\nfn nine() {}\nfn ten_dirty() {}\n",
+        )
+        .unwrap();
+
+        let mut app = build_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // 0. Zero keybinding conflicts!
+        assert_eq!(app.render_snapshot(120, 34).status_bar.conflict_count, 0);
+
+        // 0b. `Space g` Which-Key in `FilesView` shows clean `s → Git status` (NOT split),
+        //     `v → Git status (split)`, `z → Git stash options`, and HIDES hunk operations!
+        let t0 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
+        app.handle_key_at(KeyStroke::char('g'), t0);
+        assert!(app.tick(t0 + Duration::from_millis(300)));
+        let wk_files = render_text(&app, &mut terminal);
+        assert!(wk_files.contains("Git status") && wk_files.contains("Git stash options"));
+        assert!(
+            !wk_files.contains("Preview hunk")
+                && !wk_files.contains("Stage hunk")
+                && !wk_files.contains("Revert hunk"),
+            "hunk actions must NOT appear in FilesView Space g menu"
+        );
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // 1. `Space g s` defaults to `SameWindow` (replaces active view, NOT split)!
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('s'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+
+        // 2. From GitView Log lens -> `T` browses `git://...@<sha>/` -> `q` unwinds to GitView -> `q` unwinds to local FilesView (NEVER quits!)
+        let t = app.handle_key(KeyStroke::char('2'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        let t = app.handle_key(KeyStroke::char('T'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "git"
+        );
+        let t = app.handle_key(KeyStroke::char('q'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert!(!app.should_quit);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        let t = app.handle_key(KeyStroke::char('q'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert!(!app.should_quit);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "file"
+        );
+
+        // 3. `Space g v` opens split GitView -> close left FilesView (`Alt-h`, `Alt-q`) leaving lone GitView with empty stack
+        //    -> `q` restores the live bottom-most local `FilesView` floor instead of quitting!
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('v'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        app.handle_key(KeyStroke::parse("alt-h").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        app.handle_key(KeyStroke::parse("alt-q").unwrap());
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        // Pressing `q` on this lone GitView (empty back_stack) restores local FilesView floor!
+        let t = app.handle_key(KeyStroke::char('q'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert!(!app.should_quit);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "file"
+        );
+
+        // 4. Ported Lazygit Single-Row Rounded Commit Graph (`Space g l`, `t`, `a`)
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('l'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        let graph_screen = render_text(&app, &mut terminal);
+        assert!(
+            graph_screen.contains('○') && graph_screen.contains('◎') && graph_screen.contains('╮'),
+            "expected Lazygit rounded commit/merge graph nodes (`○`/`◎`/`╮`) in Log lens"
+        );
+        assert!(graph_screen.contains("graph:on"));
+        let t = app.handle_key(KeyStroke::char('a'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert!(render_text(&app, &mut terminal).contains("[graph:on all]"));
+        let t = app.handle_key(KeyStroke::char('t'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert!(render_text(&app, &mut terminal).contains("[graph:off all]"));
+        let t = app.handle_key(KeyStroke::char('q'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+
+        // 5. Navigate into `src/` -> open `app.rs` in `PagerView` -> verify:
+        //    - live `▎` diff gutter
+        //    - `Space g` Which-Key NOW includes hunk actions (`Preview hunk`, `Stage hunk`, `Revert hunk`)
+        //    - exact gutter column parity (`   1 ▎ fn one_dirty()`) with `EditorView`!
+        let t = app.handle_key(KeyStroke::char('l')); // enter `src/` (dirs sorted first)
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap()); // open `app.rs` in PagerView
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        let pager_screen = render_text(&app, &mut terminal);
+        assert!(
+            pager_screen.contains("   1 ▎ fn one_dirty()"),
+            "expected canonical `digits + 4` gutter with live `▎` in PagerView"
+        );
+        // Verify `Space g` Which-Key in dirty `PagerView` DOES show hunk actions!
+        let t1 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t1);
+        app.handle_key_at(KeyStroke::char('g'), t1);
+        assert!(app.tick(t1 + Duration::from_millis(300)));
+        let wk_pager = render_text(&app, &mut terminal);
+        assert!(
+            wk_pager.contains("Preview hunk") && wk_pager.contains("Stage hunk"),
+            "hunk actions must appear in dirty PagerView Space g menu"
+        );
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // `] h` jumps to second hunk (line 9), then `[ h` jumps back to line 0!
+        app.handle_key(KeyStroke::char(']'));
+        app.handle_key(KeyStroke::char('h'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(9)
+        );
+        app.handle_key(KeyStroke::char('['));
+        app.handle_key(KeyStroke::char('h'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(0)
+        );
+
+        // `Space g p` opens split hunk preview (`scratch:///git-hunk-preview.diff`)
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('p'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+        assert!(render_text(&app, &mut terminal).contains("+fn one_dirty() {}"));
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+
+        // `Space g d` opens `git://diff/...` colored diff view, then `q` pops back
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('d'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "git"
+        );
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+
+        // 6. Hand off to `EditorView` (`e`) -> verify IDENTICAL canonical gutter (`   1 ▎ fn one_dirty()`)
+        //    AND `Alt-Enter` Context Menu works even in `modern` mode!
+        let t = app.handle_key(KeyStroke::char('e'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        let ed_screen = render_text(&app, &mut terminal);
+        assert!(
+            ed_screen.contains("   1 ▎ fn one_dirty()"),
+            "EditorView gutter width must match PagerView identically (`   1 ▎ fn one_dirty()`)"
+        );
+        // Open Context Menu via `Alt-Enter` -> press `s` ("Stage hunk at cursor")!
+        app.handle_key(KeyStroke::parse("alt-enter").unwrap());
+        let menu_screen = render_text(&app, &mut terminal);
+        assert!(
+            menu_screen.contains("Stage Hunk at Cursor") && menu_screen.contains("Interactive Blame"),
+            "expected Git actions in EditorView Alt-Enter context menu"
+        );
+        let t = app.handle_key(KeyStroke::char('s'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 14).await;
+        let cached_app = git(&tmp, &["diff", "--cached", "--", "src/app.rs"]);
+        assert!(
+            cached_app.contains("+fn one_dirty() {}"),
+            "expected first hunk staged from EditorView cursor: {cached_app}"
+        );
+        assert!(
+            !cached_app.contains("+fn ten_dirty() {}"),
+            "second hunk should remain unstaged: {cached_app}"
+        );
+        // Quit EditorView (`Ctrl-q`) back to PagerView
+        let t = app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+
+        // 7. File Git History (`Space g h`) -> lists commits, `Enter` opens historical `git://` blob in PagerView!
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('h'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git-history"
+        );
+        let hist_screen = render_text(&app, &mut terminal);
+        assert!(hist_screen.contains("refactor: two_v3") && hist_screen.contains("initial app"));
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri().scheme(),
+            "git"
+        );
+        app.handle_key(KeyStroke::char('q')); // pop historical pager -> git-history
+        app.handle_key(KeyStroke::char('q')); // pop git-history -> pager
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+
+        // 8. 2-Pane Spatial Interactive Git Blame (`Space g a`) auto-jumps to line 1 (`fn two_v3`),
+        //    `p` re-blames parent commit (`feat: update two`), `u` pops back, `i` toggles inspector!
+        app.handle_key(KeyStroke::char('j')); // move pager to line 1 (`fn two_v3`)
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(1)
+        );
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('g'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('a'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git-blame"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(1)
+        );
+        let blame_screen = render_text(&app, &mut terminal);
+        assert!(blame_screen.contains("refactor: two_v3") && blame_screen.contains("Commit"));
+
+        // Press `p` -> re-blames parent commit!
+        let t = app.handle_key(KeyStroke::char('p'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        let parent_blame_screen = render_text(&app, &mut terminal);
+        assert!(
+            parent_blame_screen.contains("feat: update two") && parent_blame_screen.contains("←"),
+            "expected parent commit blame and breadcrumb indicator"
+        );
+        // Press `u` -> pops blame history back to latest!
+        let t = app.handle_key(KeyStroke::char('u'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert!(render_text(&app, &mut terminal).contains("refactor: two_v3"));
+
+        // Press `i` -> toggles inspector panel cleanly
+        app.handle_key(KeyStroke::char('i'));
+        app.handle_key(KeyStroke::char('i'));
+
+        // Unwind: `q` (blame -> pager) -> `q` (pager -> local files) -> `q` (sole local files -> quit!)
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert!(!app.should_quit);
+        app.handle_key(KeyStroke::char('q'));
+        assert!(app.should_quit);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

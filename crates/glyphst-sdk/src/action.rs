@@ -143,13 +143,34 @@ pub mod universal {
     pub const APP_FORCE_QUIT: &str = "app.force_quit";
 }
 
-/// Declarative Magit-style Transient Popup specification (flags + suffix actions).
+/// Declarative Magit-style Transient Dock specification (flags + grouped suffix actions).
 #[derive(Debug, Clone)]
 pub struct TransientSpec {
     pub id: String,
     pub title: String,
     pub flags: Vec<TransientFlag>,
     pub actions: Vec<TransientAction>,
+}
+
+impl TransientSpec {
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            flags: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn flag(mut self, flag: TransientFlag) -> Self {
+        self.flags.push(flag);
+        self
+    }
+
+    pub fn action(mut self, action: TransientAction) -> Self {
+        self.actions.push(action);
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,9 +181,107 @@ pub struct TransientFlag {
     pub enabled: bool,
 }
 
+impl TransientFlag {
+    pub fn new(
+        key: impl Into<String>,
+        flag: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            flag: flag.into(),
+            description: description.into(),
+            enabled: false,
+        }
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TransientAction {
     pub key: String,
     pub description: String,
     pub action: ActionId,
+    pub args: Value,
+    pub section: Option<String>,
+    pub danger: bool,
+}
+
+impl TransientAction {
+    pub fn new(
+        key: impl Into<String>,
+        description: impl Into<String>,
+        action: impl Into<ActionId>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            description: description.into(),
+            action: action.into(),
+            args: Value::Null,
+            section: None,
+            danger: false,
+        }
+    }
+
+    pub fn with_args(mut self, args: Value) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+}
+
+/// Candidate row inside a plugin-driven Vertico / Orderless fuzzy picker.
+#[derive(Debug, Clone)]
+pub struct PickerItem {
+    pub primary: String,
+    pub tag: String,
+    pub detail: String,
+    pub active_mark: bool,
+    pub action: ActionInvocation,
+}
+
+impl PickerItem {
+    pub fn new(
+        primary: impl Into<String>,
+        tag: impl Into<String>,
+        detail: impl Into<String>,
+        action: ActionInvocation,
+    ) -> Self {
+        Self {
+            primary: primary.into(),
+            tag: tag.into(),
+            detail: detail.into(),
+            active_mark: false,
+            action,
+        }
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active_mark = active;
+        self
+    }
+}
+
+/// Specification for a generic bottom Vertico Minibuffer fuzzy picker (Orderless-compatible).
+#[derive(Debug, Clone)]
+pub struct PickerSpec {
+    pub title: String,
+    pub prompt: String,
+    pub placeholder: String,
+    pub items: Vec<PickerItem>,
+    /// Optional action dispatched with `{"input": <raw text>}` when submitting text with no matching item.
+    pub fallback_action: Option<ActionId>,
 }

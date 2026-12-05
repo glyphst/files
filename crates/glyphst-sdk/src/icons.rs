@@ -91,6 +91,12 @@ pub mod glyphs {
     pub const PLUS: IconGlyph = IconGlyph::new("󰐕", "+");
     pub const SORT: IconGlyph = IconGlyph::new("󰒺", "s");
     pub const INFO: IconGlyph = IconGlyph::new("󰋼", "?");
+
+    pub const GIT_BRANCH: IconGlyph = IconGlyph::new("", "B");
+    pub const GIT_COMMIT: IconGlyph = IconGlyph::new("", "*");
+    pub const GIT_STASH: IconGlyph = IconGlyph::new("󰀼", "S");
+    pub const GIT_TAG: IconGlyph = IconGlyph::new("", "T");
+    pub const GIT_DIFF: IconGlyph = IconGlyph::new("", "±");
 }
 
 /// Choose a semantic Nerd Font icon + ThemeToken for any VFS entry.

@@ -1,0 +1,14 @@
+[package]
+name = "glyphst-plugin-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ambient Git integration, Hybrid Spatial Magit client, and Plan 9 git:// VFS for glyphst-files"
+
+[dependencies]
+async-trait.workspace = true
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

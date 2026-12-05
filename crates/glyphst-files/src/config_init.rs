@@ -151,6 +151,7 @@ serde_json = "1.0"
 {tui}
 {files}
 {editor}
+{git}
 {which_key}
 {orderless}
 
@@ -167,6 +168,7 @@ debug = false
         tui = dep_spec("glyphst-ui-tui"),
         files = dep_spec("glyphst-plugin-files"),
         editor = dep_spec("glyphst-plugin-editor"),
+        git = dep_spec("glyphst-plugin-git"),
         which_key = dep_spec("glyphst-plugin-which-key"),
         orderless = dep_spec("glyphst-plugin-orderless"),
     );
@@ -183,6 +185,7 @@ debug = false
 use glyphst_core::{{GlyphstApp, ReloadConfig, SessionSnapshot}};
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{{formatters, FilesPlugin, SortBy}};
+use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_sdk::{{
@@ -223,6 +226,7 @@ fn build_app() -> GlyphstApp {{
         .add_plugins((
             files,
             EditorPlugin,
+            GitPlugin::default(),
             WhichKeyPlugin::default()
                 .enabled(true)
                 .delay(Duration::from_millis(250)),

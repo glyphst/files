@@ -1,4 +1,5 @@
 use crate::theme::TokenRef;
+use crate::ui::GutterMarkKind;
 use crate::uri::Uri;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -162,4 +163,13 @@ pub trait MetadataFetcher: Send + Sync {
     fn id(&self) -> &'static str;
     fn target_schemes(&self) -> &[&'static str];
     async fn fetch_batch(&self, uris: &[Uri]) -> Vec<(Uri, Vec<Badge>)>;
+}
+
+/// Async per-line gutter decorator: plugins subscribe to target URI schemes and provide
+/// 0-based line gutter markers (e.g., Git diff added/modified/deleted bars, future LSP diagnostics).
+#[async_trait]
+pub trait LineDecorationFetcher: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn target_schemes(&self) -> &[&'static str];
+    async fn fetch_lines(&self, uri: &Uri) -> Vec<(usize, GutterMarkKind)>;
 }

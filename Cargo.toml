@@ -7,6 +7,7 @@ members = [
     "crates/glyphst-ui-tui",
     "crates/glyphst-plugin-files",
     "crates/glyphst-plugin-editor",
+    "crates/glyphst-plugin-git",
     "crates/glyphst-plugin-which-key",
     "crates/glyphst-plugin-orderless",
     "crates/glyphst-engine-dylib",
@@ -47,6 +48,7 @@ glyphst-core = { path = "crates/glyphst-core" }
 glyphst-ui-tui = { path = "crates/glyphst-ui-tui" }
 glyphst-plugin-files = { path = "crates/glyphst-plugin-files" }
 glyphst-plugin-editor = { path = "crates/glyphst-plugin-editor" }
+glyphst-plugin-git = { path = "crates/glyphst-plugin-git" }
 glyphst-plugin-which-key = { path = "crates/glyphst-plugin-which-key" }
 glyphst-plugin-orderless = { path = "crates/glyphst-plugin-orderless" }
 glyphst-engine-dylib = { path = "crates/glyphst-engine-dylib" }

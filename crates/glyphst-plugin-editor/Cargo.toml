@@ -7,6 +7,7 @@ description = "Shared Tree-sitter code editor and Markdown reader plugin for gly
 [dependencies]
 glyphst-edit.workspace = true
 glyphst-sdk.workspace = true
+serde_json.workspace = true
 tree-sitter.workspace = true
 tree-sitter-highlight.workspace = true
 tree-sitter-json.workspace = true

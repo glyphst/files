@@ -34,6 +34,7 @@ pub const ACTION_COPY_DIR: &str = "files.copy_dir";
 pub const ACTION_COPY_FILENAME: &str = "files.copy_filename";
 pub const ACTION_COPY_STEM: &str = "files.copy_stem";
 pub const ACTION_UNYANK: &str = "files.unyank";
+pub const ACTION_TOGGLE_DIFF_PREVIEW: &str = "files.toggle_diff_preview";
 
 /// Context passed to user-registered `FilesPlugin::on_action(...)` middleware handlers.
 /// Gives Pure-Rust user config full access to current dir, hovered entry, and ordered selections.
@@ -480,6 +481,11 @@ impl AppPlugin for FilesPlugin {
             (ACTION_COPY_FILENAME, "Copy filename(s) to system clipboard", "files"),
             (ACTION_COPY_STEM, "Copy filename stem(s) without extension to system clipboard", "files"),
             (ACTION_UNYANK, "Clear shared file clipboard yank/cut marks", "files"),
+            (
+                ACTION_TOGGLE_DIFF_PREVIEW,
+                "Toggle live Git diff preview in column 3 (via git://diff)",
+                "files",
+            ),
         ];
         for (id, desc, cat) in actions {
             reg.register_action(ActionMeta {
@@ -497,6 +503,13 @@ impl AppPlugin for FilesPlugin {
                     ACTION_TOGGLE_HIDDEN,
                     Value::Null,
                     Some("Toggle hidden files".into()),
+                )
+                .bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "z d",
+                    ACTION_TOGGLE_DIFF_PREVIEW,
+                    Value::Null,
+                    Some("Toggle Git diff preview".into()),
                 )
                 .bind("view == 'files' && mode == 'normal'", "ctrl-h", ACTION_TOGGLE_HIDDEN)
                 .bind("view == 'files' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
@@ -534,9 +547,7 @@ impl AppPlugin for FilesPlugin {
                     ACTION_COPY_STEM,
                     Value::Null,
                     Some("Copy filename without ext".into()),
-                )
-                .bind("view == 'files' && mode == 'normal'", "q", universal::APP_QUIT)
-                .bind("view == 'files' && mode == 'normal'", "Q", universal::APP_FORCE_QUIT);
+                );
             }),
         );
     }
@@ -557,7 +568,9 @@ impl ViewFactory for FilesViewFactory {
     }
 
     fn supports_uri(&self, uri: &Uri, is_dir_hint: Option<bool>) -> Option<u32> {
-        if is_dir_hint == Some(true) || (uri.scheme() == "state" && uri.path() == "/") {
+        if uri.scheme() == "git" && uri.authority.contains('@') && uri.path() == "/" {
+            Some(150)
+        } else if is_dir_hint == Some(true) || (uri.scheme() == "state" && uri.path() == "/") {
             Some(100)
         } else if is_dir_hint.is_none() {
             Some(20)
@@ -633,6 +646,7 @@ pub struct FilesView {
     preview: PreviewState,
     preview_gen: u64,
     preview_scroll: usize,
+    diff_preview_mode: bool,
     prompt: Option<InlinePrompt>,
 }
 
@@ -665,6 +679,7 @@ impl FilesView {
             preview: PreviewState::Empty,
             preview_gen: 0,
             preview_scroll: 0,
+            diff_preview_mode: false,
             prompt: None,
         }
     }
@@ -1016,10 +1031,13 @@ impl FilesView {
         }
 
         if let Some((_, _, previewer)) = best_previewer {
-            if let Some(node) = previewer.preview_sync(&entry) {
+            if !self.diff_preview_mode
+                && let Some(node) = previewer.preview_sync(&entry)
+            {
                 self.preview = PreviewState::Node(node);
                 return;
             }
+            let diff_mode = self.diff_preview_mode && entry.uri.scheme() == "file";
             let dctx = self.dir_context(100, self.terminal_caps.clone());
             let show_hidden = self.resolved_settings(&dctx).show_hidden;
             let caps = self.terminal_caps.clone();
@@ -1027,6 +1045,20 @@ impl FilesView {
             let uri_clone = entry.uri.clone();
             ctx.run_vfs_task(Box::new(move |vfs| {
                 Box::pin(async move {
+                    if diff_mode {
+                        let diff_uri = Uri::new("git", "diff", entry_clone.uri.path());
+                        if let Ok(bytes) = vfs.read(&diff_uri).await
+                            && !bytes.is_empty()
+                        {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let node = build_diff_preview_node(&entry_clone.name, &text);
+                            return ViewMessage::Custom(Box::new(PreviewReadyMsg {
+                                generation,
+                                uri: uri_clone,
+                                result: Ok(node),
+                            }));
+                        }
+                    }
                     let req_ctx = PreviewRequestCtx {
                         vfs,
                         terminal_caps: caps,
@@ -1264,6 +1296,14 @@ impl PluginView for FilesView {
         self.focus_id
     }
 
+    fn focused_item_uri(&self) -> Option<Uri> {
+        self.hovered_entry().map(|e| e.uri)
+    }
+
+    fn selected_item_uris(&self) -> Vec<Uri> {
+        self.effective_selected_uris()
+    }
+
     fn key_context(&self) -> KeyContext {
         let mut ctx = KeyContext::new()
             .with("view", "files")
@@ -1332,6 +1372,9 @@ impl PluginView for FilesView {
         }
         if sel_count > 0 {
             parts.push(format!("{sel_count} sel"));
+        }
+        if self.diff_preview_mode {
+            parts.push("diff".to_string());
         }
         parts.push(format!("{idx}/{}", vis.len()));
         parts.push(format!("sort:{}", settings.sort_by.label()));
@@ -1948,6 +1991,16 @@ impl PluginView for FilesView {
                 ctx.set_status(format!("Sort order: {}", next.label()));
                 ActionResult::Handled
             }
+            ACTION_TOGGLE_DIFF_PREVIEW => {
+                self.diff_preview_mode = !self.diff_preview_mode;
+                self.trigger_preview(ctx);
+                ctx.set_status(if self.diff_preview_mode {
+                    "Git diff preview: ON (column 3 shows git diff for modified files)"
+                } else {
+                    "Git diff preview: OFF"
+                });
+                ActionResult::Handled
+            }
             _ => ActionResult::Ignored,
         }
     }
@@ -2049,9 +2102,17 @@ impl PluginView for FilesView {
                 }
                 Err(e) => ctx.set_error(e),
             },
-            ViewMessage::BadgesReady { parent, updates } if parent == self.current_dir => {
+            ViewMessage::BadgesReady { parent, updates }
+                if parent == self.current_dir
+                    || self.current_dir.parent().as_ref() == Some(&parent)
+                    || self.hovered_entry().is_some_and(|e| e.uri == parent) =>
+            {
                 for (u, b) in updates {
-                    self.badges.insert(u, b);
+                    if b.is_empty() {
+                        self.badges.remove(&u);
+                    } else {
+                        self.badges.insert(u, b);
+                    }
                 }
             }
             ViewMessage::Custom(boxed) => {
@@ -2082,14 +2143,17 @@ impl PluginView for FilesView {
                     p.editor.switch_scheme_by_id(scheme_id);
                 }
             }
-            AppEvent::BufferSaved { uri }
-                if self.hovered_entry().map(|e| e.uri == *uri).unwrap_or(false) =>
-            {
-                self.trigger_preview(ctx);
+            AppEvent::BufferSaved { uri } => {
+                if is_ancestor_uri(&self.current_dir, uri) {
+                    self.request_refresh(ctx);
+                } else if self.hovered_entry().is_some_and(|e| e.uri == *uri) {
+                    self.trigger_preview(ctx);
+                }
             }
             AppEvent::VfsInvalidated { uri }
                 if *uri == self.current_dir
-                    || self.current_dir.parent().as_ref() == Some(uri) =>
+                    || self.current_dir.parent().as_ref() == Some(uri)
+                    || is_ancestor_uri(uri, &self.current_dir) =>
             {
                 self.request_refresh(ctx);
             }
@@ -2258,6 +2322,53 @@ fn uri_display_path(uri: &Uri) -> String {
     uri.as_file_path()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| uri.to_string())
+}
+
+fn is_ancestor_uri(ancestor: &Uri, candidate: &Uri) -> bool {
+    if ancestor.scheme != candidate.scheme || ancestor.authority != candidate.authority {
+        return false;
+    }
+    if ancestor.path == "/" {
+        return true;
+    }
+    let anc = ancestor.path.trim_end_matches('/');
+    let cand = candidate.path.trim_end_matches('/');
+    cand == anc || cand.strip_prefix(anc).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn build_diff_preview_node(name: &str, diff_text: &str) -> UiNode {
+    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+    lines.push(vec![
+        StyledSpan::plain(format!("Git Diff: {name}"))
+            .fg(ThemeToken::AccentPrimary)
+            .bold(),
+    ]);
+    for line in diff_text.lines().take(600) {
+        let styled = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
+            vec![StyledSpan::plain(line).fg(ThemeToken::AccentPrimary).bold()]
+        } else if line.starts_with("@@") {
+            vec![StyledSpan::plain(line).fg(ThemeToken::StatusInfo).bold()]
+        } else if line.starts_with('+') {
+            vec![StyledSpan::plain(line)
+                .fg(ThemeToken::DiffAddedFg)
+                .bg(ThemeToken::DiffAddedBg)]
+        } else if line.starts_with('-') {
+            vec![StyledSpan::plain(line)
+                .fg(ThemeToken::DiffDeletedFg)
+                .bg(ThemeToken::DiffDeletedBg)]
+        } else {
+            vec![StyledSpan::plain(line).fg(ThemeToken::FgSecondary)]
+        };
+        lines.push(styled);
+    }
+    UiNode::RichText {
+        lines,
+        scroll_offset: 0,
+        wrap: false,
+        bg: Some(ThemeToken::BgPanel.into()),
+        border: None,
+        title: None,
+    }
 }
 
 fn compute_scroll(selected: usize, viewport_height: usize) -> usize {

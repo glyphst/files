@@ -202,6 +202,14 @@ pub struct TextSelectionRange {
     pub end_col: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GutterMarkKind {
+    Added,
+    Modified,
+    DeletedAbove,
+    DeletedBelow,
+}
+
 /// Portable render snapshot of an embedded `glyphst-edit` text input or code editor.
 #[derive(Debug, Clone)]
 pub struct EditorRenderData {
@@ -214,6 +222,8 @@ pub struct EditorRenderData {
     pub selections: Vec<TextSelectionRange>,
     /// Per-line highlight spans: `(start_char_col, end_char_col, ThemeToken)`.
     pub highlights: Vec<Vec<(usize, usize, ThemeToken)>>,
+    /// Per-line semantic gutter decorations (e.g. Git diff hunks, future LSP diagnostics).
+    pub gutter_marks: Vec<(usize, GutterMarkKind)>,
     pub hints: Vec<ExpandHint>,
     pub mode_label: String,
     pub mode_token: ThemeToken,
@@ -223,6 +233,17 @@ pub struct EditorRenderData {
     pub prompt: Option<String>,
     pub placeholder: Option<String>,
     pub focused: bool,
+}
+
+/// Canonical line-number digit width shared identically by `EditorView` and `PagerView`
+/// so switching between Pager and Editor (`e` / `q`) never shifts code columns horizontally.
+pub fn line_number_digits(line_count: usize) -> usize {
+    line_count.max(1).to_string().len().max(3)
+}
+
+/// Canonical total line-number gutter width in cells (`" {:>digits$} │ "` => `digits + 4`).
+pub fn line_gutter_width(line_count: usize) -> usize {
+    line_number_digits(line_count) + 4
 }
 
 #[derive(Debug, Clone)]

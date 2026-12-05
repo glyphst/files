@@ -1,4 +1,4 @@
-use crate::action::{ActionInvocation, ActionMeta, TransientSpec};
+use crate::action::{ActionInvocation, ActionMeta, PickerSpec, TransientSpec};
 use crate::completion::CompletionMatcher;
 use crate::icons::TerminalCaps;
 use crate::input::KeyStroke;
@@ -6,10 +6,11 @@ use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
 use crate::theme::ThemeToken;
-use crate::ui::{DockOverlay, EditorRenderData, FocusId, ShellChromeConfig, UiNode};
+use crate::ui::{DockOverlay, EditorRenderData, FocusId, GutterMarkKind, ShellChromeConfig, UiNode};
 use crate::uri::Uri;
 use crate::vfs::{
-    Badge, ClipboardOp, FileClipboardState, MetadataFetcher, VfsClient, VfsEntry, VfsProvider,
+    Badge, ClipboardOp, FileClipboardState, LineDecorationFetcher, MetadataFetcher, VfsClient,
+    VfsEntry, VfsProvider,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,12 +120,30 @@ pub enum ViewMessage {
         parent: Uri,
         updates: Vec<(Uri, Vec<Badge>)>,
     },
+    /// Delivered when async per-line gutter decorators (e.g. Git diff hunks) finish for `uri`.
+    LineDecorationsReady {
+        uri: Uri,
+        marks: Vec<(usize, GutterMarkKind)>,
+    },
     /// Delivered internally when an editable virtual buffer's `on_save` hook succeeds.
     VirtualSaveApplied {
         uri: Uri,
         outcome: VirtualSaveOutcome,
     },
+    /// Global/background task completion applied directly by the Kernel (status/error + events).
+    TaskOutcome(TaskOutcome),
     Custom(Box<dyn Any + Send>),
+}
+
+/// Outcome emitted by a global or background task for Kernel-level status & event delivery.
+#[derive(Debug, Clone, Default)]
+pub struct TaskOutcome {
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub events: Vec<AppEvent>,
+    /// Optional follow-up commands executed by the Kernel (e.g., opening a Vertico picker or scratch buffer).
+    pub open_picker: Option<PickerSpec>,
+    pub open_scratch: Option<(String, String, OpenTarget)>,
 }
 
 /// Outcome returned by an editable virtual buffer's `on_save` commit handler.
@@ -225,6 +244,11 @@ pub enum TaskRequest {
         buffer_id: BufferId,
         task: VfsTaskFn,
     },
+    /// Re-run registered `LineDecorationFetcher`s (e.g. Git diff gutter bars) for `uri`.
+    FetchLineDecorations {
+        buffer_id: BufferId,
+        uri: Uri,
+    },
 }
 
 /// Side-effect commands emitted by a `PluginView` toward the Core Workspace Shell.
@@ -256,6 +280,8 @@ pub enum ViewCommand {
     SetError(String),
     EmitEvent(AppEvent),
     OpenTransient(TransientSpec),
+    /// Open a bottom Vertico / Orderless fuzzy picker overlay.
+    OpenPicker(PickerSpec),
     /// Request the Shell to assemble & open a context menu (combining view items + global contributors!).
     OpenContextMenu {
         base: ContextMenuSpec,
@@ -348,6 +374,49 @@ impl ViewCtx {
         self.commands.push(ViewCommand::OpenVirtualBuffer(spec));
     }
 
+    pub fn open_scratch_buffer(
+        &mut self,
+        title: impl Into<String>,
+        content: impl Into<String>,
+        language: Option<String>,
+        target: OpenTarget,
+    ) {
+        self.commands.push(ViewCommand::OpenScratchBuffer {
+            title: title.into(),
+            content: content.into(),
+            language,
+            target,
+        });
+    }
+
+    pub fn open_transient(&mut self, spec: TransientSpec) {
+        self.commands.push(ViewCommand::OpenTransient(spec));
+    }
+
+    pub fn open_picker(&mut self, spec: PickerSpec) {
+        self.commands.push(ViewCommand::OpenPicker(spec));
+    }
+
+    pub fn emit_event(&mut self, event: AppEvent) {
+        self.commands.push(ViewCommand::EmitEvent(event));
+    }
+
+    pub fn run_job(
+        &mut self,
+        title: impl Into<String>,
+        category: impl Into<String>,
+        cancellable: bool,
+        task: JobTaskFn,
+    ) {
+        self.commands.push(ViewCommand::Task(TaskRequest::RunJob {
+            buffer_id: self.buffer_id,
+            title: title.into(),
+            category: category.into(),
+            cancellable,
+            task,
+        }));
+    }
+
     pub fn copy_system_clipboard(&mut self, text: impl Into<String>) {
         self.commands
             .push(ViewCommand::CopySystemClipboard(text.into()));
@@ -431,6 +500,14 @@ impl ViewCtx {
             }));
     }
 
+    pub fn fetch_line_decorations(&mut self, uri: Uri) {
+        self.commands
+            .push(ViewCommand::Task(TaskRequest::FetchLineDecorations {
+                buffer_id: self.buffer_id,
+                uri,
+            }));
+    }
+
     pub fn rename_uri(&mut self, tag: impl Into<String>, from: Uri, to: Uri) {
         self.commands.push(ViewCommand::Task(TaskRequest::Rename {
             buffer_id: self.buffer_id,
@@ -502,6 +579,16 @@ pub trait PluginView: Send {
     /// Jump cursor/scroll to a 0-based line number once loaded.
     fn jump_to_line(&mut self, _line: usize) {}
 
+    /// Optional hovered/focused item URI inside list-oriented views (e.g. `FilesView`) for global plugin actions.
+    fn focused_item_uri(&self) -> Option<Uri> {
+        None
+    }
+
+    /// Optional marked/selected item URIs inside list-oriented views for batch global plugin actions.
+    fn selected_item_uris(&self) -> Vec<Uri> {
+        Vec::new()
+    }
+
     /// Export unsaved buffer text so XMonad `--resume` reload preserves dirty edits!
     fn export_dirty_content(&self) -> Option<String> {
         None
@@ -548,8 +635,19 @@ pub trait ViewFactory: Send + Sync {
     ) -> Box<dyn PluginView>;
 }
 
-/// Global non-view plugin hook (powers decoupled plugins like `WhichKeyPlugin`!).
-/// Observes events, schedules timer wakeups cleanly without polling, and can contribute a full-width `DockOverlay`.
+/// Context passed to `GlobalPluginHook::handle_action` so decoupled plugins can act on the active view.
+pub struct GlobalActionCtx<'a> {
+    pub active_view_type: Option<&'a str>,
+    pub active_uri: Option<&'a Uri>,
+    pub active_hovered_uri: Option<&'a Uri>,
+    pub active_selected_uris: &'a [Uri],
+    pub active_cursor_line: Option<usize>,
+    pub ctx: &'a mut ViewCtx,
+}
+
+/// Global non-view plugin hook (powers decoupled plugins like `WhichKeyPlugin` & `GitPlugin`!).
+/// Observes events, handles global plugin actions, contributes modeline badges, schedules timers,
+/// and can render a full-width `DockOverlay`.
 pub trait GlobalPluginHook: Send {
     fn id(&self) -> &'static str;
     fn on_event(&mut self, _event: &AppEvent, _now: Instant) {}
@@ -562,12 +660,23 @@ pub trait GlobalPluginHook: Send {
     fn dock_overlay(&self, _width: u16) -> Option<DockOverlay> {
         None
     }
+    fn handle_action(
+        &mut self,
+        _action: &ActionInvocation,
+        _gctx: &mut GlobalActionCtx<'_>,
+    ) -> ActionResult {
+        ActionResult::Ignored
+    }
+    fn modeline_segment(&self, _active_uri: Option<&Uri>) -> Option<Badge> {
+        None
+    }
 }
 
 /// Registrar interface exposed to `AppPlugin::build` (Bevy-style modular composition).
 pub trait PluginRegistrar {
     fn register_vfs(&mut self, provider: Arc<dyn VfsProvider>);
     fn register_fetcher(&mut self, fetcher: Arc<dyn MetadataFetcher>);
+    fn register_line_fetcher(&mut self, fetcher: Arc<dyn LineDecorationFetcher>);
     fn register_view_factory(&mut self, factory: Arc<dyn ViewFactory>);
     fn register_action(&mut self, meta: ActionMeta);
     fn register_keybindings(&mut self, plugin_id: &'static str, f: Box<dyn FnOnce(&mut KeymapBuilder)>);

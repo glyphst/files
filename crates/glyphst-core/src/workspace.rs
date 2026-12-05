@@ -446,6 +446,33 @@ impl Workspace {
         })
     }
 
+    /// Locate the most recently used live local `file://` `FilesView` buffer (the bottom-most Files floor).
+    pub fn find_mru_local_files_buffer(&self) -> Option<BufferId> {
+        self.mru_buffers.iter().copied().find(|bid| {
+            self.buffers
+                .get(bid)
+                .is_some_and(|v| v.view_type() == "files" && v.uri().scheme() == "file")
+        })
+    }
+
+    /// Replace the active window's buffer directly without pushing the previous view onto `back_stack`
+    /// (used when unwinding back to the bottom-most local `FilesView` floor so `q` never bounces back).
+    pub fn replace_active_window_buffer(&mut self, buf_id: BufferId) -> bool {
+        if !self.buffers.contains_key(&buf_id) {
+            return false;
+        }
+        let active_win = self.active_tab_state().active_window;
+        if let Some(win) = self.active_tab_state_mut().windows.get_mut(&active_win) {
+            win.active_buffer = buf_id;
+            win.back_stack.clear();
+            win.forward_stack.clear();
+            self.touch_mru(buf_id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Open a brand-new workspace tab displaying `buf_id` and focus it.
     pub fn new_tab(&mut self, buf_id: BufferId) -> (TabId, WindowId) {
         let tab_id = self.alloc_tab_id();

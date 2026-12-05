@@ -104,6 +104,7 @@ impl TextEditorState {
             cursor_shape: self.scheme.cursor_shape(),
             selections: self.doc.selection_ranges_for_render(),
             highlights,
+            gutter_marks: Vec::new(),
             hints: self.scheme.active_hints(&self.doc),
             mode_label: self.scheme.mode_name().to_string(),
             mode_token: self.scheme.mode_token(),

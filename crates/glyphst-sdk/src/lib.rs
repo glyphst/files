@@ -11,7 +11,10 @@ pub mod ui;
 pub mod uri;
 pub mod vfs;
 
-pub use action::{ActionId, ActionInvocation, ActionMeta, TransientAction, TransientFlag, TransientSpec};
+pub use action::{
+    ActionId, ActionInvocation, ActionMeta, PickerItem, PickerSpec, TransientAction, TransientFlag,
+    TransientSpec,
+};
 pub use completion::{
     find_case_insensitive_char_span, merge_char_spans, CompletionCandidate, CompletionMatch,
     CompletionMatcher, SubstringMatcher,
@@ -22,19 +25,21 @@ pub use job::{CancelFlag, JobId, JobRecord, JobStatus};
 pub use keymap::{BindingPriority, KeyBinding, KeyContext, KeymapBuilder};
 pub use menu::{ContextMenuContributor, ContextMenuItem, ContextMenuSpec, MenuContext};
 pub use plugin::{
-    ActionResult, AppEvent, AppPlugin, BufferId, EditRouteOutcome, EditTarget, GlobalPluginHook,
-    OpenTarget, PaneId, PluginGroup, PluginRegistrar, PluginView, RenderCtx, TabId, TaskRequest,
-    VfsTaskFn, VfsTaskFuture, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
-    VirtualSaveFuture, VirtualSaveHandler, VirtualSaveOutcome, WindowId,
+    ActionResult, AppEvent, AppPlugin, BufferId, EditRouteOutcome, EditTarget, GlobalActionCtx,
+    GlobalPluginHook, JobFuture, JobTaskFn, OpenTarget, PaneId, PluginGroup, PluginRegistrar,
+    PluginView, RenderCtx, TabId, TaskOutcome, TaskRequest, VfsTaskFn, VfsTaskFuture, ViewCommand,
+    ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, VirtualSaveFuture, VirtualSaveHandler,
+    VirtualSaveOutcome, WindowId,
 };
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{
-    col, row, Axis, ContainerBuilder, CursorShape, DockOverlay, EditorRenderData, ExpandHint,
-    FocusId, GridCell, LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle,
-    ShellChromeConfig, StyledSpan, TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
+    col, line_gutter_width, line_number_digits, row, Axis, ContainerBuilder, CursorShape,
+    DockOverlay, EditorRenderData, ExpandHint, FocusId, GridCell, GutterMarkKind, LayoutSize,
+    ListRow, ModelineStyle, RowElement, RowMarkStyle, ShellChromeConfig, StyledSpan,
+    TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
 };
 pub use uri::Uri;
 pub use vfs::{
-    Badge, ClipboardOp, EntryKind, FileClipboardState, MetadataFetcher, VfsClient, VfsEntry,
-    VfsError, VfsProvider,
+    Badge, ClipboardOp, EntryKind, FileClipboardState, LineDecorationFetcher, MetadataFetcher,
+    VfsClient, VfsEntry, VfsError, VfsProvider,
 };

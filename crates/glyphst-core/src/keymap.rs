@@ -179,8 +179,6 @@ impl KeymapEngine {
         seq.push(key);
 
         let mut best_exact: Option<(BindingPriority, usize, usize, &KeyBinding)> = None;
-        let mut prefix_hints: BTreeMap<String, (KeyStroke, String)> = BTreeMap::new();
-
         for (order, b) in self.bindings.iter().enumerate() {
             let Some(spec) = ctx.matches(&b.context) else {
                 continue;
@@ -193,17 +191,7 @@ impl KeymapEngine {
                 {
                     best_exact = Some(cand);
                 }
-            } else if b.chord.0.len() > seq.len() && b.chord.0[..seq.len()] == seq[..]
-                && let Some(ref act) = b.action {
-                    let next_key = b.chord.0[seq.len()];
-                    let desc = b
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| act.id.0.clone());
-                    prefix_hints
-                        .entry(next_key.to_string())
-                        .or_insert((next_key, desc));
-                }
+            }
         }
 
         if let Some((_, _, _, b)) = best_exact {
@@ -214,9 +202,57 @@ impl KeymapEngine {
             };
         }
 
-        if !prefix_hints.is_empty() {
+        // Build Which-Key hints from resolved active bindings so overrides, context rules,
+        // and user unbinds are always reflected accurately.
+        struct PrefixAcc {
+            stroke: KeyStroke,
+            leaf_label: Option<String>,
+            group_namespaces: Vec<String>,
+        }
+
+        let mut grouped: BTreeMap<String, PrefixAcc> = BTreeMap::new();
+        for b in self.active_bindings(ctx) {
+            if b.chord.0.len() > seq.len() && b.chord.0[..seq.len()] == seq[..] {
+                let next_key = b.chord.0[seq.len()];
+                let key_str = next_key.to_string();
+                let acc = grouped.entry(key_str).or_insert_with(|| PrefixAcc {
+                    stroke: next_key,
+                    leaf_label: None,
+                    group_namespaces: Vec::new(),
+                });
+                if b.chord.0.len() == seq.len() + 1 {
+                    let desc = b.label.unwrap_or_else(|| b.action.id.0.clone());
+                    acc.leaf_label = Some(desc);
+                } else {
+                    let ns = b
+                        .action
+                        .id
+                        .0
+                        .split('.')
+                        .next()
+                        .unwrap_or("prefix")
+                        .to_string();
+                    if !acc.group_namespaces.contains(&ns) {
+                        acc.group_namespaces.push(ns);
+                    }
+                }
+            }
+        }
+
+        if !grouped.is_empty() {
             self.pending = seq.clone();
-            let hints = prefix_hints.into_values().collect();
+            let mut hints: Vec<(KeyStroke, String)> = grouped
+                .into_values()
+                .map(|acc| {
+                    let label = if let Some(leaf) = acc.leaf_label {
+                        leaf
+                    } else {
+                        format_group_label(acc.stroke, &acc.group_namespaces)
+                    };
+                    (acc.stroke, label)
+                })
+                .collect();
+            hints.sort_by_key(|(ka, _)| hint_sort_key(ka));
             return KeyDispatch::Pending {
                 prefix: seq,
                 hints,
@@ -225,6 +261,37 @@ impl KeymapEngine {
 
         self.pending.clear();
         KeyDispatch::NoMatch
+    }
+}
+
+fn hint_sort_key(stroke: &KeyStroke) -> (String, bool, String) {
+    let disp = stroke.to_string();
+    let lower = disp.to_ascii_lowercase();
+    let is_single_upper =
+        disp.chars().count() == 1 && disp.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    (lower, is_single_upper, disp)
+}
+
+fn format_group_label(stroke: KeyStroke, namespaces: &[String]) -> String {
+    if namespaces.len() == 1 {
+        let pretty = match namespaces[0].as_str() {
+            "pane" => "window",
+            "app" => "reload",
+            other => other,
+        };
+        return format!("+{pretty}");
+    }
+    let disp = stroke.to_string();
+    match disp.as_str() {
+        "g" => "+git".into(),
+        "w" => "+window".into(),
+        "b" => "+buffer".into(),
+        "e" => "+edit".into(),
+        "f" => "+files".into(),
+        "m" => "+mode".into(),
+        "r" => "+reload".into(),
+        "TAB" => "+tab".into(),
+        _ => "+prefix".into(),
     }
 }
 
@@ -281,5 +348,44 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].first_source, "p1");
         assert_eq!(conflicts[0].second_source, "p2");
+    }
+
+    #[test]
+    fn which_key_hints_sort_lowercase_first_group_prefixes_and_respect_unbind() {
+        let mut engine = KeymapEngine::new();
+        let mut git = KeymapBuilder::new(BindingPriority::PluginDefault, "git");
+        git.bind_labeled("mode == 'normal'", "space g S", "git.status_split", serde_json::Value::Null, Some("Git status (split)".into()))
+            .bind_labeled("mode == 'normal'", "space g s", "git.status", serde_json::Value::Null, Some("Git status".into()))
+            .bind_labeled("mode == 'normal'", "space g z", "git.stash_menu", serde_json::Value::Null, Some("Git stash".into()))
+            .bind_labeled("mode == 'normal'", "space w v", "pane.split_h", serde_json::Value::Null, Some("Split".into()));
+        engine.add_bindings(git.into_bindings());
+
+        let mut user = KeymapBuilder::new(BindingPriority::UserOverride, "user");
+        user.unbind("mode == 'normal'", "space g z");
+        engine.add_bindings(user.into_bindings());
+
+        let ctx = KeyContext::new().with("mode", "normal");
+
+        // Pressing `space` emits `+git` and `+window` group labels (not arbitrary first leaf labels!)
+        match engine.step(KeyStroke::parse("space").unwrap(), &ctx) {
+            KeyDispatch::Pending { hints, .. } => {
+                let pairs: Vec<(String, String)> =
+                    hints.into_iter().map(|(k, l)| (k.to_string(), l)).collect();
+                assert!(pairs.contains(&("g".into(), "+git".into())), "got {pairs:?}");
+                assert!(pairs.contains(&("w".into(), "+window".into())), "got {pairs:?}");
+            }
+            other => panic!("expected Pending, got {other:?}"),
+        }
+
+        // Pressing `g` emits lowercase `s` BEFORE uppercase `S`, and hides unbound `z`!
+        match engine.step(KeyStroke::char('g'), &ctx) {
+            KeyDispatch::Pending { hints, .. } => {
+                let keys: Vec<String> = hints.iter().map(|(k, _)| k.to_string()).collect();
+                assert_eq!(keys, vec!["s", "S"]);
+                assert_eq!(hints[0].1, "Git status");
+                assert_eq!(hints[1].1, "Git status (split)");
+            }
+            other => panic!("expected Pending, got {other:?}"),
+        }
     }
 }

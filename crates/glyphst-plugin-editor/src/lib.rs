@@ -6,16 +6,20 @@ use crate::highlight::TreeSitterHighlighter;
 use crate::markdown::render_markdown_reader;
 use crate::pager::{
     PagerViewFactory, ACTION_PAGER_EDIT, ACTION_PAGER_HALF_DOWN, ACTION_PAGER_HALF_UP,
-    ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP, ACTION_PAGER_SEARCH_NEXT,
-    ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD, ACTION_PAGER_TOGGLE_WRAP,
+    ACTION_PAGER_HUNK_NEXT, ACTION_PAGER_HUNK_PREV, ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP,
+    ACTION_PAGER_SEARCH_NEXT, ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD,
+    ACTION_PAGER_TOGGLE_WRAP,
 };
 use glyphst_edit::{Selection, TextEditorState};
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
-    ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, AppPlugin, EditTarget, FocusId,
-    KeyContext, PluginRegistrar, PluginView, RenderCtx, ThemeToken, UiNode, Uri, ViewCommand,
-    ViewCtx, ViewFactory, ViewMessage,
+    glyphs, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, AppPlugin,
+    ContextMenuItem, ContextMenuSpec, EditTarget, FocusId, GutterMarkKind, KeyContext, MenuContext,
+    PluginRegistrar, PluginView, RenderCtx, ThemeToken, UiNode, Uri, ViewCommand, ViewCtx,
+    ViewFactory, ViewMessage,
 };
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use pager::PagerView;
@@ -23,6 +27,8 @@ pub use pager::PagerView;
 pub const ACTION_SAVE: &str = "editor.save";
 pub const ACTION_TOGGLE_MD_READER: &str = "editor.toggle_markdown_reader";
 pub const ACTION_TOGGLE_WRAP: &str = "editor.toggle_wrap";
+pub const ACTION_HUNK_NEXT: &str = "editor.hunk_next";
+pub const ACTION_HUNK_PREV: &str = "editor.hunk_prev";
 
 /// Code & Markdown editor + `bat`/`less`-style `PagerView` plugin powered by `glyphst-edit` + `tree-sitter`.
 #[derive(Debug, Clone, Default)]
@@ -44,7 +50,11 @@ impl AppPlugin for EditorPlugin {
             (ACTION_SAVE, "Save active editor buffer to its VFS URI", "editor"),
             (ACTION_TOGGLE_MD_READER, "Toggle formatted Markdown Reader mode", "editor"),
             (ACTION_TOGGLE_WRAP, "Toggle soft line wrapping inside EditorView", "editor"),
+            (ACTION_HUNK_NEXT, "Jump to next changed gutter hunk in EditorView", "editor"),
+            (ACTION_HUNK_PREV, "Jump to previous changed gutter hunk in EditorView", "editor"),
             (ACTION_PAGER_EDIT, "Switch from pager into EditorView at current line", "pager"),
+            (ACTION_PAGER_HUNK_NEXT, "Jump to next changed gutter hunk in PagerView", "pager"),
+            (ACTION_PAGER_HUNK_PREV, "Jump to previous changed gutter hunk in PagerView", "pager"),
             (ACTION_PAGER_HALF_DOWN, "Scroll half-page down in pager", "pager"),
             (ACTION_PAGER_HALF_UP, "Scroll half-page up in pager", "pager"),
             (ACTION_PAGER_PAGE_DOWN, "Scroll full-page down in pager", "pager"),
@@ -82,9 +92,37 @@ impl AppPlugin for EditorPlugin {
                         "space m w",
                         ACTION_TOGGLE_WRAP,
                     )
+                    .bind_labeled(
+                        "view == 'editor' && mode == 'normal'",
+                        "] h",
+                        ACTION_HUNK_NEXT,
+                        Value::Null,
+                        Some("Next changed hunk".into()),
+                    )
+                    .bind_labeled(
+                        "view == 'editor' && mode == 'normal'",
+                        "[ h",
+                        ACTION_HUNK_PREV,
+                        Value::Null,
+                        Some("Previous changed hunk".into()),
+                    )
                     // PagerView (`less` / `bat`) bindings (`q` / `Q` inherited from universal `view.quit`)
                     .bind("view == 'pager' && mode == 'normal'", "e", ACTION_PAGER_EDIT)
                     .bind("view == 'pager' && mode == 'normal'", "i", ACTION_PAGER_EDIT)
+                    .bind_labeled(
+                        "view == 'pager' && mode == 'normal'",
+                        "] h",
+                        ACTION_PAGER_HUNK_NEXT,
+                        Value::Null,
+                        Some("Next changed hunk".into()),
+                    )
+                    .bind_labeled(
+                        "view == 'pager' && mode == 'normal'",
+                        "[ h",
+                        ACTION_PAGER_HUNK_PREV,
+                        Value::Null,
+                        Some("Previous changed hunk".into()),
+                    )
                     .bind("view == 'pager' && mode == 'normal'", "d", ACTION_PAGER_HALF_DOWN)
                     .bind("view == 'pager' && mode == 'normal'", "u", ACTION_PAGER_HALF_UP)
                     .bind("view == 'pager' && mode == 'normal'", "f", ACTION_PAGER_PAGE_DOWN)
@@ -143,6 +181,7 @@ pub struct EditorView {
     language: Option<&'static str>,
     cached_text_snapshot: String,
     cached_highlights: Vec<Vec<(usize, usize, ThemeToken)>>,
+    gutter_marks: BTreeMap<usize, GutterMarkKind>,
     markdown_reader_mode: bool,
     reader_scroll: usize,
     loading: bool,
@@ -166,6 +205,7 @@ impl EditorView {
             language,
             cached_text_snapshot: String::new(),
             cached_highlights: Vec::new(),
+            gutter_marks: BTreeMap::new(),
             markdown_reader_mode: false,
             reader_scroll: 0,
             loading: true,
@@ -231,10 +271,14 @@ impl PluginView for EditorView {
         } else {
             "normal"
         };
-        KeyContext::new()
+        let mut ctx = KeyContext::new()
             .with("view", "editor")
             .with("uri.scheme", self.uri.scheme())
-            .with("mode", mode)
+            .with("mode", mode);
+        if !self.gutter_marks.is_empty() {
+            ctx.set("buffer.has_gutter_marks", "true");
+        }
+        ctx
     }
 
     fn mode_badge(&self) -> (String, ThemeToken) {
@@ -336,6 +380,7 @@ impl PluginView for EditorView {
         };
 
         let mut render_data = self.editor.to_render_data(ctx.focused, highlights);
+        render_data.gutter_marks = self.gutter_marks.iter().map(|(&k, &v)| (k, v)).collect();
         let v_rows = ctx.viewport_height.saturating_sub(3).max(1) as usize;
         if render_data.cursor.0 >= render_data.scroll_row + v_rows {
             render_data.scroll_row = render_data.cursor.0 + 1 - v_rows;
@@ -376,6 +421,73 @@ impl PluginView for EditorView {
                 } else {
                     "Editor soft wrap disabled"
                 });
+                ActionResult::Handled
+            }
+            ACTION_HUNK_NEXT | ACTION_HUNK_PREV => {
+                let hunks = compute_hunk_starts(&self.gutter_marks);
+                let cur = self.cursor_line().unwrap_or(0);
+                let forward = action.id.as_str() == ACTION_HUNK_NEXT;
+                if let Some((target, idx, total)) = jump_hunk_line(&hunks, cur, forward) {
+                    self.apply_jump_line(target);
+                    ctx.set_status(format!("Hunk {idx}/{total} (Ln {})", target + 1));
+                } else {
+                    ctx.set_status("No changed hunks in buffer");
+                }
+                ActionResult::Handled
+            }
+            universal::CONTEXT_MENU_OPEN => {
+                let line = self.cursor_line().unwrap_or(0);
+                let mut items = vec![
+                    ContextMenuItem::new("save", "Save Buffer", ACTION_SAVE)
+                        .key('S')
+                        .icon(glyphs::EDIT),
+                    ContextMenuItem::new("wrap", "Toggle Soft Wrap", ACTION_TOGGLE_WRAP)
+                        .key('w')
+                        .icon(glyphs::INFO),
+                ];
+                if self.is_markdown() {
+                    items.push(
+                        ContextMenuItem::new(
+                            "md_reader",
+                            "Toggle Markdown Reader",
+                            ACTION_TOGGLE_MD_READER,
+                        )
+                        .key('m')
+                        .icon(glyphs::MARKDOWN),
+                    );
+                }
+                if !self.gutter_marks.is_empty() {
+                    items.push(
+                        ContextMenuItem::new("hunk_next", "Next Changed Hunk", ACTION_HUNK_NEXT)
+                            .key(']')
+                            .icon(glyphs::GIT_DIFF),
+                    );
+                    items.push(
+                        ContextMenuItem::new(
+                            "hunk_prev",
+                            "Previous Changed Hunk",
+                            ACTION_HUNK_PREV,
+                        )
+                        .key('[')
+                        .icon(glyphs::GIT_DIFF),
+                    );
+                }
+                let title = format!(
+                    "Editor: {} (Ln {})",
+                    self.uri.file_name().unwrap_or(self.uri.path()),
+                    line + 1
+                );
+                let mctx = MenuContext {
+                    view_type: "editor".into(),
+                    current_uri: self.uri.clone(),
+                    entry: None,
+                    marked_count: 0,
+                    extra: json!({
+                        "cursor_line": line,
+                        "dirty": self.is_dirty(),
+                    }),
+                };
+                ctx.open_context_menu(ContextMenuSpec { title, items }, mctx);
                 ActionResult::Handled
             }
             universal::NAV_DOWN if self.markdown_reader_mode => {
@@ -435,17 +547,47 @@ impl PluginView for EditorView {
                 Ok(()) => {
                     self.editor.doc.mark_clean();
                     ctx.set_status(format!("Saved {}", uri.file_name().unwrap_or(uri.path())));
-                    ctx.push(ViewCommand::EmitEvent(AppEvent::BufferSaved { uri }));
+                    ctx.push(ViewCommand::EmitEvent(AppEvent::BufferSaved { uri: uri.clone() }));
+                    ctx.fetch_line_decorations(uri);
                 }
                 Err(e) => ctx.set_error(format!("Save failed: {e}")),
             },
+            ViewMessage::LineDecorationsReady { uri, marks } if uri == self.uri => {
+                self.gutter_marks = marks.into_iter().collect();
+            }
             _ => {}
         }
     }
 
-    fn on_event(&mut self, event: &AppEvent, _ctx: &mut ViewCtx) {
-        if let AppEvent::EditSchemeChanged { scheme_id } = event {
-            self.editor.switch_scheme_by_id(scheme_id);
+    fn on_event(&mut self, event: &AppEvent, ctx: &mut ViewCtx) {
+        match event {
+            AppEvent::EditSchemeChanged { scheme_id } => {
+                self.editor.switch_scheme_by_id(scheme_id);
+            }
+            AppEvent::BufferSaved { uri } if *uri == self.uri => {
+                ctx.fetch_line_decorations(self.uri.clone());
+            }
+            AppEvent::VfsInvalidated { uri } if uri_matches_or_is_ancestor(uri, &self.uri) => {
+                if !self.is_dirty() && self.uri.scheme() == "file" {
+                    if let Some(line) = self.cursor_line() {
+                        self.pending_jump_line = Some(line);
+                    }
+                    ctx.read_file("load", self.uri.clone());
+                } else {
+                    ctx.fetch_line_decorations(self.uri.clone());
+                }
+            }
+            AppEvent::Custom { kind, .. } if kind == "git.changed" => {
+                if !self.is_dirty() && self.uri.scheme() == "file" {
+                    if let Some(line) = self.cursor_line() {
+                        self.pending_jump_line = Some(line);
+                    }
+                    ctx.read_file("load", self.uri.clone());
+                } else {
+                    ctx.fetch_line_decorations(self.uri.clone());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -456,6 +598,52 @@ impl PluginView for EditorView {
             Some(&mut self.editor)
         }
     }
+}
+
+pub(crate) fn compute_hunk_starts(marks: &BTreeMap<usize, GutterMarkKind>) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut prev: Option<usize> = None;
+    for &ln in marks.keys() {
+        if prev.is_none_or(|p| ln > p + 1) {
+            starts.push(ln);
+        }
+        prev = Some(ln);
+    }
+    starts
+}
+
+pub(crate) fn jump_hunk_line(
+    hunks: &[usize],
+    current_line: usize,
+    forward: bool,
+) -> Option<(usize, usize, usize)> {
+    if hunks.is_empty() {
+        return None;
+    }
+    let idx = if forward {
+        hunks
+            .iter()
+            .position(|&ln| ln > current_line)
+            .unwrap_or(0)
+    } else {
+        hunks
+            .iter()
+            .rposition(|&ln| ln < current_line)
+            .unwrap_or(hunks.len() - 1)
+    };
+    Some((hunks[idx], idx + 1, hunks.len()))
+}
+
+pub(crate) fn uri_matches_or_is_ancestor(ancestor: &Uri, candidate: &Uri) -> bool {
+    if ancestor.scheme != candidate.scheme || ancestor.authority != candidate.authority {
+        return false;
+    }
+    if ancestor.path == "/" {
+        return true;
+    }
+    let anc = ancestor.path.trim_end_matches('/');
+    let cand = candidate.path.trim_end_matches('/');
+    cand == anc || cand.strip_prefix(anc).is_some_and(|r| r.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -628,6 +816,139 @@ mod tests {
         match editor.render(&rctx) {
             UiNode::TextEditor(ed) => assert!(!ed.soft_wrap),
             _ => panic!("expected TextEditor"),
+        }
+    }
+
+    #[test]
+    fn editor_and_pager_apply_gutter_marks_and_jump_between_hunks() {
+        use glyphst_sdk::{FileClipboardState, GutterMarkKind, ShellChromeConfig, WindowId};
+
+        let hl = Arc::new(TreeSitterHighlighter::new());
+        let uri = Uri::file("/tmp/hunks.rs");
+        let sample = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+        let marks = vec![
+            (1, GutterMarkKind::Added),
+            (2, GutterMarkKind::Added),
+            (5, GutterMarkKind::Modified),
+            (8, GutterMarkKind::DeletedBelow),
+        ];
+
+        let rctx = RenderCtx {
+            window_id: WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 60,
+            viewport_height: 15,
+            terminal_caps: TerminalCaps::default(),
+            chrome: ShellChromeConfig::default(),
+            clipboard: FileClipboardState::default(),
+        };
+
+        // 1. EditorView gutter marks + ]h / [h hunk jumping + `buffer.has_gutter_marks` key context!
+        let mut editor = EditorView::new(uri.clone(), FocusId(1), "helix", hl.clone());
+        let mut ctx = ViewCtx::new(BufferId(1), "helix".into(), TerminalCaps::default());
+        assert_eq!(editor.key_context().get("buffer.has_gutter_marks"), None);
+        editor.on_message(
+            ViewMessage::VfsReadResult {
+                tag: "load".into(),
+                uri: uri.clone(),
+                result: Ok(sample.as_bytes().to_vec()),
+            },
+            &mut ctx,
+        );
+        editor.on_message(
+            ViewMessage::LineDecorationsReady {
+                uri: uri.clone(),
+                marks: marks.clone(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            editor.key_context().get("buffer.has_gutter_marks"),
+            Some("true")
+        );
+        match editor.render(&rctx) {
+            UiNode::TextEditor(ed) => assert_eq!(ed.gutter_marks, marks),
+            _ => panic!("expected TextEditor"),
+        }
+        assert_eq!(editor.cursor_line(), Some(0));
+        editor.handle_action(&ActionInvocation::new(ACTION_HUNK_NEXT), &mut ctx);
+        assert_eq!(editor.cursor_line(), Some(1));
+        editor.handle_action(&ActionInvocation::new(ACTION_HUNK_NEXT), &mut ctx);
+        assert_eq!(editor.cursor_line(), Some(5));
+        editor.handle_action(&ActionInvocation::new(ACTION_HUNK_NEXT), &mut ctx);
+        assert_eq!(editor.cursor_line(), Some(8));
+        editor.handle_action(&ActionInvocation::new(ACTION_HUNK_NEXT), &mut ctx);
+        assert_eq!(editor.cursor_line(), Some(1)); // wraps
+        editor.handle_action(&ActionInvocation::new(ACTION_HUNK_PREV), &mut ctx);
+        assert_eq!(editor.cursor_line(), Some(8)); // wraps backward
+
+        // 2. PagerView gutter marks + cursor_row highlight + ]h / [h hunk jumping + context tag!
+        let mut pager = PagerView::new(uri.clone(), FocusId(2), "modern", hl.clone());
+        let mut pctx = ViewCtx::new(BufferId(2), "modern".into(), TerminalCaps::default());
+        assert_eq!(pager.key_context().get("buffer.has_gutter_marks"), None);
+        pager.on_message(
+            ViewMessage::VfsReadResult {
+                tag: "load".into(),
+                uri: uri.clone(),
+                result: Ok(sample.as_bytes().to_vec()),
+            },
+            &mut pctx,
+        );
+        pager.on_message(
+            ViewMessage::LineDecorationsReady { uri, marks },
+            &mut pctx,
+        );
+        assert_eq!(
+            pager.key_context().get("buffer.has_gutter_marks"),
+            Some("true")
+        );
+        if let UiNode::RichText { lines, .. } = pager.render(&rctx) {
+            assert!(lines.iter().any(|row| row.iter().any(|s| s.text == "▎ ")));
+            assert!(lines.iter().any(|row| row.iter().any(|s| s.text == "▁ ")));
+            // Current cursor row (row 0) renders bold AccentPrimary line number + BgElevated highlight!
+            assert!(
+                lines[0][0].bold
+                    && lines[0][0].fg == Some(ThemeToken::AccentPrimary.into())
+                    && lines[0][0].bg == Some(ThemeToken::BgElevated.into()),
+                "expected active cursor row highlight on PagerView row 0, got {:?}",
+                lines[0][0]
+            );
+            assert_eq!(lines[1][0].bg, None);
+        } else {
+            panic!("expected RichText from PagerView");
+        }
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_HUNK_NEXT), &mut pctx);
+        assert_eq!(pager.cursor_line(), Some(1));
+        if let UiNode::RichText { lines, .. } = pager.render(&rctx) {
+            assert_eq!(lines[0][0].bg, None);
+            assert_eq!(lines[1][0].bg, Some(ThemeToken::BgElevated.into()));
+        }
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_HUNK_NEXT), &mut pctx);
+        assert_eq!(pager.cursor_line(), Some(5));
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_HUNK_PREV), &mut pctx);
+        assert_eq!(pager.cursor_line(), Some(1));
+
+        // 3. PagerView unified diff highlighting for `git://diff/...`
+        let diff_uri = Uri::new("git", "diff", "/tmp/hunks.rs");
+        let mut diff_pager = PagerView::new(diff_uri.clone(), FocusId(3), "modern", hl);
+        diff_pager.on_message(
+            ViewMessage::VfsReadResult {
+                tag: "load".into(),
+                uri: diff_uri,
+                result: Ok(b"@@ -1,2 +1,2 @@\n-old\n+new\n".to_vec()),
+            },
+            &mut pctx,
+        );
+        if let UiNode::RichText { lines, .. } = diff_pager.render(&rctx) {
+            assert!(lines.iter().any(|row| row.iter().any(|s| {
+                s.text == "+new" && s.fg == Some(ThemeToken::DiffAddedFg.into())
+            })));
+            assert!(lines.iter().any(|row| row.iter().any(|s| {
+                s.text == "-old" && s.fg == Some(ThemeToken::DiffDeletedFg.into())
+            })));
+        } else {
+            panic!("expected RichText for git://diff");
         }
     }
 }

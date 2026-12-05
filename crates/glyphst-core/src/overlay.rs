@@ -2,21 +2,114 @@ use crate::keymap::ResolvedBinding;
 use crate::workspace::BufferInfo;
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::{
-    ActionMeta, BufferId, CompletionCandidate, CompletionMatch, CompletionMatcher, ContextMenuSpec,
-    EditorRenderData, JobRecord, TransientSpec,
+    ActionInvocation, ActionMeta, BufferId, CompletionCandidate, CompletionMatch,
+    CompletionMatcher, ContextMenuSpec, EditorRenderData, JobRecord, PickerItem, PickerSpec,
+    TransientSpec,
 };
+use serde_json::json;
 
 /// Shell-owned interactive overlays.
-/// `CommandPalette`, `BufferSwitcher`, and `KeyInspector` all render bottom-anchored as
+/// `CommandPalette`, `BufferSwitcher`, `KeyInspector`, and `Picker` all render bottom-anchored as
 /// Emacs Vertico Minibuffers filtered by the active `CompletionMatcher` (e.g. `OrderlessPlugin`);
-/// `ContextMenu`, `JobManager`, and `Transient` render as clean popups.
+/// `Transient` docks cleanly at the bottom above the modeline; `ContextMenu` and `JobManager` render as popups.
 pub enum ActiveOverlay {
     CommandPalette(CommandPaletteState),
     BufferSwitcher(BufferSwitcherState),
     KeyInspector(KeyInspectorState),
+    Picker(PickerState),
     ContextMenu(ContextMenuState),
     JobManager(JobOverlayState),
-    Transient(TransientSpec),
+    Transient(TransientState),
+}
+
+pub struct TransientState {
+    pub spec: TransientSpec,
+    pub pending_prefix: String,
+}
+
+impl TransientState {
+    pub fn new(spec: TransientSpec) -> Self {
+        Self {
+            spec,
+            pending_prefix: String::new(),
+        }
+    }
+}
+
+pub struct PickerState {
+    pub spec: PickerSpec,
+    pub input: TextEditorState,
+    pub selected: usize,
+}
+
+impl PickerState {
+    pub fn new(spec: PickerSpec, scheme_id: &str) -> Self {
+        let input = TextEditorState::single_line("", scheme_id)
+            .with_prompt(spec.prompt.clone())
+            .with_placeholder(spec.placeholder.clone());
+        Self {
+            spec,
+            input,
+            selected: 0,
+        }
+    }
+
+    pub fn filtered<'a>(
+        &'a self,
+        matcher: &dyn CompletionMatcher,
+    ) -> Vec<(&'a PickerItem, CompletionMatch)> {
+        let query = self.input.doc.text();
+        let query_empty = query.trim().is_empty();
+        let mut out: Vec<(usize, &PickerItem, CompletionMatch)> = self
+            .spec
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let cand = CompletionCandidate {
+                    primary: &item.primary,
+                    tag: &item.tag,
+                    detail: &item.detail,
+                };
+                matcher.score(&query, &cand).map(|m| (idx, item, m))
+            })
+            .collect();
+
+        if !query_empty {
+            out.sort_by(|(ia, _, ma), (ib, _, mb)| {
+                mb.score.cmp(&ma.score).then_with(|| ia.cmp(ib))
+            });
+        }
+        out.into_iter().map(|(_, item, m)| (item, m)).collect()
+    }
+
+    pub fn selected_action(
+        &self,
+        matcher: &dyn CompletionMatcher,
+    ) -> Option<ActionInvocation> {
+        if let Some((item, _)) = self.filtered(matcher).get(self.selected) {
+            return Some(item.action.clone());
+        }
+        let raw = self.input.doc.text().trim().to_string();
+        if !raw.is_empty()
+            && let Some(ref fallback) = self.spec.fallback_action
+        {
+            return Some(ActionInvocation::with_args(
+                fallback.clone(),
+                json!({ "input": raw }),
+            ));
+        }
+        None
+    }
+
+    pub fn move_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
 }
 
 pub struct CommandPaletteEntry {
@@ -266,7 +359,7 @@ pub enum MinibufferRenderData {
     },
 }
 
-/// Modal overlays rendered over the workspace (Context Menu, Job Manager, Transient).
+/// Modal & docked overlays rendered over the workspace (Context Menu, Job Manager, Bottom-Docked Transient).
 #[derive(Debug, Clone)]
 pub enum OverlayRenderData {
     ContextMenu {
@@ -277,5 +370,8 @@ pub enum OverlayRenderData {
         jobs: Vec<JobRecord>,
         selected: usize,
     },
-    Transient(TransientSpec),
+    Transient {
+        spec: TransientSpec,
+        pending_prefix: String,
+    },
 }

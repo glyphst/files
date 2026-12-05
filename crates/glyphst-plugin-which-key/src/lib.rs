@@ -21,7 +21,7 @@ impl Default for WhichKeyPlugin {
             enabled: true,
             delay: Duration::from_millis(250),
             max_columns: 4,
-            max_height: 8,
+            max_height: 10,
         }
     }
 }
@@ -135,7 +135,7 @@ impl GlobalPluginHook for WhichKeyHook {
         }
         let cols = ((width as usize) / 28).clamp(1, self.max_columns);
         let rows_needed = p.hints.len().div_ceil(cols) as u16;
-        let height = (rows_needed + 2).min(self.max_height).max(3);
+        let height = (rows_needed + 1).min(self.max_height).max(2);
         let title = format!("Which-Key: {} ...", p.prefix);
 
         let cells: Vec<GridCell> = p

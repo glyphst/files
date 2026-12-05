@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use glyphst_sdk::{
-    Badge, EntryKind, MetadataFetcher, ThemeToken, Uri, VfsClient, VfsEntry, VfsError, VfsProvider,
-    VirtualSaveHandler, VirtualSaveOutcome,
+    Badge, EntryKind, LineDecorationFetcher, MetadataFetcher, ThemeToken, Uri, VfsClient,
+    VfsEntry, VfsError, VfsProvider, VirtualSaveHandler, VirtualSaveOutcome,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,6 +14,7 @@ use tokio::io::AsyncReadExt;
 pub struct VfsRouter {
     providers: HashMap<String, Arc<dyn VfsProvider>>,
     fetchers: Vec<Arc<dyn MetadataFetcher>>,
+    line_fetchers: Vec<Arc<dyn LineDecorationFetcher>>,
 }
 
 impl VfsRouter {
@@ -30,6 +31,10 @@ impl VfsRouter {
         self.fetchers.push(fetcher);
     }
 
+    pub fn register_line_fetcher(&mut self, fetcher: Arc<dyn LineDecorationFetcher>) {
+        self.line_fetchers.push(fetcher);
+    }
+
     pub fn provider_for(&self, uri: &Uri) -> Result<Arc<dyn VfsProvider>, VfsError> {
         self.providers
             .get(uri.scheme())
@@ -39,6 +44,14 @@ impl VfsRouter {
 
     pub fn fetchers_for(&self, scheme: &str) -> Vec<Arc<dyn MetadataFetcher>> {
         self.fetchers
+            .iter()
+            .filter(|f| f.target_schemes().contains(&scheme))
+            .cloned()
+            .collect()
+    }
+
+    pub fn line_fetchers_for(&self, scheme: &str) -> Vec<Arc<dyn LineDecorationFetcher>> {
+        self.line_fetchers
             .iter()
             .filter(|f| f.target_schemes().contains(&scheme))
             .cloned()
