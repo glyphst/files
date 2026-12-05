@@ -78,6 +78,7 @@ pub mod universal {
 
     pub const SELECT_TOGGLE: &str = "select.toggle";
     pub const SELECT_ALL: &str = "select.all";
+    pub const SELECT_INVERT: &str = "select.invert";
     pub const SELECT_CLEAR: &str = "select.clear";
 
     pub const ITEM_OPEN: &str = "item.open";
@@ -86,12 +87,15 @@ pub mod universal {
     pub const ITEM_YANK: &str = "item.yank";
     pub const ITEM_CUT: &str = "item.cut";
     pub const ITEM_PASTE: &str = "item.paste";
+    pub const ITEM_TRASH: &str = "item.trash";
     pub const ITEM_DELETE: &str = "item.delete";
     pub const ITEM_CREATE: &str = "item.create";
     pub const ITEM_RENAME: &str = "item.rename";
     pub const ITEM_REFRESH: &str = "item.refresh";
 
     pub const SEARCH_START: &str = "search.start";
+    pub const SEARCH_NEXT: &str = "search.next";
+    pub const SEARCH_PREV: &str = "search.prev";
     pub const FILTER_START: &str = "filter.start";
     pub const CONTEXT_MENU_OPEN: &str = "menu.context";
 
@@ -128,6 +132,9 @@ pub mod universal {
     pub const CHROME_TOGGLE_GLOBAL_STATUS: &str = "chrome.toggle_global_status";
     pub const CHROME_TOGGLE_PANE_BORDERS: &str = "chrome.toggle_pane_borders";
     pub const CHROME_TOGGLE_PANE_MODE_LINE: &str = "chrome.toggle_pane_mode_line";
+
+    pub const VIEW_QUIT: &str = "view.quit";
+    pub const VIEW_FORCE_QUIT: &str = "view.force_quit";
 
     pub const EDIT_SWITCH_SCHEME: &str = "edit.switch_scheme";
     pub const THEME_CYCLE: &str = "theme.cycle";

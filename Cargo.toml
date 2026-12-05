@@ -20,14 +20,20 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
+arboard = "3.7"
 async-trait = "0.1"
 crossterm = "0.29.0"
+fast_image_resize = { version = "6", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 ratatui = "0.30.2"
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+resvg = "0.50"
 ropey = "1.6.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "net", "io-util", "process"] }
+trash = "5"
 tree-sitter = "0.27.2"
 tree-sitter-highlight = "0.27.2"
 tree-sitter-json = "0.24.8"

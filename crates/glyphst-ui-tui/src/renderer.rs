@@ -1,26 +1,45 @@
+use crate::image_cache::{ImageLookup, ImageManager};
 use glyphst_core::{
     AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode, StatusBarRenderData,
     TabSummary, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, JobStatus, LayoutSize,
-    ListRow, ModelineStyle, RowElement, TerminalCaps, Theme, ThemeToken, TokenRef, UiNode,
-    WindowBorderStyle,
+    ListRow, ModelineStyle, RowElement, RowMarkStyle, TerminalCaps, Theme, ThemeToken, TokenRef,
+    UiNode, WindowBorderStyle,
 };
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use ratatui_image::Image;
+use std::time::Instant;
+use unicode_width::UnicodeWidthChar;
 
 /// Output metadata from rendering one frame (used to update terminal cursor style cleanly).
 pub struct RenderFrameMeta {
     pub cursor_shape: Option<CursorShape>,
 }
 
+struct UiRenderState<'a> {
+    meta: RenderFrameMeta,
+    image_mgr: Option<&'a mut ImageManager>,
+    suppress_protocol_images: bool,
+}
+
 /// Pure, testable renderer translating `WorkspaceRenderSnapshot` (`UiNode` IR + `Theme`)
 /// into a calm Emacs TUI (Doom Modeline + Vertico) & Neovim-inspired layout.
 pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> RenderFrameMeta {
+    render_workspace_with_images(frame, snap, None)
+}
+
+/// Render workspace with live `ratatui-image` (`ImageManager`) support for `UiNode::Image`.
+pub fn render_workspace_with_images(
+    frame: &mut Frame,
+    snap: &WorkspaceRenderSnapshot,
+    image_mgr: Option<&mut ImageManager>,
+) -> RenderFrameMeta {
     let area = frame.area();
     let theme = &snap.theme;
     let caps = &snap.terminal_caps;
@@ -87,8 +106,12 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
 
     let main_area = chunks[idx];
     idx += 1;
-    let mut meta = RenderFrameMeta { cursor_shape: None };
-    render_split_node(frame, main_area, &snap.layout, snap, &mut meta);
+    let mut rstate = UiRenderState {
+        meta: RenderFrameMeta { cursor_shape: None },
+        image_mgr,
+        suppress_protocol_images: snap.overlay.is_some(),
+    };
+    render_split_node(frame, main_area, &snap.layout, snap, &mut rstate);
 
     if dock_total_h > 0 {
         let dock_area = chunks[idx];
@@ -104,7 +127,7 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
             .split(dock_area);
         for (slot, dock) in dock_slots.iter().zip(snap.dock_overlays.iter()) {
             frame.render_widget(Clear, *slot);
-            render_ui_node(frame, *slot, &dock.node, theme, caps, &mut meta);
+            render_ui_node(frame, *slot, &dock.node, theme, caps, &mut rstate);
         }
     }
 
@@ -114,14 +137,14 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
     }
 
     if mini_h > 0 {
-        render_minibuffer(frame, chunks[idx], &snap.minibuffer, theme, &mut meta);
+        render_minibuffer(frame, chunks[idx], &snap.minibuffer, theme, &mut rstate.meta);
     }
 
     if let Some(ov) = &snap.overlay {
-        render_overlay(frame, main_area, ov, theme, caps, &mut meta);
+        render_overlay(frame, main_area, ov, theme, caps, &mut rstate.meta);
     }
 
-    meta
+    rstate.meta
 }
 
 /// Auto-hiding Emacs `tab-bar` / Yazi Tabs strip (rendered only when 2+ tabs exist).
@@ -191,7 +214,7 @@ fn render_split_node(
     area: Rect,
     node: &SplitNode,
     snap: &WorkspaceRenderSnapshot,
-    meta: &mut RenderFrameMeta,
+    rstate: &mut UiRenderState<'_>,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -199,7 +222,7 @@ fn render_split_node(
     match node {
         SplitNode::Leaf(win_id) => {
             if let Some(win) = snap.windows.get(win_id) {
-                render_window_frame(frame, area, win, snap, meta);
+                render_window_frame(frame, area, win, snap, rstate);
             }
         }
         SplitNode::Split {
@@ -222,16 +245,16 @@ fn render_split_node(
                             Constraint::Length(w2),
                         ])
                         .split(area);
-                    render_split_node(frame, parts[0], first, snap, meta);
+                    render_split_node(frame, parts[0], first, snap, rstate);
                     render_vertical_divider(frame, parts[1], &snap.theme);
-                    render_split_node(frame, parts[2], second, snap, meta);
+                    render_split_node(frame, parts[2], second, snap, rstate);
                 } else {
                     let parts = Layout::default()
                         .direction(Direction::Horizontal)
                         .constraints([Constraint::Percentage(r1), Constraint::Percentage(100 - r1)])
                         .split(area);
-                    render_split_node(frame, parts[0], first, snap, meta);
-                    render_split_node(frame, parts[1], second, snap, meta);
+                    render_split_node(frame, parts[0], first, snap, rstate);
+                    render_split_node(frame, parts[1], second, snap, rstate);
                 }
             }
             AxisSerializable::Vertical => {
@@ -240,8 +263,8 @@ fn render_split_node(
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Percentage(r1), Constraint::Percentage(100 - r1)])
                     .split(area);
-                render_split_node(frame, parts[0], first, snap, meta);
-                render_split_node(frame, parts[1], second, snap, meta);
+                render_split_node(frame, parts[0], first, snap, rstate);
+                render_split_node(frame, parts[1], second, snap, rstate);
             }
         },
     }
@@ -261,7 +284,7 @@ fn render_window_frame(
     area: Rect,
     win: &WindowRenderSnapshot,
     snap: &WorkspaceRenderSnapshot,
-    meta: &mut RenderFrameMeta,
+    rstate: &mut UiRenderState<'_>,
 ) {
     let theme = &snap.theme;
     let caps = &snap.terminal_caps;
@@ -277,10 +300,10 @@ fn render_window_frame(
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Min(1), Constraint::Length(1)])
                     .split(area);
-                render_ui_node(frame, parts[0], &win.ui, theme, caps, meta);
+                render_ui_node(frame, parts[0], &win.ui, theme, caps, rstate);
                 render_window_modeline(frame, parts[1], win, snap);
             } else {
-                render_ui_node(frame, area, &win.ui, theme, caps, meta);
+                render_ui_node(frame, area, &win.ui, theme, caps, rstate);
             }
         }
         WindowBorderStyle::RoundedBorders => {
@@ -344,7 +367,7 @@ fn render_window_frame(
 
             let inner = block.inner(area);
             frame.render_widget(block, area);
-            render_ui_node(frame, inner, &win.ui, theme, caps, meta);
+            render_ui_node(frame, inner, &win.ui, theme, caps, rstate);
         }
     }
 }
@@ -850,7 +873,7 @@ fn render_ui_node(
     node: &UiNode,
     theme: &Theme,
     caps: &TerminalCaps,
-    meta: &mut RenderFrameMeta,
+    rstate: &mut UiRenderState<'_>,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -930,7 +953,7 @@ fn render_ui_node(
                 .constraints(constraints)
                 .split(inner);
             for (slot, child) in slots.iter().zip(children.iter()) {
-                render_ui_node(frame, *slot, &child.node, theme, caps, meta);
+                render_ui_node(frame, *slot, &child.node, theme, caps, rstate);
             }
         }
         UiNode::Split {
@@ -962,7 +985,7 @@ fn render_ui_node(
                     if i > 0 {
                         render_vertical_divider(frame, slots[i * 2 - 1], theme);
                     }
-                    render_ui_node(frame, slots[i * 2], child, theme, caps, meta);
+                    render_ui_node(frame, slots[i * 2], child, theme, caps, rstate);
                 }
             } else {
                 let constraints: Vec<Constraint> =
@@ -972,7 +995,7 @@ fn render_ui_node(
                     .constraints(constraints)
                     .split(area);
                 for (slot, child) in slots.iter().zip(children.iter()) {
-                    render_ui_node(frame, *slot, child, theme, caps, meta);
+                    render_ui_node(frame, *slot, child, theme, caps, rstate);
                 }
             }
         }
@@ -1047,7 +1070,7 @@ fn render_ui_node(
             frame.render_widget(p, inner);
         }
         UiNode::TextEditor(ed) => {
-            render_text_editor(frame, area, ed, theme, meta);
+            render_text_editor(frame, area, ed, theme, &mut rstate.meta);
         }
         UiNode::SectionHeader {
             title,
@@ -1087,6 +1110,158 @@ fn render_ui_node(
                 title.as_deref(),
                 theme,
             );
+        }
+        UiNode::Image {
+            uri,
+            caption,
+            fallback,
+            preload,
+            bg,
+            border,
+            title,
+        } => {
+            render_image_node(
+                frame,
+                area,
+                uri,
+                caption.as_deref(),
+                fallback,
+                preload,
+                bg.as_ref(),
+                border.as_ref(),
+                title.as_deref(),
+                theme,
+                rstate,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_node(
+    frame: &mut Frame,
+    area: Rect,
+    uri: &glyphst_sdk::Uri,
+    caption: Option<&str>,
+    fallback: &[Vec<glyphst_sdk::StyledSpan>],
+    preload: &[glyphst_sdk::Uri],
+    bg: Option<&TokenRef>,
+    border: Option<&TokenRef>,
+    title: Option<&str>,
+    theme: &Theme,
+    rstate: &mut UiRenderState<'_>,
+) {
+    let mut block = Block::default();
+    if let Some(bg_tok) = bg {
+        block = block.style(Style::default().bg(to_color(theme.resolve(bg_tok))));
+    }
+    if let Some(b_tok) = border {
+        block = block
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(to_color(theme.resolve(b_tok))));
+    }
+    if let Some(t) = title {
+        block = block.title(Span::styled(
+            format!(" {t} "),
+            Style::default().fg(to_color(theme.resolve_core(ThemeToken::FgSecondary))),
+        ));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let muted = to_color(theme.resolve_core(ThemeToken::FgMuted));
+    let err_fg = to_color(theme.resolve_core(ThemeToken::StatusError));
+
+    if rstate.suppress_protocol_images || rstate.image_mgr.is_none() {
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(cap) = caption {
+            lines.push(Line::from(Span::styled(
+                format!(" {cap}"),
+                Style::default().fg(muted),
+            )));
+        }
+        for row in fallback {
+            lines.push(Line::from(
+                row.iter()
+                    .map(|s| styled_span_to_ratatui(s, theme, None))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+
+    let (header_area, img_area) = if inner.height >= 2 {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        (Some(parts[0]), parts[1])
+    } else {
+        (None, inner)
+    };
+
+    let img_size = Size::new(img_area.width, img_area.height);
+    let mgr = rstate.image_mgr.as_mut().unwrap();
+    match mgr.resolve_or_schedule(uri, img_size, preload, Instant::now()) {
+        ImageLookup::Ready {
+            protocol,
+            width,
+            height,
+            format,
+        } => {
+            if let Some(ha) = header_area {
+                let header_text = match caption {
+                    Some(cap) => format!(" {width}×{height} · {format} · {cap}"),
+                    None => format!(" {width}×{height} · {format}"),
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        truncate_str(&header_text, ha.width as usize),
+                        Style::default().fg(muted),
+                    ))),
+                    ha,
+                );
+            }
+            if img_area.width > 0 && img_area.height > 0 {
+                // Pre-encoded `Protocol` blit (< 0.1ms on UI thread, zero resize/encode!).
+                frame.render_widget(Image::new(protocol), img_area);
+            }
+        }
+        ImageLookup::Loading => {
+            let mut lines = Vec::new();
+            if let Some(cap) = caption {
+                lines.push(Line::from(Span::styled(
+                    format!(" {cap}"),
+                    Style::default().fg(muted),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                " Previewing...",
+                Style::default().fg(muted).add_modifier(Modifier::ITALIC),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        ImageLookup::Failed(err) => {
+            let mut lines: Vec<Line> = fallback
+                .iter()
+                .map(|row| {
+                    Line::from(
+                        row.iter()
+                            .map(|s| styled_span_to_ratatui(s, theme, None))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            lines.push(Line::from(Span::styled(
+                format!(" {err}"),
+                Style::default().fg(err_fg),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
     }
 }
@@ -1208,6 +1383,8 @@ fn render_virtual_list(
     }));
     let muted_fg = to_color(theme.resolve_core(ThemeToken::FgMuted));
     let warn_fg = to_color(theme.resolve_core(ThemeToken::StatusWarning));
+    let visual_fg = to_color(theme.resolve_core(ThemeToken::ModeVisual));
+    let err_fg = to_color(theme.resolve_core(ThemeToken::StatusError));
 
     let height = inner.height as usize;
     let width = inner.width as usize;
@@ -1241,8 +1418,20 @@ fn render_virtual_list(
         }
 
         let mut spans: Vec<Span> = Vec::new();
-        let mark_str = if row.marked { "▌" } else { " " };
-        let mut mark_st = Style::default().fg(if row.marked { warn_fg } else { muted_fg });
+        let effective_mark = if row.mark_style != RowMarkStyle::None {
+            row.mark_style
+        } else if row.marked {
+            RowMarkStyle::Marked
+        } else {
+            RowMarkStyle::None
+        };
+        let (mark_str, mark_color) = match effective_mark {
+            RowMarkStyle::None => (" ", muted_fg),
+            RowMarkStyle::Marked => ("▌", warn_fg),
+            RowMarkStyle::VisualSelect => ("▌", visual_fg),
+            RowMarkStyle::VisualUnset => ("×", err_fg),
+        };
+        let mut mark_st = Style::default().fg(mark_color);
         if let Some(bgc) = row_bg {
             mark_st = mark_st.bg(bgc);
         }
@@ -1377,6 +1566,90 @@ fn push_row_element_clamped(
     }
 }
 
+fn wrap_editor_chars(chars: &[char], max_width: usize) -> Vec<(usize, usize)> {
+    if chars.is_empty() {
+        return vec![(0, 0)];
+    }
+    let limit = max_width.max(1);
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut width = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(usize::from(ch == '\t'));
+        if width > 0 && width + cw > limit {
+            segments.push((start, i));
+            start = i;
+            width = cw;
+        } else {
+            width += cw;
+        }
+    }
+    if start < chars.len() {
+        segments.push((start, chars.len()));
+    }
+    segments
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_editor_char_range(
+    spans: &mut Vec<Span<'static>>,
+    line_idx: usize,
+    chars: &[char],
+    start_col: usize,
+    end_col: usize,
+    ed: &EditorRenderData,
+    theme: &Theme,
+    fg: Color,
+    bg: Color,
+    sel_bg: Color,
+    accent: Color,
+) {
+    let line_highlights = ed.highlights.get(line_idx);
+    let mut run_text = String::new();
+    let mut run_style: Option<Style> = None;
+
+    for (col, &ch) in chars.iter().enumerate().take(end_col).skip(start_col) {
+        let mut ch_fg = fg;
+        if let Some(hls) = line_highlights {
+            for &(hs, he, tok) in hls {
+                if col >= hs && col < he {
+                    ch_fg = to_color(theme.resolve_core(tok));
+                    break;
+                }
+            }
+        }
+        let in_sel = is_in_selections(line_idx, col, &ed.selections);
+        let is_extra_cursor = ed.extra_cursors.contains(&(line_idx, col));
+        let ch_bg = if is_extra_cursor {
+            accent
+        } else if in_sel {
+            sel_bg
+        } else {
+            bg
+        };
+        let st = Style::default()
+            .fg(if is_extra_cursor {
+                to_color(theme.resolve_core(ThemeToken::FgOnAccent))
+            } else {
+                ch_fg
+            })
+            .bg(ch_bg);
+
+        if run_style == Some(st) {
+            run_text.push(ch);
+        } else {
+            if let Some(prev) = run_style.take() {
+                spans.push(Span::styled(std::mem::take(&mut run_text), prev));
+            }
+            run_text.push(ch);
+            run_style = Some(st);
+        }
+    }
+    if let Some(prev) = run_style {
+        spans.push(Span::styled(run_text, prev));
+    }
+}
+
 fn render_text_editor(
     frame: &mut Frame,
     area: Rect,
@@ -1395,6 +1668,7 @@ fn render_text_editor(
     }));
     let fg = to_color(theme.resolve_core(ThemeToken::FgPrimary));
     let muted = to_color(theme.resolve_core(ThemeToken::FgMuted));
+    let border_subtle = to_color(theme.resolve_core(ThemeToken::BorderSubtle));
     let sel_bg = to_color(theme.resolve_core(ThemeToken::BgSelection));
     let accent = to_color(theme.resolve_core(ThemeToken::AccentPrimary));
 
@@ -1412,6 +1686,136 @@ fn render_text_editor(
     let visible_rows = area.height as usize;
     let text_width = area.width.saturating_sub(gutter_w) as usize;
     let mut rendered = Vec::with_capacity(visible_rows);
+
+    if ed.soft_wrap && !ed.single_line && text_width > 0 {
+        // Gutter-preserving visual soft wrap for multi-line EditorView!
+        let digits = (gutter_w as usize).saturating_sub(3);
+        let (cl, cc) = ed.cursor;
+        let start_line = ed.scroll_row.min(ed.lines.len().saturating_sub(1));
+
+        struct VisualRow {
+            line_idx: usize,
+            seg_idx: usize,
+            seg_start: usize,
+            seg_end: usize,
+            is_last_seg: bool,
+        }
+
+        // Collect visual rows starting at `start_line` through at least `visible_rows` and the cursor line.
+        let mut vis_rows_buf: Vec<VisualRow> = Vec::with_capacity(visible_rows * 2);
+        let mut cursor_vis_row: Option<(usize, usize)> = None;
+        let max_line_scan = (start_line + visible_rows + 8)
+            .max(cl + 2)
+            .min(ed.lines.len());
+
+        for (line_idx, line_str) in ed
+            .lines
+            .iter()
+            .enumerate()
+            .take(max_line_scan)
+            .skip(start_line)
+        {
+            let chars: Vec<char> = line_str.chars().collect();
+            let segs = wrap_editor_chars(&chars, text_width);
+            let seg_count = segs.len();
+            for (seg_idx, (seg_start, seg_end)) in segs.into_iter().enumerate() {
+                let is_last_seg = seg_idx + 1 == seg_count;
+                let vrow_idx = vis_rows_buf.len();
+                if line_idx == cl
+                    && ((cc >= seg_start && cc < seg_end) || (is_last_seg && cc >= seg_start))
+                    && cursor_vis_row.is_none()
+                {
+                    let clamped_cc = cc.min(seg_end);
+                    let disp_col: usize = chars[seg_start..clamped_cc]
+                        .iter()
+                        .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0).max(usize::from(*c == '\t')))
+                        .sum();
+                    cursor_vis_row = Some((vrow_idx, disp_col));
+                }
+                vis_rows_buf.push(VisualRow {
+                    line_idx,
+                    seg_idx,
+                    seg_start,
+                    seg_end,
+                    is_last_seg,
+                });
+            }
+            if vis_rows_buf.len() >= visible_rows && line_idx >= cl {
+                break;
+            }
+        }
+
+        let vis_scroll = match cursor_vis_row {
+            Some((cv, _)) if cv >= visible_rows => cv + 1 - visible_rows,
+            _ => 0,
+        };
+
+        let mut cursor_screen_pos: Option<(u16, u16)> = None;
+        for screen_row in 0..visible_rows {
+            let vidx = vis_scroll + screen_row;
+            let Some(vrow) = vis_rows_buf.get(vidx) else {
+                rendered.push(Line::from(Span::styled(
+                    "~",
+                    Style::default().fg(muted).bg(bg),
+                )));
+                continue;
+            };
+            let mut spans = Vec::new();
+            if ed.show_line_numbers {
+                if vrow.seg_idx == 0 {
+                    let is_cur_line = vrow.line_idx == cl;
+                    spans.push(Span::styled(
+                        format!("{:>width$} ", vrow.line_idx + 1, width = digits),
+                        Style::default()
+                            .fg(if is_cur_line { accent } else { muted })
+                            .bg(bg),
+                    ));
+                    spans.push(Span::styled("│ ", Style::default().fg(border_subtle).bg(bg)));
+                } else {
+                    spans.push(Span::styled(
+                        format!("{:>width$} ", "", width = digits),
+                        Style::default().fg(muted).bg(bg),
+                    ));
+                    spans.push(Span::styled("┆ ", Style::default().fg(border_subtle).bg(bg)));
+                }
+            }
+            let chars: Vec<char> = ed.lines[vrow.line_idx].chars().collect();
+            push_editor_char_range(
+                &mut spans,
+                vrow.line_idx,
+                &chars,
+                vrow.seg_start,
+                vrow.seg_end,
+                ed,
+                theme,
+                fg,
+                bg,
+                sel_bg,
+                accent,
+            );
+            let _ = vrow.is_last_seg;
+            rendered.push(Line::from(spans));
+
+            if let Some((cv, disp_col)) = cursor_vis_row
+                && cv == vidx
+            {
+                let screen_y = area.y + screen_row as u16;
+                let screen_x = area.x + gutter_w + disp_col.min(text_width.saturating_sub(1)) as u16;
+                if screen_x < area.x + area.width && screen_y < area.y + area.height {
+                    cursor_screen_pos = Some((screen_x, screen_y));
+                }
+            }
+        }
+
+        frame.render_widget(Paragraph::new(rendered), area);
+        if ed.focused
+            && let Some((sx, sy)) = cursor_screen_pos
+        {
+            frame.set_cursor_position(Position::new(sx, sy));
+            meta.cursor_shape = Some(ed.cursor_shape);
+        }
+        return;
+    }
 
     for screen_row in 0..visible_rows {
         let line_idx = ed.scroll_row + screen_row;
@@ -1466,53 +1870,11 @@ fn render_text_editor(
         }
 
         let chars: Vec<char> = line_text.chars().collect();
-        let line_highlights = ed.highlights.get(line_idx);
-
         let start_col = ed.scroll_col;
         let end_col = (start_col + text_width).min(chars.len());
-        let mut run_text = String::new();
-        let mut run_style: Option<Style> = None;
-
-        for (col, &ch) in chars.iter().enumerate().take(end_col).skip(start_col) {
-            let mut ch_fg = fg;
-            if let Some(hls) = line_highlights {
-                for &(hs, he, tok) in hls {
-                    if col >= hs && col < he {
-                        ch_fg = to_color(theme.resolve_core(tok));
-                        break;
-                    }
-                }
-            }
-            let in_sel = is_in_selections(line_idx, col, &ed.selections);
-            let is_extra_cursor = ed.extra_cursors.contains(&(line_idx, col));
-            let ch_bg = if is_extra_cursor {
-                accent
-            } else if in_sel {
-                sel_bg
-            } else {
-                bg
-            };
-            let st = Style::default()
-                .fg(if is_extra_cursor {
-                    to_color(theme.resolve_core(ThemeToken::FgOnAccent))
-                } else {
-                    ch_fg
-                })
-                .bg(ch_bg);
-
-            if run_style == Some(st) {
-                run_text.push(ch);
-            } else {
-                if let Some(prev) = run_style.take() {
-                    spans.push(Span::styled(std::mem::take(&mut run_text), prev));
-                }
-                run_text.push(ch);
-                run_style = Some(st);
-            }
-        }
-        if let Some(prev) = run_style {
-            spans.push(Span::styled(run_text, prev));
-        }
+        push_editor_char_range(
+            &mut spans, line_idx, &chars, start_col, end_col, ed, theme, fg, bg, sel_bg, accent,
+        );
 
         rendered.push(Line::from(spans));
     }
@@ -1523,7 +1885,18 @@ fn render_text_editor(
         let (cl, cc) = ed.cursor;
         if cl >= ed.scroll_row && cl < ed.scroll_row + visible_rows && cc >= ed.scroll_col {
             let screen_y = area.y + (cl - ed.scroll_row) as u16;
-            let screen_x = area.x + gutter_w + (cc - ed.scroll_col) as u16;
+            let disp_col: usize = ed
+                .lines
+                .get(cl)
+                .map(|line| {
+                    line.chars()
+                        .skip(ed.scroll_col)
+                        .take(cc.saturating_sub(ed.scroll_col))
+                        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0).max(usize::from(c == '\t')))
+                        .sum()
+                })
+                .unwrap_or(cc.saturating_sub(ed.scroll_col));
+            let screen_x = area.x + gutter_w + disp_col as u16;
             if screen_x < area.x + area.width && screen_y < area.y + area.height {
                 frame.set_cursor_position(Position::new(screen_x, screen_y));
                 meta.cursor_shape = Some(ed.cursor_shape);

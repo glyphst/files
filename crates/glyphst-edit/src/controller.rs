@@ -10,6 +10,7 @@ pub struct TextEditorState {
     pub scroll_row: usize,
     pub scroll_col: usize,
     pub show_line_numbers: bool,
+    pub soft_wrap: bool,
     pub prompt: Option<String>,
     pub placeholder: Option<String>,
 }
@@ -23,6 +24,7 @@ impl TextEditorState {
             scroll_row: 0,
             scroll_col: 0,
             show_line_numbers: false,
+            soft_wrap: false,
             prompt: None,
             placeholder: None,
         }
@@ -36,6 +38,7 @@ impl TextEditorState {
             scroll_row: 0,
             scroll_col: 0,
             show_line_numbers: true,
+            soft_wrap: true,
             prompt: None,
             placeholder: None,
         }
@@ -106,6 +109,7 @@ impl TextEditorState {
             mode_token: self.scheme.mode_token(),
             single_line: self.doc.constraint() == EditConstraint::SingleLine,
             show_line_numbers: self.show_line_numbers,
+            soft_wrap: self.soft_wrap && self.doc.constraint() != EditConstraint::SingleLine,
             prompt: self.prompt.clone(),
             placeholder: self.placeholder.clone(),
             focused,

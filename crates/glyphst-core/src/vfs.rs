@@ -1,11 +1,13 @@
 use async_trait::async_trait;
 use glyphst_sdk::{
-    Badge, EntryKind, MetadataFetcher, ThemeToken, Uri, VfsEntry, VfsError, VfsProvider,
+    Badge, EntryKind, MetadataFetcher, ThemeToken, Uri, VfsClient, VfsEntry, VfsError, VfsProvider,
+    VirtualSaveHandler, VirtualSaveOutcome,
 };
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
+use tokio::io::AsyncReadExt;
 
 /// Routes `Uri` calls by scheme to registered `VfsProvider`s and runs async `MetadataFetcher`s.
 #[derive(Default)]
@@ -41,6 +43,53 @@ impl VfsRouter {
             .filter(|f| f.target_schemes().contains(&scheme))
             .cloned()
             .collect()
+    }
+}
+
+#[async_trait]
+impl VfsClient for VfsRouter {
+    async fn list(&self, uri: &Uri) -> Result<Vec<VfsEntry>, VfsError> {
+        self.provider_for(uri)?.list(uri).await
+    }
+
+    async fn read(&self, uri: &Uri) -> Result<Vec<u8>, VfsError> {
+        self.provider_for(uri)?.read(uri).await
+    }
+
+    async fn read_head(&self, uri: &Uri, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+        self.provider_for(uri)?.read_head(uri, max_bytes).await
+    }
+
+    async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError> {
+        self.provider_for(uri)?.stat(uri).await
+    }
+
+    async fn write(&self, uri: &Uri, data: &[u8]) -> Result<(), VfsError> {
+        self.provider_for(uri)?.write(uri, data).await
+    }
+
+    async fn create_file(&self, uri: &Uri) -> Result<(), VfsError> {
+        self.provider_for(uri)?.create_file(uri).await
+    }
+
+    async fn create_dir(&self, uri: &Uri) -> Result<(), VfsError> {
+        self.provider_for(uri)?.create_dir(uri).await
+    }
+
+    async fn remove(&self, uri: &Uri) -> Result<(), VfsError> {
+        self.provider_for(uri)?.remove(uri).await
+    }
+
+    async fn trash(&self, uri: &Uri) -> Result<(), VfsError> {
+        self.provider_for(uri)?.trash(uri).await
+    }
+
+    async fn rename(&self, from: &Uri, to: &Uri) -> Result<(), VfsError> {
+        self.provider_for(from)?.rename(from, to).await
+    }
+
+    async fn copy(&self, from: &Uri, to: &Uri) -> Result<(), VfsError> {
+        self.provider_for(from)?.copy(from, to).await
     }
 }
 
@@ -123,6 +172,16 @@ impl VfsProvider for LocalFsProvider {
         Ok(tokio::fs::read(&path).await?)
     }
 
+    async fn read_head(&self, uri: &Uri, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+        let path = uri
+            .as_file_path()
+            .ok_or_else(|| VfsError::UnsupportedScheme(uri.scheme().to_string()))?;
+        let file = tokio::fs::File::open(&path).await?;
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        file.take(max_bytes as u64).read_to_end(&mut buf).await?;
+        Ok(buf)
+    }
+
     async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError> {
         let path = uri
             .as_file_path()
@@ -177,6 +236,17 @@ impl VfsProvider for LocalFsProvider {
         } else {
             tokio::fs::remove_file(&path).await?;
         }
+        Ok(())
+    }
+
+    async fn trash(&self, uri: &Uri) -> Result<(), VfsError> {
+        let path = uri
+            .as_file_path()
+            .ok_or_else(|| VfsError::UnsupportedScheme(uri.scheme().to_string()))?;
+        tokio::task::spawn_blocking(move || trash::delete(&path))
+            .await
+            .map_err(|e| VfsError::Other(format!("trash task failed: {e}")))?
+            .map_err(|e| VfsError::Other(format!("trash failed: {e}")))?;
         Ok(())
     }
 
@@ -239,10 +309,17 @@ pub struct AppIntrospection {
     pub conflicts: String,
 }
 
-/// In-memory scratch VFS (`scratch:///...`) for compiler errors, logs, and transient buffers.
+struct ScratchEntry {
+    bytes: Vec<u8>,
+    writable: bool,
+    on_save: Option<VirtualSaveHandler>,
+}
+
+/// In-memory scratch VFS (`scratch:///...`) for compiler errors, logs, and editable virtual buffers
+/// (e.g., batch rename, git commit/rebase, custom plugin workflows).
 #[derive(Clone, Default)]
 pub struct ScratchFsProvider {
-    files: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    files: Arc<RwLock<HashMap<String, ScratchEntry>>>,
 }
 
 impl ScratchFsProvider {
@@ -251,9 +328,70 @@ impl ScratchFsProvider {
     }
 
     pub fn put(&self, name: &str, content: impl Into<Vec<u8>>) -> Uri {
+        self.put_virtual(name, content, false, None)
+    }
+
+    pub fn put_virtual(
+        &self,
+        name: &str,
+        content: impl Into<Vec<u8>>,
+        writable: bool,
+        on_save: Option<VirtualSaveHandler>,
+    ) -> Uri {
         let key = name.trim_start_matches('/').to_string();
-        self.files.write().unwrap().insert(key.clone(), content.into());
+        self.files.write().unwrap().insert(
+            key.clone(),
+            ScratchEntry {
+                bytes: content.into(),
+                writable,
+                on_save,
+            },
+        );
         Uri::new("scratch", "", format!("/{key}"))
+    }
+
+    pub fn remove_entry(&self, uri: &Uri) {
+        if uri.scheme() != "scratch" {
+            return;
+        }
+        let key = uri.path().trim_start_matches('/');
+        self.files.write().unwrap().remove(key);
+    }
+
+    /// Write to a `scratch:///` entry, executing its registered `on_save` commit handler (if any)
+    /// BEFORE updating the stored snapshot so validation failures keep the buffer dirty & open.
+    pub async fn write_with_handler(
+        &self,
+        uri: &Uri,
+        data: &[u8],
+        vfs: Arc<dyn VfsClient>,
+    ) -> Result<Option<VirtualSaveOutcome>, VfsError> {
+        let key = uri.path().trim_start_matches('/').to_string();
+        let (writable, handler) = {
+            let guard = self.files.read().unwrap();
+            let entry = guard
+                .get(&key)
+                .ok_or_else(|| VfsError::NotFound(uri.to_string()))?;
+            (entry.writable, entry.on_save.clone())
+        };
+        if !writable {
+            return Err(VfsError::PermissionDenied(format!(
+                "scratch buffer is read-only: {uri}"
+            )));
+        }
+
+        let outcome = if let Some(cb) = handler {
+            let text = String::from_utf8_lossy(data).to_string();
+            let res = cb(text, vfs).await.map_err(VfsError::Other)?;
+            Some(res)
+        } else {
+            None
+        };
+
+        if let Some(entry) = self.files.write().unwrap().get_mut(&key) {
+            entry.bytes = data.to_vec();
+        }
+        Ok(outcome)
     }
 }
 
@@ -270,16 +408,16 @@ impl VfsProvider for ScratchFsProvider {
         let guard = self.files.read().unwrap();
         let mut entries: Vec<VfsEntry> = guard
             .iter()
-            .map(|(name, bytes)| VfsEntry {
+            .map(|(name, entry)| VfsEntry {
                 uri: Uri::new("scratch", "", format!("/{name}")),
                 name: name.clone(),
                 kind: EntryKind::File,
-                size: Some(bytes.len() as u64),
+                size: Some(entry.bytes.len() as u64),
                 modified_secs: None,
                 badges: vec![Badge::new("scratch", ThemeToken::StatusWarning)],
                 columns: Vec::new(),
                 is_hidden: false,
-                readonly: true,
+                readonly: !entry.writable,
             })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -292,22 +430,44 @@ impl VfsProvider for ScratchFsProvider {
             .read()
             .unwrap()
             .get(key)
-            .cloned()
+            .map(|e| e.bytes.clone())
             .ok_or_else(|| VfsError::NotFound(uri.to_string()))
     }
 
+    async fn write(&self, uri: &Uri, data: &[u8]) -> Result<(), VfsError> {
+        let key = uri.path().trim_start_matches('/');
+        let mut guard = self.files.write().unwrap();
+        let entry = guard
+            .get_mut(key)
+            .ok_or_else(|| VfsError::NotFound(uri.to_string()))?;
+        if !entry.writable {
+            return Err(VfsError::PermissionDenied(format!(
+                "scratch buffer is read-only: {uri}"
+            )));
+        }
+        entry.bytes = data.to_vec();
+        Ok(())
+    }
+
     async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError> {
-        let bytes = self.read(uri).await?;
+        let key = uri.path().trim_start_matches('/');
+        let (len, readonly) = {
+            let guard = self.files.read().unwrap();
+            let entry = guard
+                .get(key)
+                .ok_or_else(|| VfsError::NotFound(uri.to_string()))?;
+            (entry.bytes.len() as u64, !entry.writable)
+        };
         Ok(VfsEntry {
             uri: uri.clone(),
             name: uri.file_name().unwrap_or("scratch").to_string(),
             kind: EntryKind::File,
-            size: Some(bytes.len() as u64),
+            size: Some(len),
             modified_secs: None,
             badges: vec![Badge::new("scratch", ThemeToken::StatusWarning)],
             columns: Vec::new(),
             is_hidden: false,
-            readonly: true,
+            readonly,
         })
     }
 }

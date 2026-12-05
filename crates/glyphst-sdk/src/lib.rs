@@ -24,16 +24,17 @@ pub use menu::{ContextMenuContributor, ContextMenuItem, ContextMenuSpec, MenuCon
 pub use plugin::{
     ActionResult, AppEvent, AppPlugin, BufferId, EditRouteOutcome, EditTarget, GlobalPluginHook,
     OpenTarget, PaneId, PluginGroup, PluginRegistrar, PluginView, RenderCtx, TabId, TaskRequest,
-    ViewCommand, ViewCtx, ViewFactory, ViewMessage, WindowId,
+    VfsTaskFn, VfsTaskFuture, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
+    VirtualSaveFuture, VirtualSaveHandler, VirtualSaveOutcome, WindowId,
 };
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{
     col, row, Axis, ContainerBuilder, CursorShape, DockOverlay, EditorRenderData, ExpandHint,
-    FocusId, GridCell, LayoutSize, ListRow, ModelineStyle, RowElement, ShellChromeConfig,
-    StyledSpan, TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
+    FocusId, GridCell, LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle,
+    ShellChromeConfig, StyledSpan, TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
 };
 pub use uri::Uri;
 pub use vfs::{
-    Badge, ClipboardOp, EntryKind, FileClipboardState, MetadataFetcher, VfsEntry, VfsError,
-    VfsProvider,
+    Badge, ClipboardOp, EntryKind, FileClipboardState, MetadataFetcher, VfsClient, VfsEntry,
+    VfsError, VfsProvider,
 };

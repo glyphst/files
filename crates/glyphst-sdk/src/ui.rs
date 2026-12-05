@@ -137,12 +137,26 @@ pub enum RowElement {
     },
 }
 
+/// Semantic row-marking state for `VirtualList` (supports committed marks & live visual selection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowMarkStyle {
+    #[default]
+    None,
+    /// Committed selection mark (`Tab`, `Ctrl-a`, committed visual range).
+    Marked,
+    /// Live visual-select preview range (`v`).
+    VisualSelect,
+    /// Live visual-unset preview range (`V`).
+    VisualUnset,
+}
+
 #[derive(Debug, Clone)]
 pub struct ListRow {
     pub id: String,
     pub elements: Vec<RowElement>,
     pub selected: bool,
     pub marked: bool,
+    pub mark_style: RowMarkStyle,
 }
 
 impl ListRow {
@@ -157,7 +171,18 @@ impl ListRow {
             elements,
             selected,
             marked,
+            mark_style: if marked {
+                RowMarkStyle::Marked
+            } else {
+                RowMarkStyle::None
+            },
         }
+    }
+
+    pub fn with_mark_style(mut self, style: RowMarkStyle) -> Self {
+        self.mark_style = style;
+        self.marked = style != RowMarkStyle::None;
+        self
     }
 }
 
@@ -194,6 +219,7 @@ pub struct EditorRenderData {
     pub mode_token: ThemeToken,
     pub single_line: bool,
     pub show_line_numbers: bool,
+    pub soft_wrap: bool,
     pub prompt: Option<String>,
     pub placeholder: Option<String>,
     pub focused: bool,
@@ -275,6 +301,17 @@ pub enum UiNode {
     Grid {
         columns: usize,
         cells: Vec<GridCell>,
+        bg: Option<TokenRef>,
+        border: Option<TokenRef>,
+        title: Option<String>,
+    },
+    /// Frontend-agnostic image preview node (TUI renders Kitty/Sixel/iTerm2/Halfblocks; GUI renders native texture).
+    Image {
+        uri: Uri,
+        caption: Option<String>,
+        fallback: Vec<Vec<StyledSpan>>,
+        /// Optional nearby image URIs the frontend may proactively preload in the background.
+        preload: Vec<Uri>,
         bg: Option<TokenRef>,
         border: Option<TokenRef>,
         title: Option<String>,

@@ -446,4 +446,204 @@ mod tests {
         assert!(config_init::scaffold_user_config(&tmp, Some(&ws), false).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn e2e_view_quit_visual_bulk_rename_context_menu_copy_path_and_image_preview() {
+        use glyphst_ui_tui::{render_workspace_with_images, ImageManager};
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_files_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(".secret"), "hidden\n").unwrap();
+        std::fs::write(tmp.join("alpha.txt"), "content-alpha\n").unwrap();
+        std::fs::write(tmp.join("beta.txt"), "content-beta\n").unwrap();
+        std::fs::write(
+            tmp.join("icon.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#a6e3a1"/></svg>"##,
+        )
+        .unwrap();
+
+        let mut app = build_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        // 1. `.` opens Context Menu (replacing `m`), `Esc` closes it
+        app.handle_key(KeyStroke::char('.'));
+        assert!(app.render_snapshot(110, 30).overlay.is_some());
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+        assert!(app.render_snapshot(110, 30).overlay.is_none());
+
+        // 2. `z h` toggles hidden files (showing `.secret`), `ctrl-h` hides it back
+        let t = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('h'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert!(app
+            .render_snapshot(110, 30)
+            .status_bar
+            .status_right
+            .as_deref()
+            .unwrap_or("")
+            .contains("1/4"));
+        let t = app.handle_key(KeyStroke::parse("ctrl-h").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert!(app
+            .render_snapshot(110, 30)
+            .status_bar
+            .status_right
+            .as_deref()
+            .unwrap_or("")
+            .contains("1/3"));
+
+        // 3. Copy path chords (`c c`, `c f`, `c n`, `c d`) on `alpha.txt`
+        app.handle_key(KeyStroke::char('c'));
+        app.handle_key(KeyStroke::char('c'));
+        assert_eq!(
+            app.last_system_clipboard(),
+            Some(tmp.join("alpha.txt").to_string_lossy().as_ref())
+        );
+        app.handle_key(KeyStroke::char('c'));
+        app.handle_key(KeyStroke::char('f'));
+        assert_eq!(app.last_system_clipboard(), Some("alpha.txt"));
+        app.handle_key(KeyStroke::char('c'));
+        app.handle_key(KeyStroke::char('n'));
+        assert_eq!(app.last_system_clipboard(), Some("alpha"));
+        app.handle_key(KeyStroke::char('c'));
+        app.handle_key(KeyStroke::char('d'));
+        assert_eq!(
+            app.last_system_clipboard(),
+            Some(tmp.to_string_lossy().as_ref())
+        );
+
+        // 4. Yank + Paste (`y` then `p`) clears shared clipboard immediately (copy mark bug fix!)
+        let y_tasks = app.handle_key(KeyStroke::char('y'));
+        app.spawn_tasks(y_tasks, &tx);
+        assert_eq!(app.clipboard().len(), 1);
+        let p_tasks = app.handle_key(KeyStroke::char('p'));
+        app.spawn_tasks(p_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert!(app.clipboard().is_empty());
+        // Remove the copy so dir returns cleanly to 3 files
+        let _ = std::fs::remove_file(tmp.join("alpha.txt.copy"));
+        let r_tasks = app.handle_key(KeyStroke::char('R'));
+        app.spawn_tasks(r_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        // 5. Open `alpha.txt` in `EditorView` (`e`) -> `Ctrl-q` quits cleanly back to `FilesView`!
+        let e_tasks = app.handle_key(KeyStroke::char('e'));
+        app.spawn_tasks(e_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        // Dirty guard: typing a char prevents `Ctrl-q` from losing edits
+        app.handle_key(KeyStroke::char('X'));
+        app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        // `Alt-Q` (`view.force_quit`) forces dismissal back to `FilesView`!
+        app.handle_key(KeyStroke::parse("alt-Q").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        // 6. Open `alpha.txt` in a horizontal split (`o` -> PagerView) -> `q` (`view.quit`) closes split!
+        let o_tasks = app.handle_key(KeyStroke::char('o'));
+        app.spawn_tasks(o_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        // 7. Visual Select `alpha.txt` + `beta.txt` (`v`, `j`), press `r` -> opens `EditorView` batch rename!
+        app.handle_key(KeyStroke::char('v'));
+        assert_eq!(app.render_snapshot(110, 30).status_bar.mode_label, "VISUAL");
+        let j_tasks = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(j_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+
+        let br_tasks = app.handle_key(KeyStroke::char('r'));
+        app.spawn_tasks(br_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        assert!(app
+            .workspace()
+            .unwrap()
+            .active_view()
+            .unwrap()
+            .uri()
+            .to_string()
+            .starts_with("scratch:///bulk-rename-"));
+
+        // Replace editor content to perform a cyclic swap (`alpha.txt` <-> `beta.txt`)!
+        app.handle_key(KeyStroke::parse("ctrl-a").unwrap());
+        for ch in "beta.txt\nalpha.txt".chars() {
+            if ch == '\n' {
+                app.handle_key(KeyStroke::parse("enter").unwrap());
+            } else {
+                app.handle_key(KeyStroke::char(ch));
+            }
+        }
+        let save_tasks = app.handle_key(KeyStroke::parse("ctrl-s").unwrap());
+        app.spawn_tasks(save_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        // Ephemeral batch-rename buffer auto-closed back to `FilesView` and files were swapped on disk!
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("alpha.txt")).unwrap(),
+            "content-beta\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("beta.txt")).unwrap(),
+            "content-alpha\n"
+        );
+
+        // 8. Hover `icon.svg` -> renders `UiNode::Image` via `ImageManager` on Ratatui `TestBackend`!
+        let down_svg = app.handle_key(KeyStroke::char('G'));
+        app.spawn_tasks(down_svg, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+
+        let snap_svg = app.render_snapshot(110, 30);
+        let mut mgr = ImageManager::halfblocks_for_test();
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_workspace_with_images(f, &snap_svg, Some(&mut mgr));
+            })
+            .unwrap();
+        let svg_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(svg_buf.contains("24×24 · SVG"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

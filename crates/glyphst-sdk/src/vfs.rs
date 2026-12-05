@@ -98,6 +98,14 @@ pub trait VfsProvider: Send + Sync {
 
     async fn list(&self, uri: &Uri) -> Result<Vec<VfsEntry>, VfsError>;
     async fn read(&self, uri: &Uri) -> Result<Vec<u8>, VfsError>;
+
+    /// Read at most `max_bytes` from the start of a file (bounded read for previews).
+    async fn read_head(&self, uri: &Uri, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+        let mut bytes = self.read(uri).await?;
+        bytes.truncate(max_bytes);
+        Ok(bytes)
+    }
+
     async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError>;
 
     async fn write(&self, uri: &Uri, _data: &[u8]) -> Result<(), VfsError> {
@@ -116,6 +124,11 @@ pub trait VfsProvider: Send + Sync {
         Err(VfsError::Unsupported(format!("remove not supported for {uri}")))
     }
 
+    /// Move item to the OS trash / recycle bin where supported.
+    async fn trash(&self, uri: &Uri) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported(format!("trash not supported for {uri}")))
+    }
+
     async fn rename(&self, from: &Uri, _to: &Uri) -> Result<(), VfsError> {
         Err(VfsError::Unsupported(format!("rename not supported for {from}")))
     }
@@ -123,6 +136,23 @@ pub trait VfsProvider: Send + Sync {
     async fn copy(&self, from: &Uri, _to: &Uri) -> Result<(), VfsError> {
         Err(VfsError::Unsupported(format!("copy not supported for {from}")))
     }
+}
+
+/// Async multi-scheme VFS facade exposed to plugin previewers & virtual-buffer commit hooks
+/// so plugins can perform non-blocking VFS operations without depending on `glyphst-core`.
+#[async_trait]
+pub trait VfsClient: Send + Sync {
+    async fn list(&self, uri: &Uri) -> Result<Vec<VfsEntry>, VfsError>;
+    async fn read(&self, uri: &Uri) -> Result<Vec<u8>, VfsError>;
+    async fn read_head(&self, uri: &Uri, max_bytes: usize) -> Result<Vec<u8>, VfsError>;
+    async fn stat(&self, uri: &Uri) -> Result<VfsEntry, VfsError>;
+    async fn write(&self, uri: &Uri, data: &[u8]) -> Result<(), VfsError>;
+    async fn create_file(&self, uri: &Uri) -> Result<(), VfsError>;
+    async fn create_dir(&self, uri: &Uri) -> Result<(), VfsError>;
+    async fn remove(&self, uri: &Uri) -> Result<(), VfsError>;
+    async fn trash(&self, uri: &Uri) -> Result<(), VfsError>;
+    async fn rename(&self, from: &Uri, to: &Uri) -> Result<(), VfsError>;
+    async fn copy(&self, from: &Uri, to: &Uri) -> Result<(), VfsError>;
 }
 
 /// Yazi-style async background decorator: plugins subscribe to target URI schemes

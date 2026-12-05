@@ -12,6 +12,7 @@ use crossterm::terminal::{
 use glyphst_sdk::{CursorShape, TerminalCaps};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Frame, Terminal};
+use ratatui_image::picker::Picker;
 use std::io::{self, Stdout, Write};
 
 /// Detect modern terminal emulator capabilities (Kitty, Ghostty, WezTerm, Rio, Foot, Alacritty, etc.).
@@ -66,6 +67,7 @@ pub fn detect_terminal_caps(kitty_keyboard: bool) -> TerminalCaps {
 pub struct TuiTerminal {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
     pub caps: TerminalCaps,
+    pub picker: Picker,
 }
 
 impl TuiTerminal {
@@ -85,10 +87,17 @@ impl TuiTerminal {
             );
         }
 
+        // Query terminal image graphics protocol & font cell size BEFORE spawning the input thread!
+        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+
         let caps = detect_terminal_caps(kitty_keyboard);
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal, caps })
+        Ok(Self {
+            terminal,
+            caps,
+            picker,
+        })
     }
 
     /// Render a frame wrapped in DEC Mode 2026 synchronized update sequences on supporting terminals.

@@ -1,19 +1,55 @@
+pub mod bulk_rename;
+pub mod preview;
+
+pub use bulk_rename::{open_bulk_rename, plan_bulk_renames, RenameStep};
+pub use preview::{
+    is_supported_image_ext, FilePreviewer, ImagePreviewer, PreviewRequestCtx, TextPreviewer,
+};
+
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
     AppPlugin, Axis, Badge, ClipboardOp, ContextMenuItem, ContextMenuSpec, EditTarget,
     EditorRenderData, FileClipboardState, FocusId, KeyContext, ListRow, MenuContext, OpenTarget,
-    PluginRegistrar, PluginView, RenderCtx, RowElement, StyledSpan, TerminalCaps, ThemeToken,
-    UiNode, Uri, VfsEntry, ViewCtx, ViewFactory, ViewMessage, WindowBorderStyle,
+    PluginRegistrar, PluginView, RenderCtx, RowElement, RowMarkStyle, StyledSpan, TerminalCaps,
+    ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory, ViewMessage, WindowBorderStyle,
 };
-use serde_json::json;
+use preview::{apply_preview_scroll_and_border, builtin_previewers, style_preview_line, PreviewReadyMsg};
+use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const ACTION_TOGGLE_HIDDEN: &str = "files.toggle_hidden";
 pub const ACTION_CYCLE_SORT: &str = "files.cycle_sort";
+pub const ACTION_VISUAL_SELECT: &str = "files.visual_select";
+pub const ACTION_VISUAL_UNSET: &str = "files.visual_unset";
+pub const ACTION_BULK_RENAME: &str = "files.bulk_rename";
+pub const ACTION_PREVIEW_DOWN: &str = "files.preview_down";
+pub const ACTION_PREVIEW_UP: &str = "files.preview_up";
+pub const ACTION_COPY_PATH: &str = "files.copy_path";
+pub const ACTION_COPY_DIR: &str = "files.copy_dir";
+pub const ACTION_COPY_FILENAME: &str = "files.copy_filename";
+pub const ACTION_COPY_STEM: &str = "files.copy_stem";
+pub const ACTION_UNYANK: &str = "files.unyank";
+
+/// Context passed to user-registered `FilesPlugin::on_action(...)` middleware handlers.
+/// Gives Pure-Rust user config full access to current dir, hovered entry, and ordered selections.
+pub struct FilesActionCtx<'a> {
+    pub current_dir: &'a Uri,
+    pub hovered: Option<&'a VfsEntry>,
+    /// Marked/selected URIs in deterministic visible list order.
+    pub selected: &'a [Uri],
+    pub visible: &'a [VfsEntry],
+    pub ctx: &'a mut ViewCtx,
+}
+
+/// Pluggable action middleware handler for `FilesPlugin`.
+/// Return `ActionResult::Handled` to override default behavior, or `ActionResult::Ignored` to fall through.
+pub type FilesActionHandler =
+    Arc<dyn Fn(&ActionInvocation, &mut FilesActionCtx<'_>) -> ActionResult + Send + Sync>;
 
 /// Environment & directory context passed to Files' conditional rules, sorters, and row formatters.
 #[derive(Debug, Clone)]
@@ -179,10 +215,7 @@ pub mod formatters {
     ) -> Vec<RowElement> {
         let mut elems = default_row(ctx, entry, badges);
         if let Some(ext) = entry.uri.extension()
-            && matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
-            )
+            && is_supported_image_ext(ext)
         {
             elems.insert(
                 0,
@@ -253,10 +286,13 @@ pub struct FilesConfig {
     pub sort_by: SortBy,
     pub dirs_first: bool,
     pub default_open_target: OpenTarget,
+    pub bulk_rename_target: OpenTarget,
     pub row_formatter: RowFormatter,
     pub custom_sorter: Option<CustomSorter>,
     rules: Vec<FilesRule>,
     menu_contributors: Vec<FilesMenuContributor>,
+    previewers: Vec<Arc<dyn FilePreviewer>>,
+    action_handlers: Vec<(Option<String>, FilesActionHandler)>,
 }
 
 impl Default for FilesConfig {
@@ -266,10 +302,13 @@ impl Default for FilesConfig {
             sort_by: SortBy::NameAsc,
             dirs_first: true,
             default_open_target: OpenTarget::SameWindow,
+            bulk_rename_target: OpenTarget::SameWindow,
             row_formatter: Arc::new(formatters::default_row),
             custom_sorter: None,
             rules: Vec::new(),
             menu_contributors: Vec::new(),
+            previewers: builtin_previewers(),
+            action_handlers: Vec::new(),
         }
     }
 }
@@ -343,6 +382,42 @@ impl FilesPlugin {
         self
     }
 
+    /// Choose where batch rename opens its editable virtual buffer (defaults to `SameWindow`).
+    pub fn bulk_rename_target(mut self, target: OpenTarget) -> Self {
+        self.config.bulk_rename_target = target;
+        self
+    }
+
+    /// Register a custom async `FilePreviewer` (higher `supports()` score beats built-ins).
+    pub fn add_previewer(mut self, previewer: impl FilePreviewer + 'static) -> Self {
+        self.config.previewers.push(Arc::new(previewer));
+        self
+    }
+
+    /// Register a custom Pure-Rust middleware handler for a specific action ID (e.g., `universal::ITEM_RENAME`).
+    /// Return `ActionResult::Ignored` to fall through to default `FilesView` behavior.
+    pub fn on_action(
+        mut self,
+        action_id: impl Into<String>,
+        handler: impl Fn(&ActionInvocation, &mut FilesActionCtx<'_>) -> ActionResult + Send + Sync + 'static,
+    ) -> Self {
+        self.config
+            .action_handlers
+            .push((Some(action_id.into()), Arc::new(handler)));
+        self
+    }
+
+    /// Register a catch-all Pure-Rust middleware handler invoked for every action dispatched to `FilesView`.
+    pub fn on_any_action(
+        mut self,
+        handler: impl Fn(&ActionInvocation, &mut FilesActionCtx<'_>) -> ActionResult + Send + Sync + 'static,
+    ) -> Self {
+        self.config
+            .action_handlers
+            .push((None, Arc::new(handler)));
+        self
+    }
+
     pub fn row_formatter(
         mut self,
         f: impl Fn(&FilesDirContext, &VfsEntry, &[Badge]) -> Vec<RowElement> + Send + Sync + 'static,
@@ -392,25 +467,76 @@ impl AppPlugin for FilesPlugin {
         reg.register_view_factory(Arc::new(FilesViewFactory {
             config: Arc::new(self.config.clone()),
         }));
-        reg.register_action(ActionMeta {
-            id: ActionId::new(ACTION_TOGGLE_HIDDEN),
-            description: "Toggle hidden files in Files browser".into(),
-            category: "files".into(),
-        });
-        reg.register_action(ActionMeta {
-            id: ActionId::new(ACTION_CYCLE_SORT),
-            description: "Cycle Files directory sort order (name/mtime/size/ext)".into(),
-            category: "files".into(),
-        });
+        let actions = [
+            (ACTION_TOGGLE_HIDDEN, "Toggle hidden files in Files browser", "files"),
+            (ACTION_CYCLE_SORT, "Cycle Files directory sort order (name/mtime/size/ext)", "files"),
+            (ACTION_VISUAL_SELECT, "Enter or confirm Visual Select range mode", "select"),
+            (ACTION_VISUAL_UNSET, "Enter or confirm Visual Unset range mode", "select"),
+            (ACTION_BULK_RENAME, "Batch rename selected/hovered items in EditorView", "files"),
+            (ACTION_PREVIEW_DOWN, "Scroll Files preview pane down", "files"),
+            (ACTION_PREVIEW_UP, "Scroll Files preview pane up", "files"),
+            (ACTION_COPY_PATH, "Copy full path(s) to system clipboard", "files"),
+            (ACTION_COPY_DIR, "Copy current directory path to system clipboard", "files"),
+            (ACTION_COPY_FILENAME, "Copy filename(s) to system clipboard", "files"),
+            (ACTION_COPY_STEM, "Copy filename stem(s) without extension to system clipboard", "files"),
+            (ACTION_UNYANK, "Clear shared file clipboard yank/cut marks", "files"),
+        ];
+        for (id, desc, cat) in actions {
+            reg.register_action(ActionMeta {
+                id: ActionId::new(id),
+                description: desc.into(),
+                category: cat.into(),
+            });
+        }
         reg.register_keybindings(
             "files",
             Box::new(|km| {
-                km.bind("view == 'files' && mode == 'normal'", ".", ACTION_TOGGLE_HIDDEN)
-                    .bind("view == 'files' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
-                    .bind("view == 'files' && mode == 'normal'", "e", universal::ITEM_EDIT)
-                    .bind("view == 'files' && mode == 'normal'", "x", universal::ITEM_CUT)
-                    .bind("view == 'files' && mode == 'normal'", "q", universal::APP_QUIT)
-                    .bind("view == 'files' && mode == 'normal'", "Q", universal::APP_FORCE_QUIT);
+                km.bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "z h",
+                    ACTION_TOGGLE_HIDDEN,
+                    Value::Null,
+                    Some("Toggle hidden files".into()),
+                )
+                .bind("view == 'files' && mode == 'normal'", "ctrl-h", ACTION_TOGGLE_HIDDEN)
+                .bind("view == 'files' && mode == 'normal'", ",", ACTION_CYCLE_SORT)
+                .bind("view == 'files' && mode == 'normal'", "e", universal::ITEM_EDIT)
+                .bind("view == 'files' && mode == 'normal'", "x", universal::ITEM_CUT)
+                .bind("view == 'files' && mode == 'normal'", "v", ACTION_VISUAL_SELECT)
+                .bind("view == 'files' && mode == 'normal'", "V", ACTION_VISUAL_UNSET)
+                .bind("view == 'files' && mode == 'normal'", "J", ACTION_PREVIEW_DOWN)
+                .bind("view == 'files' && mode == 'normal'", "K", ACTION_PREVIEW_UP)
+                .bind("view == 'files' && mode == 'normal'", "Y", ACTION_UNYANK)
+                .bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "c c",
+                    ACTION_COPY_PATH,
+                    Value::Null,
+                    Some("Copy full path".into()),
+                )
+                .bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "c d",
+                    ACTION_COPY_DIR,
+                    Value::Null,
+                    Some("Copy directory path".into()),
+                )
+                .bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "c f",
+                    ACTION_COPY_FILENAME,
+                    Value::Null,
+                    Some("Copy filename".into()),
+                )
+                .bind_labeled(
+                    "view == 'files' && mode == 'normal'",
+                    "c n",
+                    ACTION_COPY_STEM,
+                    Value::Null,
+                    Some("Copy filename without ext".into()),
+                )
+                .bind("view == 'files' && mode == 'normal'", "q", universal::APP_QUIT)
+                .bind("view == 'files' && mode == 'normal'", "Q", universal::APP_FORCE_QUIT);
             }),
         );
     }
@@ -455,9 +581,11 @@ impl ViewFactory for FilesViewFactory {
 
 #[derive(Debug, Clone)]
 enum InlinePromptKind {
+    Search,
     Filter,
     Rename { from: Uri },
     Create,
+    TrashConfirm { targets: Vec<Uri> },
     DeleteConfirm { targets: Vec<Uri> },
 }
 
@@ -466,12 +594,17 @@ struct InlinePrompt {
     editor: TextEditorState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualMode {
+    Select { anchor: usize },
+    Unset { anchor: usize },
+}
+
 enum PreviewState {
     Empty,
     Loading(Uri),
     Dir(Vec<VfsEntry>),
-    Text { lines: Vec<Vec<StyledSpan>> },
-    Binary { name: String, size: usize },
+    Node(UiNode),
     Error(String),
 }
 
@@ -491,11 +624,15 @@ pub struct FilesView {
     selected_idx: usize,
     scroll_offset: usize,
     preferred_select_name: Option<String>,
+    search_query: String,
     filter_query: String,
     marked: HashSet<Uri>,
+    visual_mode: Option<VisualMode>,
     pending_invalidate_dirs: Vec<Uri>,
 
     preview: PreviewState,
+    preview_gen: u64,
+    preview_scroll: usize,
     prompt: Option<InlinePrompt>,
 }
 
@@ -520,10 +657,14 @@ impl FilesView {
             selected_idx: 0,
             scroll_offset: 0,
             preferred_select_name: None,
+            search_query: String::new(),
             filter_query: String::new(),
             marked: HashSet::new(),
+            visual_mode: None,
             pending_invalidate_dirs: Vec::new(),
             preview: PreviewState::Empty,
+            preview_gen: 0,
+            preview_scroll: 0,
             prompt: None,
         }
     }
@@ -585,9 +726,218 @@ impl FilesView {
         vis.get(self.selected_idx).cloned()
     }
 
-    fn selected_or_hovered_uris(&mut self) -> Vec<Uri> {
+    /// Active highlight-search query (reflects live text while typing inside `/` prompt!).
+    fn active_search_query(&self) -> String {
+        if let Some(ref p) = self.prompt
+            && matches!(p.kind, InlinePromptKind::Search)
+        {
+            return p.editor.doc.text().trim().to_string();
+        }
+        self.search_query.clone()
+    }
+
+    fn search_match_indices(&self, vis: &[VfsEntry], query: &str) -> Vec<usize> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        vis.iter()
+            .enumerate()
+            .filter_map(|(idx, e)| (!find_smart_case_ranges(&e.name, query).is_empty()).then_some(idx))
+            .collect()
+    }
+
+    fn jump_search_match(&mut self, forward: bool, include_current: bool, ctx: &mut ViewCtx) {
+        if self.search_query.is_empty() {
+            ctx.set_status("No active search (press / to search)");
+            return;
+        }
+        let vis = self.visible_entries();
+        let matches = self.search_match_indices(&vis, &self.search_query);
+        if matches.is_empty() {
+            ctx.set_status(format!("Pattern not found: {}", self.search_query));
+            return;
+        }
+        let target_pos = if forward {
+            matches
+                .iter()
+                .position(|&idx| {
+                    if include_current {
+                        idx >= self.selected_idx
+                    } else {
+                        idx > self.selected_idx
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&idx| {
+                    if include_current {
+                        idx <= self.selected_idx
+                    } else {
+                        idx < self.selected_idx
+                    }
+                })
+                .unwrap_or(matches.len() - 1)
+        };
+        let next_idx = matches[target_pos];
+        if next_idx != self.selected_idx {
+            self.selected_idx = next_idx;
+            self.trigger_preview(ctx);
+        }
+        ctx.set_status(format!(
+            "Match {}/{} for '{}' (n/N to navigate)",
+            target_pos + 1,
+            matches.len(),
+            self.search_query
+        ));
+    }
+
+    /// Collect nearby image URIs (`+1`, `+2`, `-1`) for proactive background preloading.
+    fn adjacent_image_uris(&self, vis: &[VfsEntry]) -> Vec<Uri> {
+        if vis.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(3);
+        let cur = self.selected_idx as isize;
+        let len = vis.len() as isize;
+        for delta in [1isize, 2, -1] {
+            let idx = cur + delta;
+            if idx >= 0 && idx < len {
+                let entry = &vis[idx as usize];
+                if !entry.is_dir()
+                    && entry.uri.extension().is_some_and(is_supported_image_ext)
+                    && !out.contains(&entry.uri)
+                {
+                    out.push(entry.uri.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn visual_range(&self) -> Option<(usize, usize)> {
+        let vm = self.visual_mode?;
+        let anchor = match vm {
+            VisualMode::Select { anchor } | VisualMode::Unset { anchor } => anchor,
+        };
+        Some((anchor.min(self.selected_idx), anchor.max(self.selected_idx)))
+    }
+
+    fn row_mark_style(&self, idx: usize, uri: &Uri) -> RowMarkStyle {
+        if let Some((start, end)) = self.visual_range()
+            && idx >= start
+            && idx <= end
+        {
+            return match self.visual_mode {
+                Some(VisualMode::Select { .. }) => RowMarkStyle::VisualSelect,
+                Some(VisualMode::Unset { .. }) => RowMarkStyle::VisualUnset,
+                None => RowMarkStyle::None,
+            };
+        }
+        if self.marked.contains(uri) {
+            RowMarkStyle::Marked
+        } else {
+            RowMarkStyle::None
+        }
+    }
+
+    /// Commit any active Visual Select/Unset range into `self.marked` and exit visual mode.
+    fn commit_visual_mode(&mut self) {
+        let Some(vm) = self.visual_mode.take() else {
+            return;
+        };
+        let vis = self.visible_entries();
+        if vis.is_empty() {
+            return;
+        }
+        let anchor = match vm {
+            VisualMode::Select { anchor } | VisualMode::Unset { anchor } => {
+                anchor.min(vis.len() - 1)
+            }
+        };
+        let cur = self.selected_idx.min(vis.len() - 1);
+        let (start, end) = (anchor.min(cur), anchor.max(cur));
+        for entry in &vis[start..=end] {
+            match vm {
+                VisualMode::Select { .. } => {
+                    self.marked.insert(entry.uri.clone());
+                }
+                VisualMode::Unset { .. } => {
+                    self.marked.remove(&entry.uri);
+                }
+            }
+        }
+    }
+
+    /// Return marked URIs in deterministic visible list order (plus any hidden/filtered marks sorted by URI).
+    fn ordered_marked_uris(&self) -> Vec<Uri> {
+        let vis = self.visible_entries();
+        let mut out = Vec::with_capacity(self.marked.len());
+        let mut seen = HashSet::with_capacity(self.marked.len());
+        for entry in &vis {
+            if self.marked.contains(&entry.uri) {
+                seen.insert(entry.uri.clone());
+                out.push(entry.uri.clone());
+            }
+        }
+        let mut extras: Vec<Uri> = self
+            .marked
+            .iter()
+            .filter(|u| !seen.contains(*u))
+            .cloned()
+            .collect();
+        extras.sort_by_key(|a| a.to_string());
+        out.extend(extras);
+        out
+    }
+
+    /// Return effective selected URIs (applying any live visual mode without mutating state) in visible order.
+    fn effective_selected_uris(&self) -> Vec<Uri> {
+        let vis = self.visible_entries();
+        let mut effective = self.marked.clone();
+        if let Some(vm) = self.visual_mode
+            && !vis.is_empty()
+        {
+            let anchor = match vm {
+                VisualMode::Select { anchor } | VisualMode::Unset { anchor } => {
+                    anchor.min(vis.len() - 1)
+                }
+            };
+            let cur = self.selected_idx.min(vis.len() - 1);
+            let (start, end) = (anchor.min(cur), anchor.max(cur));
+            for entry in &vis[start..=end] {
+                match vm {
+                    VisualMode::Select { .. } => {
+                        effective.insert(entry.uri.clone());
+                    }
+                    VisualMode::Unset { .. } => {
+                        effective.remove(&entry.uri);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(effective.len());
+        let mut seen = HashSet::with_capacity(effective.len());
+        for entry in &vis {
+            if effective.contains(&entry.uri) {
+                seen.insert(entry.uri.clone());
+                out.push(entry.uri.clone());
+            }
+        }
+        let mut extras: Vec<Uri> = effective
+            .into_iter()
+            .filter(|u| !seen.contains(u))
+            .collect();
+        extras.sort_by_key(|a| a.to_string());
+        out.extend(extras);
+        out
+    }
+
+    fn take_selected_or_hovered_uris(&mut self) -> Vec<Uri> {
+        self.commit_visual_mode();
         if !self.marked.is_empty() {
-            let uris: Vec<Uri> = self.marked.iter().cloned().collect();
+            let uris = self.ordered_marked_uris();
             self.marked.clear();
             uris
         } else if let Some(entry) = self.hovered_entry() {
@@ -597,11 +947,40 @@ impl FilesView {
         }
     }
 
+    fn peek_selected_or_hovered_uris(&self) -> Vec<Uri> {
+        let eff = self.effective_selected_uris();
+        if !eff.is_empty() {
+            eff
+        } else if let Some(entry) = self.hovered_entry() {
+            vec![entry.uri]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn prune_clipboard(&self, removed: &[Uri], ctx: &mut ViewCtx) {
+        let clip = ctx.clipboard().clone();
+        if clip.is_empty() {
+            return;
+        }
+        let remaining: Vec<Uri> = clip
+            .uris
+            .into_iter()
+            .filter(|u| !removed.contains(u))
+            .collect();
+        if remaining.is_empty() {
+            ctx.clear_clipboard();
+        } else if remaining.len() != ctx.clipboard().len() {
+            ctx.set_clipboard(clip.op, remaining);
+        }
+    }
+
     fn clamp_selection(&mut self) {
         let len = self.visible_entries().len();
         if len == 0 {
             self.selected_idx = 0;
             self.scroll_offset = 0;
+            self.visual_mode = None;
         } else {
             self.selected_idx = self.selected_idx.min(len - 1);
             if self.selected_idx < self.scroll_offset {
@@ -611,13 +990,56 @@ impl FilesView {
     }
 
     fn trigger_preview(&mut self, ctx: &mut ViewCtx) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_scroll = 0;
+        let generation = self.preview_gen;
+
         let Some(entry) = self.hovered_entry() else {
             self.preview = PreviewState::Empty;
             return;
         };
+
+        // Pick highest-scoring registered `FilePreviewer` (later registration breaks ties so user overrides win).
+        let best_previewer = self
+            .config
+            .previewers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.supports(&entry).map(|score| (score, idx, p.clone())))
+            .max_by_key(|(score, idx, _)| (*score, *idx));
+
         self.preview = PreviewState::Loading(entry.uri.clone());
-        if entry.is_dir() {
-            ctx.list_dir("preview_dir", entry.uri);
+
+        if entry.is_dir() && !best_previewer.as_ref().is_some_and(|(score, _, _)| *score > 100) {
+            ctx.list_dir(format!("preview_dir:{generation}"), entry.uri);
+            return;
+        }
+
+        if let Some((_, _, previewer)) = best_previewer {
+            if let Some(node) = previewer.preview_sync(&entry) {
+                self.preview = PreviewState::Node(node);
+                return;
+            }
+            let dctx = self.dir_context(100, self.terminal_caps.clone());
+            let show_hidden = self.resolved_settings(&dctx).show_hidden;
+            let caps = self.terminal_caps.clone();
+            let entry_clone = entry.clone();
+            let uri_clone = entry.uri.clone();
+            ctx.run_vfs_task(Box::new(move |vfs| {
+                Box::pin(async move {
+                    let req_ctx = PreviewRequestCtx {
+                        vfs,
+                        terminal_caps: caps,
+                        show_hidden,
+                    };
+                    let result = previewer.preview(&entry_clone, &req_ctx).await;
+                    ViewMessage::Custom(Box::new(PreviewReadyMsg {
+                        generation,
+                        uri: uri_clone,
+                        result,
+                    }))
+                })
+            }));
         } else {
             ctx.read_file("preview_file", entry.uri);
         }
@@ -696,8 +1118,13 @@ impl FilesView {
                         .separator_after(),
                 );
             }
+            let rename_label = if self.effective_selected_uris().len() >= 2 {
+                "Batch Rename in Editor..."
+            } else {
+                "Rename"
+            };
             items.push(
-                ContextMenuItem::new("rename", "Rename", universal::ITEM_RENAME)
+                ContextMenuItem::new("rename", rename_label, universal::ITEM_RENAME)
                     .key('r')
                     .icon(glyphs::RENAME),
             );
@@ -731,21 +1158,31 @@ impl FilesView {
                 .icon(glyphs::PLUS),
         );
         items.push(
+            ContextMenuItem::new("copy_path", "Copy Full Path", ACTION_COPY_PATH)
+                .key('c')
+                .icon(glyphs::COPY),
+        );
+        items.push(
             ContextMenuItem::new("sort", "Cycle Sort Order", ACTION_CYCLE_SORT)
                 .key('S')
                 .icon(glyphs::SORT),
         );
         items.push(
             ContextMenuItem::new("hidden", "Toggle Hidden Files", ACTION_TOGGLE_HIDDEN)
-                .key('.')
+                .key('h')
                 .icon(glyphs::INFO)
                 .separator_after(),
         );
 
         if hovered.is_some() || !self.marked.is_empty() {
             items.push(
-                ContextMenuItem::new("delete", "Delete...", universal::ITEM_DELETE)
+                ContextMenuItem::new("trash", "Move to Trash...", universal::ITEM_TRASH)
                     .key('d')
+                    .icon(glyphs::TRASH),
+            );
+            items.push(
+                ContextMenuItem::new("delete", "Permanently Delete...", universal::ITEM_DELETE)
+                    .key('D')
                     .icon(glyphs::TRASH)
                     .danger(),
             );
@@ -764,13 +1201,16 @@ impl FilesView {
         (ContextMenuSpec { title, items }, menu_ctx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn format_entry_row(
         &self,
         dctx: &FilesDirContext,
         settings: &ResolvedDirSettings,
         entry: &VfsEntry,
         selected: bool,
+        mark_style: RowMarkStyle,
         clipboard: &FileClipboardState,
+        highlight_query: Option<&str>,
     ) -> ListRow {
         let mut all_badges = entry.badges.clone();
         if let Some(extra) = self.badges.get(&entry.uri) {
@@ -783,13 +1223,19 @@ impl FilesView {
             };
             all_badges.push(badge);
         }
-        let elements = (settings.row_formatter)(dctx, entry, &all_badges);
+        let mut elements = (settings.row_formatter)(dctx, entry, &all_badges);
+        if let Some(q) = highlight_query
+            && !q.is_empty()
+        {
+            elements = highlight_row_elements(elements, q);
+        }
         ListRow::from_elements(
             entry.uri.to_string(),
             elements,
             selected,
-            self.marked.contains(&entry.uri),
+            mark_style != RowMarkStyle::None,
         )
+        .with_mark_style(mark_style)
     }
 }
 
@@ -832,8 +1278,23 @@ impl PluginView for FilesView {
                 },
             );
         } else {
+            // Keep `mode == 'normal'` during Visual Mode so all universal motion/operator keys
+            // (`j`/`k`/`gg`/`G`/`y`/`x`/`d`/`D`/`r`/`Esc`) remain active seamlessly!
             ctx.set("mode", "normal");
         }
+        let visual_tag = match self.visual_mode {
+            None => "none",
+            Some(VisualMode::Select { .. }) => "select",
+            Some(VisualMode::Unset { .. }) => "unset",
+        };
+        ctx.set("files.visual", visual_tag);
+        let sel_count = self.effective_selected_uris().len();
+        let sel_tag = match sel_count {
+            0 => "none",
+            1 => "single",
+            _ => "multiple",
+        };
+        ctx.set("selection", sel_tag);
         ctx
     }
 
@@ -843,6 +1304,11 @@ impl PluginView for FilesView {
                 format!("PROMPT:{}", p.editor.mode_name()),
                 p.editor.mode_token(),
             )
+        } else if let Some(vm) = self.visual_mode {
+            match vm {
+                VisualMode::Select { .. } => ("VISUAL".into(), ThemeToken::ModeVisual),
+                VisualMode::Unset { .. } => ("UNSET".into(), ThemeToken::StatusError),
+            }
         } else {
             ("FILES".into(), ThemeToken::ModeNormal)
         }
@@ -853,7 +1319,23 @@ impl PluginView for FilesView {
         let settings = self.resolved_settings(&dctx);
         let vis = self.visible_entries();
         let idx = if vis.is_empty() { 0 } else { self.selected_idx + 1 };
-        Some(format!("{idx}/{}  sort:{}", vis.len(), settings.sort_by.label()))
+        let sel_count = self.effective_selected_uris().len();
+        let search_q = self.active_search_query();
+
+        let mut parts = Vec::new();
+        if !search_q.is_empty() {
+            let hits = self.search_match_indices(&vis, &search_q);
+            parts.push(format!("/{search_q} ({} hits)", hits.len()));
+        }
+        if !self.filter_query.is_empty() {
+            parts.push(format!("filter:{}", self.filter_query));
+        }
+        if sel_count > 0 {
+            parts.push(format!("{sel_count} sel"));
+        }
+        parts.push(format!("{idx}/{}", vis.len()));
+        parts.push(format!("sort:{}", settings.sort_by.label()));
+        Some(parts.join("  "))
     }
 
     fn inline_minibuffer_render(&self, focused: bool) -> Option<EditorRenderData> {
@@ -890,7 +1372,9 @@ impl PluginView for FilesView {
                     &compact_settings,
                     e,
                     e.name == current_name,
+                    RowMarkStyle::None,
                     &ctx.clipboard,
+                    None,
                 )
             })
             .collect();
@@ -907,14 +1391,25 @@ impl PluginView for FilesView {
             title: None,
         };
 
-        // Column 2: Current directory (uses resolved conditional formatter & sorter!)
+        // Column 2: Current directory (uses resolved conditional formatter, sorter & live `/` search highlight!)
         let vis = self.visible_entries();
+        let active_search = self.active_search_query();
+        let search_opt = (!active_search.is_empty()).then_some(active_search.as_str());
         let cur_scroll = compute_scroll(self.selected_idx, vis_height);
         let cur_rows: Vec<ListRow> = vis
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                self.format_entry_row(&dctx, &settings, e, i == self.selected_idx, &ctx.clipboard)
+                let mark_style = self.row_mark_style(i, &e.uri);
+                self.format_entry_row(
+                    &dctx,
+                    &settings,
+                    e,
+                    i == self.selected_idx,
+                    mark_style,
+                    &ctx.clipboard,
+                    search_opt,
+                )
             })
             .collect();
 
@@ -928,7 +1423,8 @@ impl PluginView for FilesView {
             title: None,
         };
 
-        // Column 3: Async Preview
+        // Column 3: Async Preview (with `J`/`K` scroll offset + adjacent image preloading!)
+        let preload_uris = self.adjacent_image_uris(&vis);
         let preview_col = match &self.preview {
             PreviewState::Empty => UiNode::RichText {
                 lines: vec![vec![StyledSpan::plain("No item selected").dim()]],
@@ -960,13 +1456,16 @@ impl PluginView for FilesView {
                             &compact_settings,
                             e,
                             false,
+                            RowMarkStyle::None,
                             &ctx.clipboard,
+                            None,
                         )
                     })
                     .collect();
+                let scroll = self.preview_scroll.min(rows.len().saturating_sub(1));
                 UiNode::VirtualList {
                     items: rows,
-                    scroll_offset: 0,
+                    scroll_offset: scroll,
                     active: false,
                     empty_text: "(empty dir)".into(),
                     bg: Some(ThemeToken::BgPanel.into()),
@@ -974,29 +1473,9 @@ impl PluginView for FilesView {
                     title: None,
                 }
             }
-            PreviewState::Text { lines, .. } => UiNode::RichText {
-                lines: lines.clone(),
-                scroll_offset: 0,
-                wrap: false,
-                bg: Some(ThemeToken::BgPanel.into()),
-                border: col_border.clone(),
-                title: None,
-            },
-            PreviewState::Binary { name, size } => UiNode::RichText {
-                lines: vec![
-                    vec![StyledSpan::plain(name.clone()).bold()],
-                    vec![StyledSpan::plain(format!(
-                        "Binary file ({})",
-                        format_size(*size as u64)
-                    ))
-                    .dim()],
-                ],
-                scroll_offset: 0,
-                wrap: true,
-                bg: Some(ThemeToken::BgPanel.into()),
-                border: col_border.clone(),
-                title: None,
-            },
+            PreviewState::Node(node) => {
+                apply_preview_scroll_and_border(node, self.preview_scroll, col_border, preload_uris)
+            }
             PreviewState::Error(e) => UiNode::RichText {
                 lines: vec![vec![StyledSpan::plain(e.clone()).fg(ThemeToken::StatusError)]],
                 scroll_offset: 0,
@@ -1015,6 +1494,27 @@ impl PluginView for FilesView {
     }
 
     fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {
+        // 0. User-registered Pure-Rust action middleware (`FilesPlugin::on_action` / `on_any_action`).
+        if !self.config.action_handlers.is_empty() {
+            let visible = self.visible_entries();
+            let hovered = visible.get(self.selected_idx);
+            let selected = self.effective_selected_uris();
+            for (filter, handler) in &self.config.action_handlers {
+                if filter.as_deref().is_none_or(|id| id == action.id.as_str()) {
+                    let mut actx = FilesActionCtx {
+                        current_dir: &self.current_dir,
+                        hovered,
+                        selected: &selected,
+                        visible: &visible,
+                        ctx,
+                    };
+                    if handler(action, &mut actx) == ActionResult::Handled {
+                        return ActionResult::Handled;
+                    }
+                }
+            }
+        }
+
         match action.id.as_str() {
             universal::NAV_DOWN => {
                 self.move_cursor(1, ctx);
@@ -1049,17 +1549,27 @@ impl PluginView for FilesView {
                 if let Some(parent) = self.current_dir.parent() {
                     self.preferred_select_name = self.current_dir.file_name().map(str::to_string);
                     self.current_dir = parent;
+                    self.search_query.clear();
                     self.filter_query.clear();
+                    self.visual_mode = None;
                     self.selected_idx = 0;
                     self.request_refresh(ctx);
                 }
                 ActionResult::Handled
             }
             universal::NAV_RIGHT | universal::ITEM_OPEN => {
+                if action.id.as_str() == universal::ITEM_OPEN && self.visual_mode.is_some() {
+                    self.commit_visual_mode();
+                    let count = self.marked.len();
+                    ctx.set_status(format!("{count} item(s) selected"));
+                    return ActionResult::Handled;
+                }
                 if let Some(entry) = self.hovered_entry() {
                     if entry.is_dir() {
                         self.current_dir = entry.uri;
+                        self.search_query.clear();
                         self.filter_query.clear();
+                        self.visual_mode = None;
                         self.selected_idx = 0;
                         self.request_refresh(ctx);
                     } else {
@@ -1098,6 +1608,7 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             universal::SELECT_TOGGLE => {
+                self.commit_visual_mode();
                 if let Some(entry) = self.hovered_entry() {
                     if !self.marked.remove(&entry.uri) {
                         self.marked.insert(entry.uri);
@@ -1106,13 +1617,92 @@ impl PluginView for FilesView {
                 }
                 ActionResult::Handled
             }
+            universal::SELECT_ALL => {
+                self.visual_mode = None;
+                let vis = self.visible_entries();
+                for entry in &vis {
+                    self.marked.insert(entry.uri.clone());
+                }
+                ctx.set_status(format!("Selected {} item(s)", self.marked.len()));
+                ActionResult::Handled
+            }
+            universal::SELECT_INVERT => {
+                self.visual_mode = None;
+                let vis = self.visible_entries();
+                for entry in &vis {
+                    if !self.marked.remove(&entry.uri) {
+                        self.marked.insert(entry.uri.clone());
+                    }
+                }
+                ctx.set_status(format!("Selection inverted ({} selected)", self.marked.len()));
+                ActionResult::Handled
+            }
             universal::SELECT_CLEAR => {
-                self.marked.clear();
-                self.filter_query.clear();
+                if self.visual_mode.is_some() {
+                    self.visual_mode = None;
+                    ctx.set_status("Exited visual mode");
+                } else if !self.marked.is_empty() {
+                    self.marked.clear();
+                    ctx.set_status("Cleared selection");
+                } else if !ctx.clipboard().is_empty() {
+                    ctx.clear_clipboard();
+                    ctx.set_status("Cleared clipboard");
+                } else if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    ctx.set_status("Cleared search highlight");
+                } else if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.clamp_selection();
+                    self.trigger_preview(ctx);
+                    ctx.set_status("Cleared filter");
+                }
+                ActionResult::Handled
+            }
+            ACTION_VISUAL_SELECT => {
+                match self.visual_mode {
+                    Some(VisualMode::Select { .. }) => {
+                        self.commit_visual_mode();
+                        ctx.set_status(format!("{} item(s) selected", self.marked.len()));
+                    }
+                    _ => {
+                        if !self.visible_entries().is_empty() {
+                            self.visual_mode = Some(VisualMode::Select {
+                                anchor: self.selected_idx,
+                            });
+                            ctx.set_status(
+                                "Visual select (j/k extend, v/Enter confirm, Esc cancel)",
+                            );
+                        }
+                    }
+                }
+                ActionResult::Handled
+            }
+            ACTION_VISUAL_UNSET => {
+                match self.visual_mode {
+                    Some(VisualMode::Unset { .. }) => {
+                        self.commit_visual_mode();
+                        ctx.set_status(format!("{} item(s) selected", self.marked.len()));
+                    }
+                    _ => {
+                        if !self.visible_entries().is_empty() {
+                            self.visual_mode = Some(VisualMode::Unset {
+                                anchor: self.selected_idx,
+                            });
+                            ctx.set_status(
+                                "Visual unset (j/k extend, V/Enter confirm, Esc cancel)",
+                            );
+                        }
+                    }
+                }
+                ActionResult::Handled
+            }
+            ACTION_UNYANK => {
+                ctx.clear_clipboard();
+                ctx.set_status("Cleared clipboard");
                 ActionResult::Handled
             }
             universal::ITEM_YANK => {
-                let uris = self.selected_or_hovered_uris();
+                let uris = self.take_selected_or_hovered_uris();
                 if uris.is_empty() {
                     ctx.set_status("Nothing selected to copy");
                 } else {
@@ -1125,7 +1715,7 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             universal::ITEM_CUT => {
-                let uris = self.selected_or_hovered_uris();
+                let uris = self.take_selected_or_hovered_uris();
                 if uris.is_empty() {
                     ctx.set_status("Nothing selected to cut");
                 } else {
@@ -1144,6 +1734,7 @@ impl PluginView for FilesView {
                 } else {
                     match clip.op {
                         ClipboardOp::Copy => {
+                            let mut copied_any = false;
                             for src in &clip.uris {
                                 if let Some(name) = src.file_name() {
                                     let mut dst = self.current_dir.join(name);
@@ -1151,7 +1742,11 @@ impl PluginView for FilesView {
                                         dst = self.current_dir.join(&format!("{name}.copy"));
                                     }
                                     ctx.copy_uri("paste", src.clone(), dst);
+                                    copied_any = true;
                                 }
+                            }
+                            if copied_any {
+                                ctx.clear_clipboard();
                             }
                         }
                         ClipboardOp::Cut => {
@@ -1181,7 +1776,21 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             universal::ITEM_RENAME => {
-                if let Some(entry) = self.hovered_entry() {
+                self.commit_visual_mode();
+                let marked = self.ordered_marked_uris();
+                if marked.len() >= 2 {
+                    self.marked.clear();
+                    open_bulk_rename(
+                        &self.current_dir,
+                        marked,
+                        self.config.bulk_rename_target,
+                        ctx,
+                    );
+                } else if marked.len() == 1 {
+                    let from = marked[0].clone();
+                    let name = from.file_name().unwrap_or("").to_string();
+                    self.open_prompt(InlinePromptKind::Rename { from }, "Rename: ", &name);
+                } else if let Some(entry) = self.hovered_entry() {
                     let name = entry.name.clone();
                     self.open_prompt(
                         InlinePromptKind::Rename { from: entry.uri },
@@ -1191,25 +1800,123 @@ impl PluginView for FilesView {
                 }
                 ActionResult::Handled
             }
+            ACTION_BULK_RENAME => {
+                let targets = self.take_selected_or_hovered_uris();
+                open_bulk_rename(
+                    &self.current_dir,
+                    targets,
+                    self.config.bulk_rename_target,
+                    ctx,
+                );
+                ActionResult::Handled
+            }
             universal::ITEM_CREATE => {
                 self.open_prompt(InlinePromptKind::Create, "Create (end with / for dir): ", "");
                 ActionResult::Handled
             }
-            universal::ITEM_DELETE => {
-                let targets: Vec<Uri> = if !self.marked.is_empty() {
-                    self.marked.iter().cloned().collect()
-                } else if let Some(entry) = self.hovered_entry() {
-                    vec![entry.uri]
-                } else {
-                    Vec::new()
-                };
+            universal::ITEM_TRASH => {
+                self.commit_visual_mode();
+                let targets = self.peek_selected_or_hovered_uris();
                 if !targets.is_empty() {
-                    let msg = format!("Delete {} item(s)? Type 'y' + Enter: ", targets.len());
+                    let msg = format!("Move {} item(s) to Trash? (y/N): ", targets.len());
+                    self.open_prompt(InlinePromptKind::TrashConfirm { targets }, &msg, "");
+                }
+                ActionResult::Handled
+            }
+            universal::ITEM_DELETE => {
+                self.commit_visual_mode();
+                let targets = self.peek_selected_or_hovered_uris();
+                if !targets.is_empty() {
+                    let msg = format!(
+                        "PERMANENTLY delete {} item(s)? Type 'y' + Enter: ",
+                        targets.len()
+                    );
                     self.open_prompt(InlinePromptKind::DeleteConfirm { targets }, &msg, "");
                 }
                 ActionResult::Handled
             }
-            universal::FILTER_START | universal::SEARCH_START => {
+            ACTION_PREVIEW_DOWN => {
+                self.preview_scroll = self.preview_scroll.saturating_add(5);
+                ActionResult::Handled
+            }
+            ACTION_PREVIEW_UP => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(5);
+                ActionResult::Handled
+            }
+            ACTION_COPY_PATH => {
+                let uris = self.peek_selected_or_hovered_uris();
+                if !uris.is_empty() {
+                    let text = uris
+                        .iter()
+                        .map(uri_display_path)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ctx.copy_system_clipboard(text);
+                    ctx.set_status(format!("Copied {} path(s) to system clipboard", uris.len()));
+                }
+                ActionResult::Handled
+            }
+            ACTION_COPY_DIR => {
+                let dir_str = uri_display_path(&self.current_dir);
+                ctx.copy_system_clipboard(dir_str.clone());
+                ctx.set_status(format!("Copied directory path: {dir_str}"));
+                ActionResult::Handled
+            }
+            ACTION_COPY_FILENAME => {
+                let uris = self.peek_selected_or_hovered_uris();
+                if !uris.is_empty() {
+                    let text = uris
+                        .iter()
+                        .filter_map(|u| u.file_name())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        ctx.copy_system_clipboard(text);
+                        ctx.set_status(format!(
+                            "Copied {} filename(s) to system clipboard",
+                            uris.len()
+                        ));
+                    }
+                }
+                ActionResult::Handled
+            }
+            ACTION_COPY_STEM => {
+                let uris = self.peek_selected_or_hovered_uris();
+                if !uris.is_empty() {
+                    let text = uris
+                        .iter()
+                        .filter_map(|u| {
+                            let name = u.file_name()?;
+                            Path::new(name)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .or(Some(name))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        ctx.copy_system_clipboard(text);
+                        ctx.set_status(format!(
+                            "Copied {} filename stem(s) to system clipboard",
+                            uris.len()
+                        ));
+                    }
+                }
+                ActionResult::Handled
+            }
+            universal::SEARCH_START => {
+                self.open_prompt(InlinePromptKind::Search, "/", "");
+                ActionResult::Handled
+            }
+            universal::SEARCH_NEXT => {
+                self.jump_search_match(true, false, ctx);
+                ActionResult::Handled
+            }
+            universal::SEARCH_PREV => {
+                self.jump_search_match(false, false, ctx);
+                ActionResult::Handled
+            }
+            universal::FILTER_START => {
                 let existing = self.filter_query.clone();
                 self.open_prompt(InlinePromptKind::Filter, "Filter: ", &existing);
                 ActionResult::Handled
@@ -1250,6 +1957,9 @@ impl PluginView for FilesView {
             ViewMessage::VfsListResult { tag, uri, result } => match tag.as_str() {
                 "current" if uri == self.current_dir => match result {
                     Ok(entries) => {
+                        let valid_uris: HashSet<Uri> =
+                            entries.iter().map(|e| e.uri.clone()).collect();
+                        self.marked.retain(|u| valid_uris.contains(u));
                         self.current_entries = entries;
                         if let Some(pref) = self.preferred_select_name.take()
                             && let Some(pos) =
@@ -1267,10 +1977,16 @@ impl PluginView for FilesView {
                         self.parent_entries = entries;
                     }
                 }
-                "preview_dir" => match result {
-                    Ok(entries) => self.preview = PreviewState::Dir(entries),
-                    Err(e) => self.preview = PreviewState::Error(e),
-                },
+                t if t == "preview_dir"
+                    || t.strip_prefix("preview_dir:")
+                        .and_then(|g| g.parse::<u64>().ok())
+                        == Some(self.preview_gen) =>
+                {
+                    match result {
+                        Ok(entries) => self.preview = PreviewState::Dir(entries),
+                        Err(e) => self.preview = PreviewState::Error(e),
+                    }
+                }
                 _ => {}
             },
             ViewMessage::VfsReadResult { tag, uri, result } if tag == "preview_file" => {
@@ -1278,18 +1994,37 @@ impl PluginView for FilesView {
                     Ok(bytes) => {
                         let sample = &bytes[..bytes.len().min(32 * 1024)];
                         if sample.contains(&0) {
-                            self.preview = PreviewState::Binary {
-                                name: uri.file_name().unwrap_or("file").to_string(),
-                                size: bytes.len(),
-                            };
+                            let name = uri.file_name().unwrap_or("file").to_string();
+                            self.preview = PreviewState::Node(UiNode::RichText {
+                                lines: vec![
+                                    vec![StyledSpan::plain(name).bold()],
+                                    vec![StyledSpan::plain(format!(
+                                        "Binary file ({})",
+                                        format_size(bytes.len() as u64)
+                                    ))
+                                    .dim()],
+                                ],
+                                scroll_offset: 0,
+                                wrap: true,
+                                bg: Some(ThemeToken::BgPanel.into()),
+                                border: None,
+                                title: None,
+                            });
                         } else {
                             let text = String::from_utf8_lossy(sample);
                             let lines: Vec<Vec<StyledSpan>> = text
                                 .lines()
-                                .take(200)
+                                .take(500)
                                 .map(|line| style_preview_line(uri.extension(), line))
                                 .collect();
-                            self.preview = PreviewState::Text { lines };
+                            self.preview = PreviewState::Node(UiNode::RichText {
+                                lines,
+                                scroll_offset: 0,
+                                wrap: false,
+                                bg: Some(ThemeToken::BgPanel.into()),
+                                border: None,
+                                title: None,
+                            });
                         }
                     }
                     Err(e) => self.preview = PreviewState::Error(e),
@@ -1299,6 +2034,7 @@ impl PluginView for FilesView {
                 Ok(msg) => {
                     ctx.set_status(msg);
                     self.marked.clear();
+                    self.visual_mode = None;
                     self.request_refresh(ctx);
                     for dir in std::mem::take(&mut self.pending_invalidate_dirs) {
                         ctx.push(glyphst_sdk::ViewCommand::EmitEvent(
@@ -1316,6 +2052,22 @@ impl PluginView for FilesView {
             ViewMessage::BadgesReady { parent, updates } if parent == self.current_dir => {
                 for (u, b) in updates {
                     self.badges.insert(u, b);
+                }
+            }
+            ViewMessage::Custom(boxed) => {
+                if let Ok(ready) = boxed.downcast::<PreviewReadyMsg>() {
+                    if ready.generation != self.preview_gen {
+                        return;
+                    }
+                    if self
+                        .hovered_entry()
+                        .is_some_and(|e| e.uri == ready.uri)
+                    {
+                        self.preview = match ready.result {
+                            Ok(node) => PreviewState::Node(node),
+                            Err(e) => PreviewState::Error(e),
+                        };
+                    }
                 }
             }
             _ => {}
@@ -1357,6 +2109,14 @@ impl PluginView for FilesView {
         };
         let trimmed = text.trim();
         match prompt.kind {
+            InlinePromptKind::Search => {
+                self.search_query = trimmed.to_string();
+                if self.search_query.is_empty() {
+                    ctx.set_status("Cleared search");
+                } else {
+                    self.jump_search_match(true, true, ctx);
+                }
+            }
             InlinePromptKind::Filter => {
                 self.filter_query = trimmed.to_string();
                 self.selected_idx = 0;
@@ -1383,8 +2143,19 @@ impl PluginView for FilesView {
                     ctx.create_file("create_file", target);
                 }
             }
+            InlinePromptKind::TrashConfirm { targets } => {
+                if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                    self.prune_clipboard(&targets, ctx);
+                    for u in targets {
+                        ctx.trash_uri("trash", u);
+                    }
+                } else {
+                    ctx.set_status("Trash cancelled");
+                }
+            }
             InlinePromptKind::DeleteConfirm { targets } => {
                 if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                    self.prune_clipboard(&targets, ctx);
                     for u in targets {
                         ctx.remove_uri("delete", u);
                     }
@@ -1398,6 +2169,95 @@ impl PluginView for FilesView {
     fn on_editor_cancelled(&mut self, _ctx: &mut ViewCtx) {
         self.prompt = None;
     }
+}
+
+fn find_smart_case_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let case_sensitive = query.chars().any(char::is_uppercase);
+    let hay: Vec<char> = if case_sensitive {
+        text.chars().collect()
+    } else {
+        text.to_lowercase().chars().collect()
+    };
+    let needle: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.to_lowercase().chars().collect()
+    };
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if hay[i..(i + needle.len())] == needle[..] {
+            out.push((i, i + needle.len()));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Split matching character ranges inside filename `RowElement::Text` spans into highlighted spans
+/// so `/` highlight search works automatically with built-in and custom `RowFormatter`s.
+fn highlight_row_elements(elements: Vec<RowElement>, query: &str) -> Vec<RowElement> {
+    let mut out = Vec::with_capacity(elements.len());
+    let mut past_spacer = false;
+    for elem in elements {
+        if matches!(elem, RowElement::Spacer) {
+            past_spacer = true;
+            out.push(elem);
+            continue;
+        }
+        if !past_spacer
+            && let RowElement::Text(span) = elem
+        {
+            let ranges = find_smart_case_ranges(&span.text, query);
+            if ranges.is_empty() {
+                out.push(RowElement::Text(span));
+                continue;
+            }
+            let chars: Vec<char> = span.text.chars().collect();
+            let mut cursor = 0usize;
+            for (s, e) in ranges {
+                let s = s.min(chars.len());
+                let e = e.min(chars.len());
+                if s > cursor {
+                    let mut normal = span.clone();
+                    normal.text = chars[cursor..s].iter().collect();
+                    out.push(RowElement::Text(normal));
+                }
+                if e > s {
+                    let matched_text: String = chars[s..e].iter().collect();
+                    out.push(RowElement::Text(
+                        StyledSpan::plain(matched_text)
+                            .fg(ThemeToken::FgOnAccent)
+                            .bg(ThemeToken::ModeLeader)
+                            .bold(),
+                    ));
+                }
+                cursor = e;
+            }
+            if cursor < chars.len() {
+                let mut tail = span.clone();
+                tail.text = chars[cursor..].iter().collect();
+                out.push(RowElement::Text(tail));
+            }
+        } else {
+            out.push(elem);
+        }
+    }
+    out
+}
+
+fn uri_display_path(uri: &Uri) -> String {
+    uri.as_file_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| uri.to_string())
 }
 
 fn compute_scroll(selected: usize, viewport_height: usize) -> usize {
@@ -1421,26 +2281,6 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{bytes}B")
     }
-}
-
-fn style_preview_line(ext: Option<&str>, line: &str) -> Vec<StyledSpan> {
-    if matches!(ext, Some("md" | "markdown")) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            return vec![StyledSpan::plain(line).fg(ThemeToken::SyntaxHeading).bold()];
-        }
-        if trimmed.starts_with("```") {
-            return vec![StyledSpan::plain(line).fg(ThemeToken::SyntaxComment)];
-        }
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-            return vec![StyledSpan::plain(line).fg(ThemeToken::AccentSecondary)];
-        }
-    }
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with('#') {
-        return vec![StyledSpan::plain(line).fg(ThemeToken::SyntaxComment)];
-    }
-    vec![StyledSpan::plain(line)]
 }
 
 #[cfg(test)]
@@ -1525,7 +2365,9 @@ mod tests {
             &settings,
             &vis[0],
             true,
+            RowMarkStyle::None,
             &FileClipboardState::default(),
+            None,
         );
         assert!(row.elements.iter().any(|e| matches!(e, RowElement::Image { .. })));
 
@@ -1601,5 +2443,371 @@ mod tests {
                     && *to == Uri::file("/tmp/pane_b/report.md")
         )));
         assert!(cmds.iter().any(|c| matches!(c, ViewCommand::ClearClipboard)));
+    }
+
+    #[test]
+    fn visual_selection_invert_select_all_and_deterministic_ordering() {
+        let dir = Uri::file("/tmp/sel_test");
+        let cfg = Arc::new(FilesConfig::default());
+        let mut view = FilesView::new(dir.clone(), FocusId(1), cfg, "modern");
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir.clone(),
+                result: Ok(vec![
+                    make_entry("/tmp/sel_test", "a.txt", EntryKind::File, 10, 100),
+                    make_entry("/tmp/sel_test", "b.txt", EntryKind::File, 10, 100),
+                    make_entry("/tmp/sel_test", "c.txt", EntryKind::File, 10, 100),
+                    make_entry("/tmp/sel_test", "d.txt", EntryKind::File, 10, 100),
+                ]),
+            },
+            &mut ctx,
+        );
+
+        // Visual select a.txt..=c.txt (`v`, `j`, `j`, `Enter`)
+        view.handle_action(&ActionInvocation::new(ACTION_VISUAL_SELECT), &mut ctx);
+        assert_eq!(view.mode_badge().0, "VISUAL");
+        assert_eq!(view.key_context().get("files.visual"), Some("select"));
+        view.handle_action(&ActionInvocation::new(universal::NAV_DOWN), &mut ctx);
+        view.handle_action(&ActionInvocation::new(universal::NAV_DOWN), &mut ctx);
+        assert_eq!(view.key_context().get("selection"), Some("multiple"));
+        assert_eq!(
+            view.row_mark_style(1, &Uri::file("/tmp/sel_test/b.txt")),
+            RowMarkStyle::VisualSelect
+        );
+
+        // Enter commits visual range in exact visible order
+        view.handle_action(&ActionInvocation::new(universal::ITEM_OPEN), &mut ctx);
+        assert_eq!(view.mode_badge().0, "FILES");
+        assert_eq!(
+            view.ordered_marked_uris(),
+            vec![
+                Uri::file("/tmp/sel_test/a.txt"),
+                Uri::file("/tmp/sel_test/b.txt"),
+                Uri::file("/tmp/sel_test/c.txt"),
+            ]
+        );
+
+        // Invert selection (`Ctrl-r`) -> only d.txt remains selected
+        view.handle_action(&ActionInvocation::new(universal::SELECT_INVERT), &mut ctx);
+        assert_eq!(
+            view.ordered_marked_uris(),
+            vec![Uri::file("/tmp/sel_test/d.txt")]
+        );
+
+        // Select all (`Ctrl-a`) -> all 4 in visible order
+        view.handle_action(&ActionInvocation::new(universal::SELECT_ALL), &mut ctx);
+        assert_eq!(view.ordered_marked_uris().len(), 4);
+
+        // Visual unset (`V` on c.txt, move to b.txt, confirm `V`)
+        view.handle_action(&ActionInvocation::new(ACTION_VISUAL_UNSET), &mut ctx);
+        assert_eq!(view.mode_badge().0, "UNSET");
+        view.handle_action(&ActionInvocation::new(universal::NAV_UP), &mut ctx);
+        assert_eq!(
+            view.row_mark_style(1, &Uri::file("/tmp/sel_test/b.txt")),
+            RowMarkStyle::VisualUnset
+        );
+        view.handle_action(&ActionInvocation::new(ACTION_VISUAL_UNSET), &mut ctx);
+        assert_eq!(
+            view.ordered_marked_uris(),
+            vec![
+                Uri::file("/tmp/sel_test/a.txt"),
+                Uri::file("/tmp/sel_test/d.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_state_mark_cleared_after_paste_re_yank_and_esc() {
+        let dir = Uri::file("/tmp/clip_bug");
+        let cfg = Arc::new(FilesConfig::default());
+        let mut view = FilesView::new(dir.clone(), FocusId(1), cfg, "modern");
+        let mut init_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir.clone(),
+                result: Ok(vec![
+                    make_entry("/tmp/clip_bug", "a.txt", EntryKind::File, 10, 100),
+                    make_entry("/tmp/clip_bug", "b.txt", EntryKind::File, 10, 100),
+                ]),
+            },
+            &mut init_ctx,
+        );
+
+        // 1. Yank a.txt -> clipboard holds [a.txt]
+        let mut ctx1 = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(universal::ITEM_YANK), &mut ctx1);
+        let clip_a = ctx1.clipboard().clone();
+        assert_eq!(clip_a.uris, vec![Uri::file("/tmp/clip_bug/a.txt")]);
+
+        // 2. Paste in same dir -> MUST emit Copy AND ClearClipboard (fixing stuck `Y` mark bug!)
+        let mut paste_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default())
+            .with_clipboard(clip_a.clone());
+        view.handle_action(&ActionInvocation::new(universal::ITEM_PASTE), &mut paste_ctx);
+        assert!(paste_ctx.clipboard().is_empty());
+        let paste_cmds = paste_ctx.into_commands();
+        assert!(paste_cmds
+            .iter()
+            .any(|c| matches!(c, ViewCommand::Task(TaskRequest::Copy { .. }))));
+        assert!(paste_cmds
+            .iter()
+            .any(|c| matches!(c, ViewCommand::ClearClipboard)));
+
+        // 3. Re-yanking b.txt replaces a.txt in clipboard cleanly
+        let mut ctx2 = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default())
+            .with_clipboard(clip_a);
+        view.handle_action(&ActionInvocation::new(universal::NAV_DOWN), &mut ctx2);
+        view.handle_action(&ActionInvocation::new(universal::ITEM_YANK), &mut ctx2);
+        assert_eq!(ctx2.clipboard().uris, vec![Uri::file("/tmp/clip_bug/b.txt")]);
+        assert!(!ctx2.clipboard().contains(&Uri::file("/tmp/clip_bug/a.txt")));
+
+        // 4. Pressing Esc (`select.clear`) with no marks clears the clipboard too!
+        let clip_b = ctx2.clipboard().clone();
+        let mut esc_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default())
+            .with_clipboard(clip_b);
+        view.handle_action(&ActionInvocation::new(universal::SELECT_CLEAR), &mut esc_ctx);
+        assert!(esc_ctx.clipboard().is_empty());
+    }
+
+    #[test]
+    fn custom_action_middleware_and_cyclic_bulk_rename_planner() {
+        // 1. Test cyclic swap (a <-> b) and validation errors in `plan_bulk_renames`
+        let dir = Uri::file("/tmp/br");
+        let existing: HashSet<String> = ["a.txt", "b.txt", "keep.txt"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let originals = vec![Uri::file("/tmp/br/a.txt"), Uri::file("/tmp/br/b.txt")];
+
+        // Swap succeeds via 2-phase temp staging (4 steps, zero overwrite)
+        let steps = plan_bulk_renames(
+            &dir,
+            &originals,
+            &["b.txt".into(), "a.txt".into()],
+            &existing,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].from, Uri::file("/tmp/br/a.txt"));
+        assert_eq!(steps[1].from, Uri::file("/tmp/br/b.txt"));
+        assert_eq!(steps[2].to, Uri::file("/tmp/br/b.txt"));
+        assert_eq!(steps[3].to, Uri::file("/tmp/br/a.txt"));
+
+        // Line count mismatch rejected
+        assert!(plan_bulk_renames(&dir, &originals, &["only_one.txt".into()], &existing).is_err());
+        // Duplicate target rejected
+        assert!(
+            plan_bulk_renames(&dir, &originals, &["dup.txt".into(), "dup.txt".into()], &existing)
+                .is_err()
+        );
+        // Collision with untouched existing file rejected
+        assert!(
+            plan_bulk_renames(&dir, &originals, &["keep.txt".into(), "x.txt".into()], &existing)
+                .is_err()
+        );
+
+        // 2. Test user-registered `FilesPlugin::on_action(...)` middleware receives ordered selections
+        let plugin = FilesPlugin::default().on_action("custom.batch", |_inv, actx| {
+            let joined = actx
+                .selected
+                .iter()
+                .filter_map(|u| u.file_name())
+                .collect::<Vec<_>>()
+                .join(",");
+            actx.ctx.set_status(format!("batch:{joined}"));
+            ActionResult::Handled
+        });
+        let mut view = FilesView::new(dir.clone(), FocusId(1), Arc::new(plugin.config), "modern");
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir,
+                result: Ok(vec![
+                    make_entry("/tmp/br", "a.txt", EntryKind::File, 10, 100),
+                    make_entry("/tmp/br", "b.txt", EntryKind::File, 10, 100),
+                ]),
+            },
+            &mut ctx,
+        );
+        view.handle_action(&ActionInvocation::new(universal::SELECT_ALL), &mut ctx);
+        let mut mctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        assert_eq!(
+            view.handle_action(&ActionInvocation::new("custom.batch"), &mut mctx),
+            ActionResult::Handled
+        );
+        assert!(mctx
+            .into_commands()
+            .iter()
+            .any(|c| matches!(c, ViewCommand::SetStatus(s) if s == "batch:a.txt,b.txt")));
+    }
+
+    #[test]
+    fn copy_path_chords_trash_vs_delete_and_preview_scroll() {
+        let dir = Uri::file("/tmp/cp_test");
+        let cfg = Arc::new(FilesConfig::default());
+        let mut view = FilesView::new(dir.clone(), FocusId(1), cfg, "modern");
+        let mut init_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir,
+                result: Ok(vec![make_entry(
+                    "/tmp/cp_test",
+                    "hello.rs",
+                    EntryKind::File,
+                    10,
+                    100,
+                )]),
+            },
+            &mut init_ctx,
+        );
+
+        // Copy path / filename / stem / dir
+        for (action, expected) in [
+            (ACTION_COPY_PATH, "/tmp/cp_test/hello.rs"),
+            (ACTION_COPY_FILENAME, "hello.rs"),
+            (ACTION_COPY_STEM, "hello"),
+            (ACTION_COPY_DIR, "/tmp/cp_test"),
+        ] {
+            let mut c = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+            view.handle_action(&ActionInvocation::new(action), &mut c);
+            assert!(c
+                .into_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, ViewCommand::CopySystemClipboard(t) if t == expected)));
+        }
+
+        // `d` -> Trash (`TaskRequest::Trash`); `D` -> permanent Delete (`TaskRequest::Remove`)
+        let mut tctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(universal::ITEM_TRASH), &mut tctx);
+        view.on_editor_submitted("y".into(), &mut tctx);
+        assert!(tctx
+            .into_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, ViewCommand::Task(TaskRequest::Trash { .. }))));
+
+        let mut dctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(universal::ITEM_DELETE), &mut dctx);
+        view.on_editor_submitted("y".into(), &mut dctx);
+        assert!(dctx
+            .into_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, ViewCommand::Task(TaskRequest::Remove { .. }))));
+
+        // Preview scroll (`J`/`K`) adjusts scroll offset and resets on stale gen check
+        let mut pctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(ACTION_PREVIEW_DOWN), &mut pctx);
+        assert_eq!(view.preview_scroll, 5);
+        view.handle_action(&ActionInvocation::new(ACTION_PREVIEW_UP), &mut pctx);
+        assert_eq!(view.preview_scroll, 0);
+    }
+
+    #[test]
+    fn image_previewer_uses_sync_fast_path_with_zero_async_tasks() {
+        let dir = Uri::file("/tmp/img_sync");
+        let cfg = Arc::new(FilesConfig::default());
+        let mut view = FilesView::new(dir.clone(), FocusId(1), cfg, "modern");
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir,
+                result: Ok(vec![make_entry(
+                    "/tmp/img_sync",
+                    "wallpaper.png",
+                    EntryKind::File,
+                    4_000_000,
+                    100,
+                )]),
+            },
+            &mut ctx,
+        );
+        // Zero `RunVfsTask` spawned for `ImagePreviewer`—`UiNode::Image` is ready immediately!
+        assert!(!ctx
+            .into_commands()
+            .iter()
+            .any(|c| matches!(c, ViewCommand::Task(TaskRequest::RunVfsTask { .. }))));
+        assert!(matches!(view.preview, PreviewState::Node(UiNode::Image { .. })));
+    }
+
+    #[test]
+    fn highlight_search_preserves_rows_jumps_n_and_preload_populates_neighbors() {
+        use glyphst_sdk::{ShellChromeConfig, WindowId};
+
+        let dir = Uri::file("/tmp/search_test");
+        let cfg = Arc::new(FilesConfig::default());
+        let mut view = FilesView::new(dir.clone(), FocusId(1), cfg, "modern");
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsListResult {
+                tag: "current".into(),
+                uri: dir,
+                result: Ok(vec![
+                    make_entry("/tmp/search_test", "alpha.png", EntryKind::File, 100, 100),
+                    make_entry("/tmp/search_test", "beta_target.jpg", EntryKind::File, 100, 100),
+                    make_entry("/tmp/search_test", "gamma.webp", EntryKind::File, 100, 100),
+                    make_entry("/tmp/search_test", "zeta_target.rs", EntryKind::File, 100, 100),
+                ]),
+            },
+            &mut ctx,
+        );
+
+        // Adjacent image preload populates [+1, +2] while hovering alpha.png!
+        let rctx = RenderCtx {
+            window_id: WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 100,
+            viewport_height: 20,
+            terminal_caps: TerminalCaps::default(),
+            chrome: ShellChromeConfig::default(),
+            clipboard: FileClipboardState::default(),
+        };
+        if let UiNode::Split { children, .. } = view.render(&rctx) {
+            if let UiNode::Image { preload, .. } = &children[2] {
+                assert_eq!(
+                    preload,
+                    &vec![
+                        Uri::file("/tmp/search_test/beta_target.jpg"),
+                        Uri::file("/tmp/search_test/gamma.webp"),
+                    ]
+                );
+            } else {
+                panic!("expected UiNode::Image preview");
+            }
+        }
+
+        // `/` (`SEARCH_START`) highlights matches WITHOUT hiding non-matching rows and jumps to first hit!
+        view.handle_action(&ActionInvocation::new(universal::SEARCH_START), &mut ctx);
+        view.on_editor_submitted("target".into(), &mut ctx);
+        assert_eq!(view.visible_entries().len(), 4);
+        assert_eq!(view.hovered_entry().unwrap().name, "beta_target.jpg");
+
+        // Rendered row contains highlighted span with ModeLeader background!
+        if let UiNode::Split { children, .. } = view.render(&rctx)
+            && let UiNode::VirtualList { items, .. } = &children[1]
+        {
+            let has_hl = items[1].elements.iter().any(|e| {
+                matches!(
+                    e,
+                    RowElement::Text(s) if s.text == "target" && s.bg == Some(ThemeToken::ModeLeader.into())
+                )
+            });
+            assert!(has_hl, "expected highlighted 'target' span in filename row");
+        }
+
+        // `n` (`SEARCH_NEXT`) jumps to zeta_target.rs; `N` (`SEARCH_PREV`) jumps back to beta_target.jpg!
+        view.handle_action(&ActionInvocation::new(universal::SEARCH_NEXT), &mut ctx);
+        assert_eq!(view.hovered_entry().unwrap().name, "zeta_target.rs");
+        view.handle_action(&ActionInvocation::new(universal::SEARCH_PREV), &mut ctx);
+        assert_eq!(view.hovered_entry().unwrap().name, "beta_target.jpg");
+
+        // `Esc` (`SELECT_CLEAR`) clears the search highlight cleanly!
+        view.handle_action(&ActionInvocation::new(universal::SELECT_CLEAR), &mut ctx);
+        assert!(view.search_query.is_empty());
     }
 }

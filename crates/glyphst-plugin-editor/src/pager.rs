@@ -9,9 +9,8 @@ use glyphst_sdk::{
 };
 use std::cell::Cell;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const ACTION_PAGER_QUIT: &str = "pager.quit";
 pub const ACTION_PAGER_EDIT: &str = "pager.edit";
 pub const ACTION_PAGER_HALF_DOWN: &str = "pager.half_down";
 pub const ACTION_PAGER_HALF_UP: &str = "pager.half_up";
@@ -105,7 +104,7 @@ impl PagerView {
             highlights: Vec::new(),
             scroll_row: 0,
             scroll_col: 0,
-            soft_wrap: false,
+            soft_wrap: true,
             last_content_width: Cell::new(80),
             last_visible_rows: Cell::new(24),
             markdown_reader_mode: false,
@@ -217,77 +216,117 @@ impl PagerView {
         ));
     }
 
-    fn render_bat_lines(&self, visible_rows: usize) -> Vec<Vec<StyledSpan>> {
+    fn render_bat_lines(&self, visible_rows: usize, content_width: usize) -> Vec<Vec<StyledSpan>> {
         let total = self.lines.len().max(1);
         let digits = total.to_string().len().max(3);
         let q_lower = self.search_query.to_lowercase();
         let mut rendered = Vec::with_capacity(visible_rows);
+        let max_w = content_width.max(1);
 
-        for (offset, line) in self
-            .lines
-            .iter()
-            .skip(self.scroll_row)
-            .take(visible_rows)
-            .enumerate()
-        {
+        for (offset, line) in self.lines.iter().skip(self.scroll_row).enumerate() {
+            if rendered.len() >= visible_rows {
+                break;
+            }
             let line_idx = self.scroll_row + offset;
             let is_match_line = !q_lower.is_empty() && line.to_lowercase().contains(&q_lower);
-            let mut spans = vec![
-                StyledSpan::plain(format!(" {:>digits$} ", line_idx + 1)).fg(if is_match_line {
-                    ThemeToken::ModeLeader
-                } else {
-                    ThemeToken::FgMuted
-                }),
-                StyledSpan::plain("│ ").fg(ThemeToken::BorderSubtle),
-            ];
-
             let chars: Vec<char> = line.chars().collect();
-            let start_col = self.scroll_col.min(chars.len());
             let line_hl = self.highlights.get(line_idx);
-
-            if start_col >= chars.len() {
-                rendered.push(spans);
-                continue;
-            }
-
-            // Compute match char ranges on this line for search highlighting
             let match_ranges = if !q_lower.is_empty() {
                 find_char_match_ranges(line, &q_lower)
             } else {
                 Vec::new()
             };
 
-            let mut run = String::new();
-            let mut run_fg: Option<ThemeToken> = None;
-            let mut run_match = false;
+            let segments: Vec<(usize, usize)> = if self.soft_wrap {
+                wrap_chars_to_width(&chars, max_w)
+            } else {
+                let start = self.scroll_col.min(chars.len());
+                vec![(start, chars.len())]
+            };
 
-            for (col, &ch) in chars.iter().enumerate().skip(start_col) {
-                let mut fg_tok: Option<ThemeToken> = None;
-                if let Some(hls) = line_hl {
-                    for &(s, e, tok) in hls {
-                        if col >= s && col < e {
-                            fg_tok = Some(tok);
-                            break;
+            for (seg_idx, (seg_start, seg_end)) in segments.into_iter().enumerate() {
+                if rendered.len() >= visible_rows {
+                    break;
+                }
+                let mut spans = if seg_idx == 0 {
+                    vec![
+                        StyledSpan::plain(format!(" {:>digits$} ", line_idx + 1)).fg(
+                            if is_match_line {
+                                ThemeToken::ModeLeader
+                            } else {
+                                ThemeToken::FgMuted
+                            },
+                        ),
+                        StyledSpan::plain("│ ").fg(ThemeToken::BorderSubtle),
+                    ]
+                } else {
+                    vec![
+                        StyledSpan::plain(format!(" {:>digits$} ", "")).fg(ThemeToken::FgMuted),
+                        StyledSpan::plain("┆ ").fg(ThemeToken::BorderSubtle),
+                    ]
+                };
+
+                if seg_start >= seg_end {
+                    rendered.push(spans);
+                    continue;
+                }
+
+                let mut run = String::new();
+                let mut run_fg: Option<ThemeToken> = None;
+                let mut run_match = false;
+
+                for (col, &ch) in chars.iter().enumerate().take(seg_end).skip(seg_start) {
+                    let mut fg_tok: Option<ThemeToken> = None;
+                    if let Some(hls) = line_hl {
+                        for &(s, e, tok) in hls {
+                            if col >= s && col < e {
+                                fg_tok = Some(tok);
+                                break;
+                            }
                         }
                     }
-                }
-                let in_match = match_ranges.iter().any(|&(ms, me)| col >= ms && col < me);
+                    let in_match = match_ranges.iter().any(|&(ms, me)| col >= ms && col < me);
 
-                if !run.is_empty() && (fg_tok != run_fg || in_match != run_match) {
-                    spans.push(build_pager_span(std::mem::take(&mut run), run_fg, run_match));
+                    if !run.is_empty() && (fg_tok != run_fg || in_match != run_match) {
+                        spans.push(build_pager_span(std::mem::take(&mut run), run_fg, run_match));
+                    }
+                    run.push(ch);
+                    run_fg = fg_tok;
+                    run_match = in_match;
                 }
-                run.push(ch);
-                run_fg = fg_tok;
-                run_match = in_match;
+                if !run.is_empty() {
+                    spans.push(build_pager_span(run, run_fg, run_match));
+                }
+                rendered.push(spans);
             }
-            if !run.is_empty() {
-                spans.push(build_pager_span(run, run_fg, run_match));
-            }
-            rendered.push(spans);
         }
 
         rendered
     }
+}
+
+fn wrap_chars_to_width(chars: &[char], max_width: usize) -> Vec<(usize, usize)> {
+    if chars.is_empty() {
+        return vec![(0, 0)];
+    }
+    let limit = max_width.max(1);
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut width = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(usize::from(ch == '\t'));
+        if width > 0 && width + cw > limit {
+            segments.push((start, i));
+            start = i;
+            width = cw;
+        } else {
+            width += cw;
+        }
+    }
+    if start < chars.len() {
+        segments.push((start, chars.len()));
+    }
+    segments
 }
 
 fn build_pager_span(text: String, fg: Option<ThemeToken>, is_match: bool) -> StyledSpan {
@@ -424,7 +463,7 @@ impl PluginView for PagerView {
                         self.uri.file_name().unwrap_or(self.uri.path())
                     ))
                     .bold()],
-                    vec![StyledSpan::plain(format!("Size: {sz} bytes (press q to return)")).dim()],
+                    vec![StyledSpan::plain(format!("Size: {sz} bytes (press q to close)")).dim()],
                 ],
                 scroll_offset: 0,
                 wrap: true,
@@ -456,11 +495,13 @@ impl PluginView for PagerView {
         self.last_content_width.set(content_width);
         self.last_visible_rows.set(vis_rows);
 
-        let lines = self.render_bat_lines(vis_rows);
+        let lines = self.render_bat_lines(vis_rows, content_width);
+        // `render_bat_lines` already performs gutter-preserving visual wrapping so the line-number
+        // column stays aligned; keep `Paragraph` wrap disabled so Ratatui never wraps into col 0.
         UiNode::RichText {
             lines,
             scroll_offset: 0,
-            wrap: self.soft_wrap,
+            wrap: false,
             bg: Some(ThemeToken::BgPanel.into()),
             border: None,
             title: None,
@@ -522,10 +563,6 @@ impl PluginView for PagerView {
                 self.clamp_horizontal_scroll();
                 ActionResult::Handled
             }
-            ACTION_PAGER_QUIT => {
-                ctx.pop_buffer();
-                ActionResult::Handled
-            }
             ACTION_PAGER_TOGGLE_WRAP => {
                 self.soft_wrap = !self.soft_wrap;
                 if self.soft_wrap {
@@ -571,11 +608,11 @@ impl PluginView for PagerView {
                 self.search_prompt = Some(ed);
                 ActionResult::Handled
             }
-            ACTION_PAGER_SEARCH_NEXT => {
+            ACTION_PAGER_SEARCH_NEXT | universal::SEARCH_NEXT => {
                 self.jump_match(true, ctx);
                 ActionResult::Handled
             }
-            ACTION_PAGER_SEARCH_PREV => {
+            ACTION_PAGER_SEARCH_PREV | universal::SEARCH_PREV => {
                 self.jump_match(false, ctx);
                 ActionResult::Handled
             }

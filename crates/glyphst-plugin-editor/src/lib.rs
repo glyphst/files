@@ -6,7 +6,7 @@ use crate::highlight::TreeSitterHighlighter;
 use crate::markdown::render_markdown_reader;
 use crate::pager::{
     PagerViewFactory, ACTION_PAGER_EDIT, ACTION_PAGER_HALF_DOWN, ACTION_PAGER_HALF_UP,
-    ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP, ACTION_PAGER_QUIT, ACTION_PAGER_SEARCH_NEXT,
+    ACTION_PAGER_PAGE_DOWN, ACTION_PAGER_PAGE_UP, ACTION_PAGER_SEARCH_NEXT,
     ACTION_PAGER_SEARCH_PREV, ACTION_PAGER_TOGGLE_MD, ACTION_PAGER_TOGGLE_WRAP,
 };
 use glyphst_edit::{Selection, TextEditorState};
@@ -22,6 +22,7 @@ pub use pager::PagerView;
 
 pub const ACTION_SAVE: &str = "editor.save";
 pub const ACTION_TOGGLE_MD_READER: &str = "editor.toggle_markdown_reader";
+pub const ACTION_TOGGLE_WRAP: &str = "editor.toggle_wrap";
 
 /// Code & Markdown editor + `bat`/`less`-style `PagerView` plugin powered by `glyphst-edit` + `tree-sitter`.
 #[derive(Debug, Clone, Default)]
@@ -42,7 +43,7 @@ impl AppPlugin for EditorPlugin {
         let actions = [
             (ACTION_SAVE, "Save active editor buffer to its VFS URI", "editor"),
             (ACTION_TOGGLE_MD_READER, "Toggle formatted Markdown Reader mode", "editor"),
-            (ACTION_PAGER_QUIT, "Close pager and return to previous buffer", "pager"),
+            (ACTION_TOGGLE_WRAP, "Toggle soft line wrapping inside EditorView", "editor"),
             (ACTION_PAGER_EDIT, "Switch from pager into EditorView at current line", "pager"),
             (ACTION_PAGER_HALF_DOWN, "Scroll half-page down in pager", "pager"),
             (ACTION_PAGER_HALF_UP, "Scroll half-page up in pager", "pager"),
@@ -66,14 +67,22 @@ impl AppPlugin for EditorPlugin {
             Box::new(|km| {
                 // EditorView bindings
                 km.bind("view == 'editor'", "ctrl-s", ACTION_SAVE)
+                    .bind("view == 'editor'", "ctrl-q", universal::VIEW_QUIT)
+                    .bind("view == 'editor'", "alt-Q", universal::VIEW_FORCE_QUIT)
                     .bind("view == 'editor'", "alt-p", ACTION_TOGGLE_MD_READER)
+                    .bind("view == 'editor'", "alt-r", ACTION_TOGGLE_WRAP)
+                    .bind("view == 'editor' && mode == 'normal'", "w", ACTION_TOGGLE_WRAP)
                     .bind(
                         "view == 'editor' && mode == 'normal'",
                         "space m p",
                         ACTION_TOGGLE_MD_READER,
                     )
-                    // PagerView (`less` / `bat`) bindings
-                    .bind("view == 'pager' && mode == 'normal'", "q", ACTION_PAGER_QUIT)
+                    .bind(
+                        "view == 'editor' && mode == 'normal'",
+                        "space m w",
+                        ACTION_TOGGLE_WRAP,
+                    )
+                    // PagerView (`less` / `bat`) bindings (`q` / `Q` inherited from universal `view.quit`)
                     .bind("view == 'pager' && mode == 'normal'", "e", ACTION_PAGER_EDIT)
                     .bind("view == 'pager' && mode == 'normal'", "i", ACTION_PAGER_EDIT)
                     .bind("view == 'pager' && mode == 'normal'", "d", ACTION_PAGER_HALF_DOWN)
@@ -242,7 +251,11 @@ impl PluginView for EditorView {
             .doc
             .char_to_line_col(self.editor.doc.selections().primary().head);
         let lang = self.language.unwrap_or("text");
-        Some(format!("Ln {}, Col {}  [{lang}]", line + 1, col + 1))
+        if self.editor.soft_wrap && !self.markdown_reader_mode {
+            Some(format!("Ln {}, Col {}  [{lang}] [wrap]", line + 1, col + 1))
+        } else {
+            Some(format!("Ln {}, Col {}  [{lang}]", line + 1, col + 1))
+        }
     }
 
     fn is_dirty(&self) -> bool {
@@ -279,7 +292,9 @@ impl PluginView for EditorView {
             self.pending_dirty_restore = Some(content);
         } else {
             let scheme = self.editor.scheme_id().to_string();
+            let wrap = self.editor.soft_wrap;
             self.editor = TextEditorState::multi_line("", &scheme);
+            self.editor.soft_wrap = wrap;
             self.editor.doc.insert_str(&content);
             self.cached_text_snapshot.clear();
             self.refresh_highlights_if_needed();
@@ -351,6 +366,18 @@ impl PluginView for EditorView {
                 }
                 ActionResult::Handled
             }
+            ACTION_TOGGLE_WRAP => {
+                self.editor.soft_wrap = !self.editor.soft_wrap;
+                if self.editor.soft_wrap {
+                    self.editor.scroll_col = 0;
+                }
+                ctx.set_status(if self.editor.soft_wrap {
+                    "Editor soft wrap enabled"
+                } else {
+                    "Editor soft wrap disabled"
+                });
+                ActionResult::Handled
+            }
             universal::NAV_DOWN if self.markdown_reader_mode => {
                 self.reader_scroll = self.reader_scroll.saturating_add(1);
                 ActionResult::Handled
@@ -379,9 +406,11 @@ impl PluginView for EditorView {
         match msg {
             ViewMessage::VfsReadResult { tag, result, .. } if tag == "load" => {
                 self.loading = false;
+                let wrap = self.editor.soft_wrap;
                 if let Some(dirty_text) = self.pending_dirty_restore.take() {
                     let scheme = self.editor.scheme_id().to_string();
                     self.editor = TextEditorState::multi_line("", &scheme);
+                    self.editor.soft_wrap = wrap;
                     self.editor.doc.insert_str(&dirty_text);
                     self.cached_text_snapshot.clear();
                     self.refresh_highlights_if_needed();
@@ -391,6 +420,7 @@ impl PluginView for EditorView {
                             let text = String::from_utf8_lossy(&bytes).to_string();
                             let scheme = self.editor.scheme_id().to_string();
                             self.editor = TextEditorState::multi_line(&text, &scheme);
+                            self.editor.soft_wrap = wrap;
                             self.cached_text_snapshot.clear();
                             self.refresh_highlights_if_needed();
                         }
@@ -477,7 +507,26 @@ mod tests {
         };
         let _ = pager.render(&rctx_wide);
 
-        // Short lines do NOT overflow 80-col viewport -> NAV_RIGHT stays at 0!
+        // Soft wrap is ON by default in PagerView!
+        assert!(pager.is_soft_wrap());
+        let rctx_narrow = RenderCtx {
+            window_id: WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 20,
+            viewport_height: 20,
+            terminal_caps: TerminalCaps::default(),
+            chrome: ShellChromeConfig::default(),
+            clipboard: FileClipboardState::default(),
+        };
+        // Wrapped output must keep left line-number gutter aligned (continuation row uses `┆ `, never col 0 text!)
+        if let UiNode::RichText { lines, wrap, .. } = pager.render(&rctx_narrow) {
+            assert!(!wrap, "Pager performs gutter-aware wrapping itself");
+            assert!(lines.len() >= 4, "long line should wrap into multiple visual rows");
+            assert!(lines.iter().any(|row| row.iter().any(|s| s.text == "┆ ")));
+        } else {
+            panic!("expected RichText from PagerView");
+        }
         assert_eq!(pager.max_horizontal_scroll(), 0);
         pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
         assert_eq!(pager.scroll_col(), 0);
@@ -490,11 +539,9 @@ mod tests {
             .iter()
             .any(|c| matches!(c, ViewCommand::PopBuffer)));
 
-        // Narrow viewport (20 cols -> content_width = 13) causes `fn target_fn() {}` (17 chars) to overflow!
-        let rctx_narrow = RenderCtx {
-            viewport_width: 20,
-            ..rctx_wide
-        };
+        // Disabling soft wrap enables horizontal scroll when lines overflow narrow viewport!
+        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_TOGGLE_WRAP), &mut ctx);
+        assert!(!pager.is_soft_wrap());
         let _ = pager.render(&rctx_narrow);
         assert_eq!(pager.max_horizontal_scroll(), 4);
         pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
@@ -505,12 +552,14 @@ mod tests {
         pager.handle_action(&ActionInvocation::new(universal::NAV_LEFT), &mut ctx);
         assert_eq!(pager.scroll_col(), 0);
 
-        // Enabling soft-wrap disables horizontal scroll even in narrow viewport!
+        // Short lines do NOT overflow 80-col viewport -> NAV_RIGHT stays at 0!
+        let _ = pager.render(&rctx_wide);
+        assert_eq!(pager.max_horizontal_scroll(), 0);
+
+        // Re-enabling soft wrap resets horizontal scroll to 0!
         pager.handle_action(&ActionInvocation::new(ACTION_PAGER_TOGGLE_WRAP), &mut ctx);
         assert!(pager.is_soft_wrap());
         assert_eq!(pager.max_horizontal_scroll(), 0);
-        pager.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
-        assert_eq!(pager.scroll_col(), 0);
 
         // Search via `/` -> jumps to line 2 (`target_fn`)
         pager.handle_action(&ActionInvocation::new(universal::SEARCH_START), &mut ctx);
@@ -531,12 +580,54 @@ mod tests {
             } if v == "editor"
         )));
 
-        // Pressing `q` (`pager.quit`) pops back cleanly!
+        // Shared `view.quit` bubbles to `GlyphstApp` for uniform pop-or-close-split dismissal!
         let mut quit_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
-        pager.handle_action(&ActionInvocation::new(ACTION_PAGER_QUIT), &mut quit_ctx);
-        assert!(quit_ctx
-            .into_commands()
-            .iter()
-            .any(|c| matches!(c, ViewCommand::PopBuffer)));
+        assert_eq!(
+            pager.handle_action(&ActionInvocation::new(universal::VIEW_QUIT), &mut quit_ctx),
+            ActionResult::Ignored
+        );
+    }
+
+    #[test]
+    fn editor_view_soft_wrap_default_on_and_toggleable() {
+        use glyphst_sdk::{FileClipboardState, ShellChromeConfig, WindowId};
+
+        let hl = Arc::new(TreeSitterHighlighter::new());
+        let uri = Uri::file("/tmp/wrap.rs");
+        let mut editor = EditorView::new(uri.clone(), FocusId(1), "modern", hl);
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+
+        editor.on_message(
+            ViewMessage::VfsReadResult {
+                tag: "load".into(),
+                uri,
+                result: Ok(b"let very_long_identifier = 1234567890;\n".to_vec()),
+            },
+            &mut ctx,
+        );
+
+        let rctx = RenderCtx {
+            window_id: WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 24,
+            viewport_height: 10,
+            terminal_caps: TerminalCaps::default(),
+            chrome: ShellChromeConfig::default(),
+            clipboard: FileClipboardState::default(),
+        };
+
+        assert!(editor.pane_status_right().unwrap().contains("[wrap]"));
+        match editor.render(&rctx) {
+            UiNode::TextEditor(ed) => assert!(ed.soft_wrap),
+            _ => panic!("expected TextEditor"),
+        }
+
+        editor.handle_action(&ActionInvocation::new(ACTION_TOGGLE_WRAP), &mut ctx);
+        assert!(!editor.pane_status_right().unwrap().contains("[wrap]"));
+        match editor.render(&rctx) {
+            UiNode::TextEditor(ed) => assert!(!ed.soft_wrap),
+            _ => panic!("expected TextEditor"),
+        }
     }
 }

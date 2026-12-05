@@ -6,9 +6,18 @@ description = "Ratatui + Crossterm TUI frontend for glyphst-files"
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 crossterm.workspace = true
+fast_image_resize.workspace = true
 glyphst-core.workspace = true
 glyphst-sdk.workspace = true
+image.workspace = true
 ratatui.workspace = true
+ratatui-image.workspace = true
+resvg.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true
+
+[features]
+default = []
+avif-native = ["image/avif-native"]

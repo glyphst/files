@@ -9,7 +9,7 @@ use crate::theme::ThemeToken;
 use crate::ui::{DockOverlay, EditorRenderData, FocusId, ShellChromeConfig, UiNode};
 use crate::uri::Uri;
 use crate::vfs::{
-    Badge, ClipboardOp, FileClipboardState, MetadataFetcher, VfsEntry, VfsProvider,
+    Badge, ClipboardOp, FileClipboardState, MetadataFetcher, VfsClient, VfsEntry, VfsProvider,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,15 +119,50 @@ pub enum ViewMessage {
         parent: Uri,
         updates: Vec<(Uri, Vec<Badge>)>,
     },
+    /// Delivered internally when an editable virtual buffer's `on_save` hook succeeds.
+    VirtualSaveApplied {
+        uri: Uri,
+        outcome: VirtualSaveOutcome,
+    },
     Custom(Box<dyn Any + Send>),
+}
+
+/// Outcome returned by an editable virtual buffer's `on_save` commit handler.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualSaveOutcome {
+    pub status: Option<String>,
+    pub close_buffer: bool,
+    pub events: Vec<AppEvent>,
+}
+
+/// Async commit handler executed when a user saves (`Ctrl-s`) a Plan 9 virtual buffer.
+pub type VirtualSaveFuture =
+    Pin<Box<dyn Future<Output = Result<VirtualSaveOutcome, String>> + Send>>;
+pub type VirtualSaveHandler =
+    Arc<dyn Fn(String, Arc<dyn VfsClient>) -> VirtualSaveFuture + Send + Sync>;
+
+/// Specification for opening a Plan 9 virtual/scratch buffer (read-only or editable with save hook).
+pub struct VirtualBufferSpec {
+    pub name: String,
+    pub content: String,
+    pub preferred_view: Option<String>,
+    pub target: OpenTarget,
+    /// When `true`, dismissing via `view.quit` / `view.force_quit` automatically kills the buffer
+    /// and removes its backing `scratch:///` entry.
+    pub ephemeral: bool,
+    pub on_save: Option<VirtualSaveHandler>,
 }
 
 /// Boxed cancellable async job factory registered with `TaskRequest::RunJob`.
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<ViewMessage, String>> + Send>>;
 pub type JobTaskFn = Box<dyn FnOnce(JobId, CancelFlag) -> JobFuture + Send>;
 
+/// Silent async VFS task (e.g., pluggable previewers) that does not spam `JobManager`.
+pub type VfsTaskFuture = Pin<Box<dyn Future<Output = ViewMessage> + Send>>;
+pub type VfsTaskFn = Box<dyn FnOnce(Arc<dyn VfsClient>) -> VfsTaskFuture + Send>;
+
 /// Background async requests a `PluginView` can enqueue on the Kernel scheduler.
-/// Long-running mutations (`WriteFile`, `Copy`, `Remove`, `Rename`, `RunJob`) are tracked in `JobManager`.
+/// Long-running mutations (`WriteFile`, `Copy`, `Remove`, `Trash`, `Rename`, `RunJob`) are tracked in `JobManager`.
 pub enum TaskRequest {
     ListDir {
         buffer_id: BufferId,
@@ -160,6 +195,11 @@ pub enum TaskRequest {
         tag: String,
         uri: Uri,
     },
+    Trash {
+        buffer_id: BufferId,
+        tag: String,
+        uri: Uri,
+    },
     Rename {
         buffer_id: BufferId,
         tag: String,
@@ -180,6 +220,11 @@ pub enum TaskRequest {
         cancellable: bool,
         task: JobTaskFn,
     },
+    /// Lightweight background VFS task (e.g. pluggable previewers) without creating a `JobRecord`.
+    RunVfsTask {
+        buffer_id: BufferId,
+        task: VfsTaskFn,
+    },
 }
 
 /// Side-effect commands emitted by a `PluginView` toward the Core Workspace Shell.
@@ -197,8 +242,16 @@ pub enum ViewCommand {
         language: Option<String>,
         target: OpenTarget,
     },
+    /// Open an editable or read-only Plan 9 virtual buffer with optional `on_save` commit handler.
+    OpenVirtualBuffer(VirtualBufferSpec),
     /// Pop the active window back to the previous buffer on its history stack (Emacs-style!).
     PopBuffer,
+    /// Smart view dismissal (pop back stack, or close split window; optionally kill buffer).
+    DismissView {
+        kill_buffer: bool,
+    },
+    /// Copy plain text into the host OS clipboard / OSC 52 terminal clipboard.
+    CopySystemClipboard(String),
     SetStatus(String),
     SetError(String),
     EmitEvent(AppEvent),
@@ -210,7 +263,7 @@ pub enum ViewCommand {
     },
     /// Update the Kernel-shared file clipboard (enables cross-pane and cross-tab copy/cut/paste).
     SetClipboard(FileClipboardState),
-    /// Clear the Kernel-shared file clipboard (e.g., after a successful Cut+Paste move).
+    /// Clear the Kernel-shared file clipboard (e.g., after a successful Copy/Cut+Paste).
     ClearClipboard,
     Task(TaskRequest),
 }
@@ -287,6 +340,19 @@ impl ViewCtx {
         self.commands.push(ViewCommand::PopBuffer);
     }
 
+    pub fn dismiss_view(&mut self, kill_buffer: bool) {
+        self.commands.push(ViewCommand::DismissView { kill_buffer });
+    }
+
+    pub fn open_virtual_buffer(&mut self, spec: VirtualBufferSpec) {
+        self.commands.push(ViewCommand::OpenVirtualBuffer(spec));
+    }
+
+    pub fn copy_system_clipboard(&mut self, text: impl Into<String>) {
+        self.commands
+            .push(ViewCommand::CopySystemClipboard(text.into()));
+    }
+
     pub fn open_context_menu(&mut self, base: ContextMenuSpec, context: MenuContext) {
         self.commands
             .push(ViewCommand::OpenContextMenu { base, context });
@@ -347,6 +413,22 @@ impl ViewCtx {
             tag: tag.into(),
             uri,
         }));
+    }
+
+    pub fn trash_uri(&mut self, tag: impl Into<String>, uri: Uri) {
+        self.commands.push(ViewCommand::Task(TaskRequest::Trash {
+            buffer_id: self.buffer_id,
+            tag: tag.into(),
+            uri,
+        }));
+    }
+
+    pub fn run_vfs_task(&mut self, task: VfsTaskFn) {
+        self.commands
+            .push(ViewCommand::Task(TaskRequest::RunVfsTask {
+                buffer_id: self.buffer_id,
+                task,
+            }));
     }
 
     pub fn rename_uri(&mut self, tag: impl Into<String>, from: Uri, to: Uri) {

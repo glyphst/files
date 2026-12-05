@@ -16,10 +16,11 @@ use glyphst_sdk::{
     EditRouteOutcome, EditTarget, FileClipboardState, FocusId, GlobalPluginHook, JobStatus,
     KeyCode, KeyContext, KeyStroke, KeymapBuilder, OpenTarget, PluginGroup, PluginRegistrar,
     PluginView, RenderCtx, ShellChromeConfig, SubstringMatcher, TaskRequest, TerminalCaps, Theme,
-    ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, WindowId, themes,
+    ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
+    WindowId, themes,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
@@ -99,6 +100,9 @@ pub struct GlyphstApp {
     actions: Vec<ActionMeta>,
     keymap: KeymapEngine,
     workspace: Option<Workspace>,
+    ephemeral_buffers: HashSet<BufferId>,
+    pending_system_clipboard: Option<String>,
+    last_system_clipboard: Option<String>,
     overlay: Option<ActiveOverlay>,
     status_message: Option<(String, bool)>,
     next_focus_id: u64,
@@ -144,6 +148,9 @@ impl GlyphstApp {
             actions: Vec::new(),
             keymap: KeymapEngine::new(),
             workspace: None,
+            ephemeral_buffers: HashSet::new(),
+            pending_system_clipboard: None,
+            last_system_clipboard: None,
             overlay: None,
             status_message: None,
             next_focus_id: 1,
@@ -247,6 +254,16 @@ impl GlyphstApp {
 
     pub fn clipboard(&self) -> &FileClipboardState {
         &self.clipboard
+    }
+
+    /// Take pending plain text queued for the host OS clipboard / OSC 52 terminal clipboard.
+    pub fn take_pending_system_clipboard(&mut self) -> Option<String> {
+        self.pending_system_clipboard.take()
+    }
+
+    /// Inspect the last text copied via `ViewCommand::CopySystemClipboard` (useful in headless tests).
+    pub fn last_system_clipboard(&self) -> Option<&str> {
+        self.last_system_clipboard.as_deref()
     }
 
     pub fn completion_matcher_id(&self) -> &'static str {
@@ -675,6 +692,21 @@ impl GlyphstApp {
     }
 
     pub fn deliver_message(&mut self, buffer_id: BufferId, msg: ViewMessage) -> Vec<TaskRequest> {
+        if let ViewMessage::VirtualSaveApplied { outcome, .. } = msg {
+            let mut tasks = Vec::new();
+            for ev in outcome.events {
+                tasks.extend(self.broadcast_event(ev));
+            }
+            if outcome.close_buffer {
+                self.dismiss_buffer_by_id(buffer_id, true);
+            }
+            if let Some(status) = outcome.status {
+                self.status_message = Some((status, false));
+            }
+            self.refresh_introspection();
+            return tasks;
+        }
+
         let mut collected = Vec::new();
         let clip = self.clipboard.clone();
         if let Some(ws) = self.workspace.as_mut() {
@@ -1025,6 +1057,7 @@ impl GlyphstApp {
     pub fn spawn_tasks(&self, tasks: Vec<TaskRequest>, tx: &UnboundedSender<(BufferId, ViewMessage)>) {
         for task in tasks {
             let router = self.vfs.clone();
+            let scratch = self.scratch_fs.clone();
             let jobs = self.jobs.clone();
             let tx = tx.clone();
             let ev_tx = self.ipc_event_tx.clone();
@@ -1095,9 +1128,20 @@ impl GlyphstApp {
                         if let Some(ref e) = ev_tx {
                             let _ = e.send(format_ipc_event("job_started", json!(rec)));
                         }
-                        let res = match router.provider_for(&uri) {
-                            Ok(p) => p.write(&uri, &data).await.map_err(|e| e.to_string()),
-                            Err(e) => Err(e.to_string()),
+                        let mut virtual_outcome = None;
+                        let res = if uri.scheme() == "scratch" {
+                            match scratch.write_with_handler(&uri, &data, router.clone()).await {
+                                Ok(opt) => {
+                                    virtual_outcome = opt;
+                                    Ok(())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            match router.provider_for(&uri) {
+                                Ok(p) => p.write(&uri, &data).await.map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
                         };
                         let finished = match &res {
                             Ok(()) => jobs.complete(job_id, format!("Saved {} bytes", data.len())),
@@ -1108,8 +1152,18 @@ impl GlyphstApp {
                         }
                         let _ = tx.send((
                             buffer_id,
-                            ViewMessage::VfsWriteResult { tag, uri, result: res },
+                            ViewMessage::VfsWriteResult {
+                                tag,
+                                uri: uri.clone(),
+                                result: res,
+                            },
                         ));
+                        if let Some(outcome) = virtual_outcome {
+                            let _ = tx.send((
+                                buffer_id,
+                                ViewMessage::VirtualSaveApplied { uri, outcome },
+                            ));
+                        }
                     }
                     TaskRequest::CreateFile {
                         buffer_id,
@@ -1185,6 +1239,38 @@ impl GlyphstApp {
                                     .remove(&uri)
                                     .await
                                     .map(|_| format!("Deleted {}", uri.file_name().unwrap_or("")))
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        };
+                        match &res {
+                            Ok(m) => {
+                                jobs.complete(job_id, m.clone());
+                            }
+                            Err(e) => {
+                                jobs.fail(job_id, e.clone());
+                            }
+                        }
+                        let _ = tx.send((buffer_id, ViewMessage::VfsOpResult { tag, result: res }));
+                    }
+                    TaskRequest::Trash {
+                        buffer_id,
+                        tag,
+                        uri,
+                    } => {
+                        let (job_id, flag, _) = jobs.create_job(
+                            format!("Trash {}", uri.file_name().unwrap_or(uri.path())),
+                            "fs",
+                            true,
+                        );
+                        let res = if flag.is_cancelled() {
+                            Err("Cancelled".into())
+                        } else {
+                            match router.provider_for(&uri) {
+                                Ok(p) => p
+                                    .trash(&uri)
+                                    .await
+                                    .map(|_| format!("Trashed {}", uri.file_name().unwrap_or("")))
                                     .map_err(|e| e.to_string()),
                                 Err(e) => Err(e.to_string()),
                             }
@@ -1290,6 +1376,10 @@ impl GlyphstApp {
                             }
                         }
                     }
+                    TaskRequest::RunVfsTask { buffer_id, task } => {
+                        let msg = task(router.clone()).await;
+                        let _ = tx.send((buffer_id, msg));
+                    }
                 }
             });
         }
@@ -1329,6 +1419,128 @@ impl GlyphstApp {
     ) -> Vec<TaskRequest> {
         let uri = self.scratch_fs.put(name, content.into_bytes());
         self.open_uri_in_workspace_force_new(uri, Some("pager".into()), target, None)
+    }
+
+    fn open_virtual_buffer(&mut self, spec: VirtualBufferSpec) -> Vec<TaskRequest> {
+        let writable = spec.preferred_view.as_deref() == Some("editor") || spec.on_save.is_some();
+        let uri = self.scratch_fs.put_virtual(
+            &spec.name,
+            spec.content.into_bytes(),
+            writable,
+            spec.on_save,
+        );
+        let preferred = spec.preferred_view.or_else(|| Some("editor".into()));
+        let tasks = self.open_uri_in_workspace_force_new(uri, preferred, spec.target, None);
+        if spec.ephemeral
+            && let Some(bid) = self.workspace.as_ref().and_then(|w| w.active_buffer_id())
+        {
+            self.ephemeral_buffers.insert(bid);
+        }
+        tasks
+    }
+
+    fn dismiss_active_view(&mut self, force: bool, force_kill: bool) {
+        let Some((bid, dirty, uri)) = self.workspace.as_ref().and_then(|w| {
+            let bid = w.active_buffer_id()?;
+            let view = w.buffers.get(&bid)?;
+            Some((bid, view.is_dirty(), view.uri()))
+        }) else {
+            return;
+        };
+
+        if !force && dirty {
+            self.status_message = Some((
+                "Unsaved edits — save (Ctrl-s) or force quit (Alt-Q / Q / :view.force_quit)".into(),
+                true,
+            ));
+            return;
+        }
+
+        let kill = force_kill || self.ephemeral_buffers.remove(&bid);
+        if kill {
+            self.scratch_fs.remove_entry(&uri);
+            if let Some(ws) = self.workspace.as_mut() {
+                let active_win = ws.active_window_id();
+                let had_back = ws
+                    .active_windows()
+                    .get(&active_win)
+                    .is_some_and(|w| !w.back_stack.is_empty());
+                if !had_back && ws.active_windows().len() > 1 {
+                    ws.close_active_window();
+                }
+                if ws.buffers.len() > 1 {
+                    let _ = ws.kill_buffer(bid);
+                } else {
+                    self.status_message =
+                        Some(("Cannot dismiss the last remaining buffer".into(), false));
+                    return;
+                }
+            }
+            self.emit_active_focus_ipc();
+            return;
+        }
+
+        if let Some(ws) = self.workspace.as_mut() {
+            if ws.pop_buffer_in_active() || ws.close_active_window() {
+                self.emit_active_focus_ipc();
+            } else {
+                self.status_message =
+                    Some(("Already at root view (use Space q to quit app)".into(), false));
+            }
+        }
+    }
+
+    fn dismiss_buffer_by_id(&mut self, target_bid: BufferId, kill: bool) {
+        let is_active = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.active_buffer_id())
+            == Some(target_bid);
+        if is_active {
+            self.dismiss_active_view(true, kill);
+            return;
+        }
+        let uri = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.buffers.get(&target_bid))
+            .map(|v| v.uri());
+        let should_kill = kill || self.ephemeral_buffers.remove(&target_bid);
+        if should_kill {
+            if let Some(u) = uri {
+                self.scratch_fs.remove_entry(&u);
+            }
+            if let Some(ws) = self.workspace.as_mut()
+                && ws.buffers.len() > 1
+            {
+                let _ = ws.kill_buffer(target_bid);
+            }
+        }
+    }
+
+    fn broadcast_event(&mut self, ev: AppEvent) -> Vec<TaskRequest> {
+        if let AppEvent::BufferSaved { ref uri } = ev {
+            self.emit_ipc("buffer_saved", json!({ "uri": uri.to_string() }));
+        }
+        self.notify_hooks(&ev, Instant::now());
+        let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
+        if let Some(ws) = self.workspace.as_mut() {
+            let ids: Vec<BufferId> = ws.buffers.keys().copied().collect();
+            for bid in ids {
+                let mut ctx = ViewCtx::new(
+                    bid,
+                    self.edit_scheme_id.clone(),
+                    self.terminal_caps.clone(),
+                )
+                .with_clipboard(clip.clone());
+                if let Some(view) = ws.buffers.get_mut(&bid) {
+                    view.on_event(&ev, &mut ctx);
+                }
+                collected.extend(ctx.into_commands());
+            }
+        }
+        self.process_view_commands(collected)
     }
 
     fn notify_hooks(&mut self, event: &AppEvent, now: Instant) {
@@ -1638,6 +1850,14 @@ impl GlyphstApp {
 
     fn handle_shell_action(&mut self, inv: ActionInvocation, _now: Instant) -> Vec<TaskRequest> {
         match inv.id.as_str() {
+            universal::VIEW_QUIT => {
+                self.dismiss_active_view(false, false);
+                Vec::new()
+            }
+            universal::VIEW_FORCE_QUIT => {
+                self.dismiss_active_view(true, false);
+                Vec::new()
+            }
             universal::APP_QUIT => {
                 let dirty_count = self
                     .workspace
@@ -2148,6 +2368,9 @@ impl GlyphstApp {
                 } => {
                     tasks.extend(self.open_scratch_buffer(&title, content, target));
                 }
+                ViewCommand::OpenVirtualBuffer(spec) => {
+                    tasks.extend(self.open_virtual_buffer(spec));
+                }
                 ViewCommand::PopBuffer => {
                     if let Some(ws) = self.workspace.as_mut()
                         && ws.pop_buffer_in_active()
@@ -2155,31 +2378,17 @@ impl GlyphstApp {
                         self.emit_active_focus_ipc();
                     }
                 }
+                ViewCommand::DismissView { kill_buffer } => {
+                    self.dismiss_active_view(true, kill_buffer);
+                }
+                ViewCommand::CopySystemClipboard(text) => {
+                    self.last_system_clipboard = Some(text.clone());
+                    self.pending_system_clipboard = Some(text);
+                }
                 ViewCommand::SetStatus(msg) => self.status_message = Some((msg, false)),
                 ViewCommand::SetError(msg) => self.status_message = Some((msg, true)),
                 ViewCommand::EmitEvent(ev) => {
-                    if let AppEvent::BufferSaved { ref uri } = ev {
-                        self.emit_ipc("buffer_saved", json!({ "uri": uri.to_string() }));
-                    }
-                    self.notify_hooks(&ev, Instant::now());
-                    let mut collected = Vec::new();
-                    let clip = self.clipboard.clone();
-                    if let Some(ws) = self.workspace.as_mut() {
-                        let ids: Vec<BufferId> = ws.buffers.keys().copied().collect();
-                        for bid in ids {
-                            let mut ctx = ViewCtx::new(
-                                bid,
-                                self.edit_scheme_id.clone(),
-                                self.terminal_caps.clone(),
-                            )
-                            .with_clipboard(clip.clone());
-                            if let Some(view) = ws.buffers.get_mut(&bid) {
-                                view.on_event(&ev, &mut ctx);
-                            }
-                            collected.extend(ctx.into_commands());
-                        }
-                    }
-                    tasks.extend(self.process_view_commands(collected));
+                    tasks.extend(self.broadcast_event(ev));
                 }
                 ViewCommand::OpenTransient(spec) => {
                     self.overlay = Some(ActiveOverlay::Transient(spec));
@@ -2370,15 +2579,27 @@ impl GlyphstApp {
 
     fn register_core_actions_and_bindings(&mut self) {
         let core_actions = [
+            (universal::VIEW_QUIT, "Quit/dismiss active plugin view (guards unsaved edits)", "view"),
+            (universal::VIEW_FORCE_QUIT, "Force quit/dismiss active plugin view (discard unsaved)", "view"),
             (universal::APP_QUIT, "Quit glyphst-files (guards unsaved edits)", "shell"),
             (universal::APP_FORCE_QUIT, "Force quit glyphst-files immediately", "shell"),
             (universal::APP_RELOAD, "Recompile & XMonad --resume hot-reload", "shell"),
             (universal::CMD_PALETTE, "Open Minibuffer Command Palette (M-x)", "shell"),
             (universal::HELP_WHICH_KEY, "Search active keybindings (Key Inspector)", "shell"),
             (universal::CONTEXT_MENU_OPEN, "Open context menu for hovered item", "menu"),
+            (universal::SELECT_TOGGLE, "Toggle selection on hovered item and advance", "select"),
+            (universal::SELECT_ALL, "Select all visible items", "select"),
+            (universal::SELECT_INVERT, "Invert selection among visible items", "select"),
+            (universal::SELECT_CLEAR, "Clear visual mode, selections, clipboard, or filter", "select"),
             (universal::ITEM_YANK, "Copy selected/hovered item(s) to shared clipboard", "files"),
             (universal::ITEM_CUT, "Cut selected/hovered item(s) to shared clipboard", "files"),
             (universal::ITEM_PASTE, "Paste/move shared clipboard items into directory", "files"),
+            (universal::ITEM_TRASH, "Move selected/hovered item(s) to OS Trash", "files"),
+            (universal::ITEM_DELETE, "Permanently delete selected/hovered item(s)", "files"),
+            (universal::SEARCH_START, "Highlight search in active view (n/N to jump)", "search"),
+            (universal::SEARCH_NEXT, "Jump to next search match", "search"),
+            (universal::SEARCH_PREV, "Jump to previous search match", "search"),
+            (universal::FILTER_START, "Filter visible entries in active view", "search"),
             (universal::TAB_NEW, "Open a new independent workspace tab", "tab"),
             (universal::TAB_CLOSE, "Close active workspace tab", "tab"),
             (universal::TAB_NEXT, "Switch to next workspace tab", "tab"),
@@ -2457,17 +2678,26 @@ impl GlyphstApp {
             .bind("mode == 'normal'", "ctrl-u", universal::NAV_PAGE_UP)
             .bind("mode == 'normal'", "enter", universal::ITEM_OPEN)
             .bind("mode == 'normal'", "o", universal::ITEM_OPEN_SPLIT)
-            .bind("mode == 'normal'", "m", universal::CONTEXT_MENU_OPEN)
-            .bind("mode == 'normal'", "v", universal::SELECT_TOGGLE)
+            .bind("mode == 'normal'", ".", universal::CONTEXT_MENU_OPEN)
+            .bind("mode == 'normal'", "tab", universal::SELECT_TOGGLE)
+            .bind("mode == 'normal'", "ctrl-a", universal::SELECT_ALL)
+            .bind("mode == 'normal'", "ctrl-r", universal::SELECT_INVERT)
+            .bind("mode == 'normal'", "esc", universal::SELECT_CLEAR)
             .bind("mode == 'normal'", "y", universal::ITEM_YANK)
             .bind("mode == 'normal'", "p", universal::ITEM_PASTE)
-            .bind("mode == 'normal'", "d", universal::ITEM_DELETE)
+            .bind("mode == 'normal'", "d", universal::ITEM_TRASH)
+            .bind("mode == 'normal'", "D", universal::ITEM_DELETE)
             .bind("mode == 'normal'", "a", universal::ITEM_CREATE)
             .bind("mode == 'normal'", "r", universal::ITEM_RENAME)
             .bind("mode == 'normal'", "R", universal::ITEM_REFRESH)
-            .bind("mode == 'normal'", "/", universal::FILTER_START)
+            .bind("mode == 'normal'", "/", universal::SEARCH_START)
+            .bind("mode == 'normal'", "n", universal::SEARCH_NEXT)
+            .bind("mode == 'normal'", "N", universal::SEARCH_PREV)
+            .bind("mode == 'normal'", "f", universal::FILTER_START)
             .bind("mode == 'normal'", "?", universal::HELP_WHICH_KEY)
             .bind("mode == 'normal'", ":", universal::CMD_PALETTE)
+            .bind("mode == 'normal'", "q", universal::VIEW_QUIT)
+            .bind("mode == 'normal'", "Q", universal::VIEW_FORCE_QUIT)
             // Global Leader (`Space`) — Emacs/Spacemacs hierarchy
             .bind_labeled(
                 "mode == 'normal'",

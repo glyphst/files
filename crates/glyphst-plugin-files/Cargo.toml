@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Yazi-style 3-column spatial file browser plugin for glyphst-files"
 
 [dependencies]
+async-trait.workspace = true
 glyphst-edit.workspace = true
 glyphst-sdk.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,7 @@
+use crate::clipboard::SystemClipboard;
+use crate::image_cache::{DecodedImageMsg, ImageManager};
 use crate::input::map_key_event;
-use crate::renderer::render_workspace;
+use crate::renderer::render_workspace_with_images;
 use crate::terminal::TuiTerminal;
 use anyhow::Result;
 use crossterm::event::{self, Event};
@@ -18,12 +20,15 @@ pub enum TuiExit {
 }
 
 /// Run `GlyphstApp` inside a modern Ratatui + Crossterm TUI with Dual-Socket UNIX IPC,
-/// DEC Mode 2026 synchronized rendering, zero-poll plugin wakeups, and XMonad reload support.
+/// DEC Mode 2026 synchronized rendering, zero-poll plugin wakeups, off-thread debounced image previews,
+/// persistent OS/OSC 52 clipboard, and XMonad reload support.
 pub async fn run_tui(
     mut app: GlyphstApp,
     initial_uri: Uri,
     resume_snapshot: Option<SessionSnapshot>,
 ) -> Result<TuiExit> {
+    // Own persistent clipboard OUTSIDE `TuiTerminal` so `TuiTerminal` is ALWAYS restored first on exit!
+    let system_clipboard = SystemClipboard::new();
     let mut tui = TuiTerminal::enter()?;
     app.set_terminal_caps(tui.caps.clone());
 
@@ -31,6 +36,9 @@ pub async fn run_tui(
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
     let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcRequest>();
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<ReloadBuildOutcome>();
+    let (img_tx, mut img_rx) = mpsc::unbounded_channel::<DecodedImageMsg>();
+
+    let mut image_mgr = ImageManager::new(tui.picker.clone(), Some(img_tx));
 
     // Start Hyprland-style Dual-Socket UNIX IPC (`cmd.sock` + `events.sock`)
     let ipc_server = IpcServerHandle::start(default_runtime_dir(), ipc_tx).ok();
@@ -57,6 +65,11 @@ pub async fn run_tui(
     app.spawn_tasks(init_tasks, &msg_tx);
 
     loop {
+        // Flush any queued system clipboard copy (`c c`/`c d`/`c f`/`c n`) via persistent arboard + OSC 52
+        if let Some(clip_text) = app.take_pending_system_clipboard() {
+            system_clipboard.copy(&clip_text, tui.terminal.backend_mut());
+        }
+
         // Trigger background XMonad cargo build if requested via `:app.reload`, `Space r r`, or IPC
         if let Some(cfg) = app.take_reload_build_request() {
             let jobs = app.jobs().clone();
@@ -71,9 +84,12 @@ pub async fn run_tui(
         let snap = app.render_snapshot(size.width, size.height);
         let mut cursor_shape = None;
         tui.draw_synchronized(|frame| {
-            let meta = render_workspace(frame, &snap);
+            let meta = render_workspace_with_images(frame, &snap, Some(&mut image_mgr));
             cursor_shape = meta.cursor_shape;
         })?;
+        // Dispatch immediately if a scheduled image request's debounce window is already elapsed.
+        image_mgr.poll_dispatch(Instant::now());
+
         if let Some(shape) = cursor_shape {
             tui.set_cursor_shape(shape);
         }
@@ -82,7 +98,10 @@ pub async fn run_tui(
             break;
         }
 
-        let next_wakeup = app.next_wakeup();
+        let next_wakeup = [app.next_wakeup(), image_mgr.next_wakeup()]
+            .into_iter()
+            .flatten()
+            .min();
         let sleep_fut = async move {
             if let Some(deadline) = next_wakeup {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
@@ -104,6 +123,9 @@ pub async fn run_tui(
                 let tasks = app.deliver_message(buffer_id, msg);
                 app.spawn_tasks(tasks, &msg_tx);
             }
+            Some(decoded) = img_rx.recv() => {
+                image_mgr.insert_decoded(decoded, Instant::now());
+            }
             Some(req) = ipc_rx.recv() => {
                 let tasks = app.handle_ipc_request(req);
                 app.spawn_tasks(tasks, &msg_tx);
@@ -113,14 +135,17 @@ pub async fn run_tui(
                 app.spawn_tasks(tasks, &msg_tx);
             }
             _ = sleep_fut => {
-                app.tick(Instant::now());
+                let now = Instant::now();
+                app.tick(now);
+                image_mgr.poll_dispatch(now);
             }
         }
     }
 
-    // Explicitly restore terminal & remove IPC sockets BEFORE any `execve` reload!
+    // Explicitly restore terminal & remove IPC sockets BEFORE dropping persistent clipboard or `execve` reload!
     drop(tui);
     drop(ipc_server);
+    drop(system_clipboard);
 
     if let Some(exec_req) = app.take_pending_reload_exec() {
         Ok(TuiExit::Reload(exec_req))
