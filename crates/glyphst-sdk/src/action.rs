@@ -138,6 +138,7 @@ pub mod universal {
 
     pub const EDIT_SWITCH_SCHEME: &str = "edit.switch_scheme";
     pub const THEME_CYCLE: &str = "theme.cycle";
+    pub const APP_HOME: &str = "app.home";
     pub const APP_RELOAD: &str = "app.reload";
     pub const APP_QUIT: &str = "app.quit";
     pub const APP_FORCE_QUIT: &str = "app.force_quit";

@@ -204,6 +204,49 @@ impl VfsProvider for GitVfsProvider {
                 .map_err(VfsError::Other);
         }
 
+        if uri.authority == "summary" {
+            let abs = PathBuf::from(uri.path());
+            let Some(repo) = find_repo_root(&abs) else {
+                return Ok(Vec::new());
+            };
+            let st = self
+                .runner
+                .status(&repo, false)
+                .await
+                .map_err(VfsError::Other)?;
+            let commits = self.runner.log_commits(&repo, 6).await.unwrap_or_default();
+            let mut out = String::new();
+            let name = repo
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| repo.display().to_string());
+            out.push_str(&format!("REPO {name}\n"));
+            out.push_str(&format!(
+                "BRANCH {} (↑{} ↓{})\n",
+                st.branch, st.ahead, st.behind
+            ));
+            out.push_str(&format!(
+                "COUNTS staged={} unstaged={} untracked={} conflicts={}\n",
+                st.staged.len(),
+                st.unstaged.len(),
+                st.untracked.len(),
+                st.conflicts.len()
+            ));
+            for f in st.staged.iter().take(6) {
+                out.push_str(&format!("STAGED {}\n", f.path));
+            }
+            for f in st.unstaged.iter().take(6) {
+                out.push_str(&format!("UNSTAGED {}\n", f.path));
+            }
+            for f in st.untracked.iter().take(6) {
+                out.push_str(&format!("UNTRACKED {}\n", f.path));
+            }
+            for c in commits {
+                out.push_str(&format!("COMMIT {} {}\n", c.short_sha, c.subject));
+            }
+            return Ok(out.into_bytes());
+        }
+
         if uri.authority == "status" {
             let repo = PathBuf::from(uri.path());
             let st = self

@@ -9,11 +9,12 @@ pub use preview::{
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
-    glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent,
-    AppPlugin, Axis, Badge, ClipboardOp, ContextMenuItem, ContextMenuSpec, EditTarget,
-    EditorRenderData, FileClipboardState, FocusId, KeyContext, ListRow, MenuContext, OpenTarget,
-    PluginRegistrar, PluginView, RenderCtx, RowElement, RowMarkStyle, StyledSpan, TerminalCaps,
-    ThemeToken, UiNode, Uri, VfsEntry, ViewCtx, ViewFactory, ViewMessage, WindowBorderStyle,
+    glyphs, icon_for_entry, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEntry,
+    AppEvent, AppPlugin, Axis, Badge, ClipboardOp, ContextMenuItem, ContextMenuSpec, EditTarget,
+    EditorRenderData, FileClipboardState, FocusId, GlobalActionCtx, GlobalPluginHook, KeyContext,
+    ListRow, MenuContext, OpenTarget, PluginRegistrar, PluginView, RenderCtx, RowElement,
+    RowMarkStyle, StyledSpan, TerminalCaps, ThemeToken, UiNode, Uri, VfsEntry, ViewCtx,
+    ViewFactory, ViewMessage, WindowBorderStyle,
 };
 use preview::{apply_preview_scroll_and_border, builtin_previewers, style_preview_line, PreviewReadyMsg};
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ pub const ACTION_COPY_FILENAME: &str = "files.copy_filename";
 pub const ACTION_COPY_STEM: &str = "files.copy_stem";
 pub const ACTION_UNYANK: &str = "files.unyank";
 pub const ACTION_TOGGLE_DIFF_PREVIEW: &str = "files.toggle_diff_preview";
+pub const ACTION_OPEN_HOME: &str = "files.open_home";
 
 /// Context passed to user-registered `FilesPlugin::on_action(...)` middleware handlers.
 /// Gives Pure-Rust user config full access to current dir, hovered entry, and ordered selections.
@@ -468,7 +470,9 @@ impl AppPlugin for FilesPlugin {
         reg.register_view_factory(Arc::new(FilesViewFactory {
             config: Arc::new(self.config.clone()),
         }));
+        reg.register_hook(Box::new(FilesHook));
         let actions = [
+            (ACTION_OPEN_HOME, "Open or return to Files browser", "files"),
             (ACTION_TOGGLE_HIDDEN, "Toggle hidden files in Files browser", "files"),
             (ACTION_CYCLE_SORT, "Cycle Files directory sort order (name/mtime/size/ext)", "files"),
             (ACTION_VISUAL_SELECT, "Enter or confirm Visual Select range mode", "select"),
@@ -1025,6 +1029,41 @@ impl FilesView {
 
         self.preview = PreviewState::Loading(entry.uri.clone());
 
+        // Contextual `.git` portal preview (Plan 9 VFS decoupled: reads `git://summary/<parent>`!)
+        if entry.is_dir() && entry.uri.scheme() == "file" && entry.name == ".git" {
+            let parent_path = entry
+                .uri
+                .as_file_path()
+                .and_then(|p| p.parent().map(|pp| pp.to_string_lossy().to_string()));
+            if let Some(repo_dir) = parent_path {
+                let uri_clone = entry.uri.clone();
+                ctx.run_vfs_task(Box::new(move |vfs| {
+                    Box::pin(async move {
+                        let summary_uri = Uri::new("git", "summary", repo_dir);
+                        if let Ok(bytes) = vfs.read(&summary_uri).await
+                            && !bytes.is_empty()
+                        {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let node = build_git_portal_preview_node(&text);
+                            return ViewMessage::Custom(Box::new(PreviewReadyMsg {
+                                generation,
+                                uri: uri_clone,
+                                result: Ok(node),
+                            }));
+                        }
+                        // Fallback when GitPlugin isn't loaded: list `.git/` normally
+                        let res = vfs.list(&uri_clone).await;
+                        ViewMessage::VfsListResult {
+                            tag: format!("preview_dir:{generation}"),
+                            uri: uri_clone,
+                            result: res.map_err(|e| e.to_string()),
+                        }
+                    })
+                }));
+                return;
+            }
+        }
+
         if entry.is_dir() && !best_previewer.as_ref().is_some_and(|(score, _, _)| *score > 100) {
             ctx.list_dir(format!("preview_dir:{generation}"), entry.uri);
             return;
@@ -1120,17 +1159,46 @@ impl FilesView {
 
         let mut items = Vec::new();
         if let Some(ref e) = hovered {
-            if e.is_dir() {
+            if e.is_dir() && e.uri.scheme() == "file" && e.name == ".git" {
+                items.push(
+                    ContextMenuItem::new("open", "Open Git Client", universal::ITEM_OPEN)
+                        .key('o')
+                        .icon(glyphs::GIT_BRANCH),
+                );
+                items.push(
+                    ContextMenuItem::new(
+                        "edit",
+                        "Browse raw .git/ directory",
+                        universal::ITEM_EDIT,
+                    )
+                    .key('e')
+                    .icon(glyphs::FOLDER_OPEN),
+                );
+                items.push(
+                    ContextMenuItem::new(
+                        "open_split",
+                        "Open Directory in Split",
+                        universal::ITEM_OPEN_SPLIT,
+                    )
+                    .key('s')
+                    .icon(glyphs::SPLIT)
+                    .separator_after(),
+                );
+            } else if e.is_dir() {
                 items.push(
                     ContextMenuItem::new("open", "Enter Directory", universal::ITEM_OPEN)
                         .key('o')
                         .icon(glyphs::FOLDER_OPEN),
                 );
                 items.push(
-                    ContextMenuItem::new("open_split", "Open Directory in Split", universal::ITEM_OPEN_SPLIT)
-                        .key('s')
-                        .icon(glyphs::SPLIT)
-                        .separator_after(),
+                    ContextMenuItem::new(
+                        "open_split",
+                        "Open Directory in Split",
+                        universal::ITEM_OPEN_SPLIT,
+                    )
+                    .key('s')
+                    .icon(glyphs::SPLIT)
+                    .separator_after(),
                 );
             } else {
                 items.push(
@@ -1608,6 +1676,21 @@ impl PluginView for FilesView {
                     return ActionResult::Handled;
                 }
                 if let Some(entry) = self.hovered_entry() {
+                    if entry.is_dir()
+                        && entry.uri.scheme() == "file"
+                        && entry.name == ".git"
+                        && let Some(parent) = entry
+                            .uri
+                            .as_file_path()
+                            .and_then(|p| p.parent().map(|pp| pp.to_string_lossy().to_string()))
+                    {
+                        ctx.open_uri(
+                            Uri::new("git", "status", parent),
+                            Some("git".into()),
+                            OpenTarget::SameWindow,
+                        );
+                        return ActionResult::Handled;
+                    }
                     if entry.is_dir() {
                         self.current_dir = entry.uri;
                         self.search_query.clear();
@@ -1627,14 +1710,22 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             universal::ITEM_EDIT => {
-                if let Some(entry) = self.hovered_entry()
-                    && !entry.is_dir()
-                {
-                    ctx.open_uri(
-                        entry.uri,
-                        Some("editor".into()),
-                        self.config.default_open_target,
-                    );
+                if let Some(entry) = self.hovered_entry() {
+                    if entry.is_dir() && entry.name == ".git" {
+                        // Pressing `e` on `.git` explicitly enters the raw `.git/` directory!
+                        self.current_dir = entry.uri;
+                        self.search_query.clear();
+                        self.filter_query.clear();
+                        self.visual_mode = None;
+                        self.selected_idx = 0;
+                        self.request_refresh(ctx);
+                    } else if !entry.is_dir() {
+                        ctx.open_uri(
+                            entry.uri,
+                            Some("editor".into()),
+                            self.config.default_open_target,
+                        );
+                    }
                 }
                 ActionResult::Handled
             }
@@ -2334,6 +2425,239 @@ fn is_ancestor_uri(ancestor: &Uri, candidate: &Uri) -> bool {
     let anc = ancestor.path.trim_end_matches('/');
     let cand = candidate.path.trim_end_matches('/');
     cand == anc || cand.strip_prefix(anc).is_some_and(|rest| rest.starts_with('/'))
+}
+
+struct FilesHook;
+
+impl GlobalPluginHook for FilesHook {
+    fn id(&self) -> &'static str {
+        "files"
+    }
+
+    fn app_entry(
+        &self,
+        active_uri: Option<&Uri>,
+        _active_view_type: Option<&str>,
+    ) -> Option<AppEntry> {
+        let summary = active_uri
+            .and_then(|u| u.as_file_path())
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("~/{n}"))
+            .unwrap_or_else(|| "Spatial 3-column file manager".into());
+        Some(AppEntry {
+            id: "files".into(),
+            label: "Files".into(),
+            icon: glyphs::FOLDER,
+            accent: ThemeToken::AccentPrimary,
+            launch_action: ActionId::new(ACTION_OPEN_HOME),
+            view_types: vec!["files".into(), "pager".into(), "editor".into()],
+            badge: None,
+            summary,
+            priority: 10,
+        })
+    }
+
+    fn app_preview(&self, active_uri: Option<&Uri>, _width: u16, _height: u16) -> Option<UiNode> {
+        let dir = active_uri
+            .and_then(|u| u.as_file_path())
+            .map(|p| {
+                if p.is_file() {
+                    p.parent().unwrap_or(&p).to_path_buf()
+                } else {
+                    p
+                }
+            })
+            .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())?;
+
+        let mut lines = vec![vec![
+            StyledSpan::plain(format!(" {}", dir.display()))
+                .fg(ThemeToken::FgMuted)
+                .italic(),
+        ]];
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut entries: Vec<(bool, String)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let is_dir = e.file_type().ok().is_some_and(|t| t.is_dir());
+                    Some((is_dir, name))
+                })
+                .collect();
+            entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (is_dir, name) in entries.iter().take(12) {
+                if *is_dir {
+                    lines.push(vec![
+                        StyledSpan::plain(" ▸ ").fg(ThemeToken::AccentPrimary),
+                        StyledSpan::plain(format!("{name}/"))
+                            .fg(ThemeToken::FgPrimary)
+                            .bold(),
+                    ]);
+                } else {
+                    lines.push(vec![
+                        StyledSpan::plain("   ").fg(ThemeToken::FgMuted),
+                        StyledSpan::plain(name.clone()).fg(ThemeToken::FgSecondary),
+                    ]);
+                }
+            }
+            if entries.len() > 12 {
+                lines.push(vec![
+                    StyledSpan::plain(format!("   … +{} more", entries.len() - 12))
+                        .fg(ThemeToken::FgMuted)
+                        .italic(),
+                ]);
+            }
+        }
+        Some(UiNode::RichText {
+            lines,
+            scroll_offset: 0,
+            wrap: false,
+            bg: Some(ThemeToken::BgPanel.into()),
+            border: None,
+            title: None,
+        })
+    }
+
+    fn handle_action(
+        &mut self,
+        action: &ActionInvocation,
+        gctx: &mut GlobalActionCtx<'_>,
+    ) -> ActionResult {
+        if action.id.as_str() == ACTION_OPEN_HOME {
+            let target_dir = gctx
+                .active_uri
+                .and_then(|u| u.as_file_path())
+                .map(|p| {
+                    if p.is_file() {
+                        p.parent().unwrap_or(&p).to_path_buf()
+                    } else {
+                        p
+                    }
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
+                .unwrap_or_else(|| std::path::PathBuf::from("/"));
+            gctx.ctx.open_uri(
+                Uri::file(target_dir),
+                Some("files".into()),
+                OpenTarget::SameWindow,
+            );
+            return ActionResult::Handled;
+        }
+        ActionResult::Ignored
+    }
+}
+
+fn build_git_portal_preview_node(summary_text: &str) -> UiNode {
+    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    let mut untracked = Vec::new();
+    let mut commits = Vec::new();
+
+    for line in summary_text.lines() {
+        if let Some(repo) = line.strip_prefix("REPO ") {
+            lines.push(vec![
+                StyledSpan::plain(format!(" Git Repository: {repo}"))
+                    .fg(ThemeToken::AccentSecondary)
+                    .bold(),
+            ]);
+        } else if let Some(branch) = line.strip_prefix("BRANCH ") {
+            lines.push(vec![
+                StyledSpan::plain(" Branch: ").fg(ThemeToken::FgMuted),
+                StyledSpan::plain(branch)
+                    .fg(ThemeToken::AccentPrimary)
+                    .bold(),
+            ]);
+        } else if let Some(counts) = line.strip_prefix("COUNTS ") {
+            lines.push(vec![
+                StyledSpan::plain(format!(" Status: {counts}")).fg(ThemeToken::FgSecondary),
+            ]);
+            lines.push(vec![
+                StyledSpan::plain("────────────────────────────────────")
+                    .fg(ThemeToken::BorderSubtle),
+            ]);
+        } else if let Some(p) = line.strip_prefix("STAGED ") {
+            staged.push(p.to_string());
+        } else if let Some(p) = line.strip_prefix("UNSTAGED ") {
+            unstaged.push(p.to_string());
+        } else if let Some(p) = line.strip_prefix("UNTRACKED ") {
+            untracked.push(p.to_string());
+        } else if let Some(c) = line.strip_prefix("COMMIT ") {
+            commits.push(c.to_string());
+        }
+    }
+
+    if !staged.is_empty() {
+        lines.push(vec![
+            StyledSpan::plain(" Staged:")
+                .fg(ThemeToken::StatusSuccess)
+                .bold(),
+        ]);
+        for p in staged {
+            lines.push(vec![
+                StyledSpan::plain(format!("  + {p}")).fg(ThemeToken::StatusSuccess),
+            ]);
+        }
+    }
+    if !unstaged.is_empty() {
+        lines.push(vec![
+            StyledSpan::plain(" Unstaged:")
+                .fg(ThemeToken::StatusWarning)
+                .bold(),
+        ]);
+        for p in unstaged {
+            lines.push(vec![
+                StyledSpan::plain(format!("  ~ {p}")).fg(ThemeToken::StatusWarning),
+            ]);
+        }
+    }
+    if !untracked.is_empty() {
+        lines.push(vec![
+            StyledSpan::plain(" Untracked:")
+                .fg(ThemeToken::FgMuted)
+                .bold(),
+        ]);
+        for p in untracked {
+            lines.push(vec![
+                StyledSpan::plain(format!("  ? {p}")).fg(ThemeToken::FgMuted),
+            ]);
+        }
+    }
+    if !commits.is_empty() {
+        lines.push(Vec::new());
+        lines.push(vec![
+            StyledSpan::plain(" Recent Commits:")
+                .fg(ThemeToken::AccentPrimary)
+                .bold(),
+        ]);
+        for c in commits {
+            if let Some((oid, msg)) = c.split_once(' ') {
+                lines.push(vec![
+                    StyledSpan::plain(format!("  {oid} ")).fg(ThemeToken::AccentSecondary),
+                    StyledSpan::plain(msg).fg(ThemeToken::FgSecondary),
+                ]);
+            }
+        }
+    }
+    lines.push(Vec::new());
+    lines.push(vec![
+        StyledSpan::plain(" Enter / l: open Git client · e: browse raw .git/")
+            .fg(ThemeToken::FgMuted),
+    ]);
+
+    UiNode::RichText {
+        lines,
+        scroll_offset: 0,
+        wrap: true,
+        bg: Some(ThemeToken::BgPanel.into()),
+        border: None,
+        title: None,
+    }
 }
 
 fn build_diff_preview_node(name: &str, diff_text: &str) -> UiNode {

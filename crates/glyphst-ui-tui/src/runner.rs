@@ -136,7 +136,8 @@ pub async fn run_tui(
             }
             _ = sleep_fut => {
                 let now = Instant::now();
-                app.tick(now);
+                let (_changed, tasks) = app.tick(now);
+                app.spawn_tasks(tasks, &msg_tx);
                 image_mgr.poll_dispatch(now);
             }
         }

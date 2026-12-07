@@ -33,10 +33,10 @@ pub use plugin::{
 };
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{
-    col, line_gutter_width, line_number_digits, row, Axis, ContainerBuilder, CursorShape,
+    col, line_gutter_width, line_number_digits, row, AppEntry, Axis, ContainerBuilder, CursorShape,
     DockOverlay, EditorRenderData, ExpandHint, FocusId, GridCell, GutterMarkKind, LayoutSize,
     ListRow, ModelineStyle, RowElement, RowMarkStyle, ShellChromeConfig, StyledSpan,
-    TextSelectionRange, UiChild, UiNode, WindowBorderStyle,
+    TextSelectionRange, TopBarStyle, UiChild, UiNode, WindowBorderStyle,
 };
 pub use uri::Uri;
 pub use vfs::{

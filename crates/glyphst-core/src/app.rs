@@ -1,3 +1,6 @@
+use crate::home_view::{
+    HomeAppCard, HomeHubFactory, HomeHubSnapshot, ACTION_HOME_CYCLE_PLACE, ACTION_HOME_LAUNCH_SLOT,
+};
 use crate::ipc::{default_runtime_dir, format_ipc_event, write_resume_snapshot, IpcRequest};
 use crate::jobs::JobManager;
 use crate::keymap::{KeyDispatch, KeymapEngine};
@@ -9,15 +12,16 @@ use crate::overlay::{
 use crate::reload::{ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
 use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 use crate::workspace::{SessionSnapshot, SplitNode, TabState, TabSummary, WindowState, Workspace};
+use chrono::Local;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
-    ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, Axis, Badge, BindingPriority,
-    BufferId, ClipboardOp, CompletionMatcher, ContextMenuContributor, DockOverlay,
-    EditRouteOutcome, EditTarget, FileClipboardState, FocusId, GlobalActionCtx, GlobalPluginHook,
-    JobStatus, KeyCode, KeyContext, KeyStroke, KeymapBuilder, OpenTarget, PluginGroup,
-    PluginRegistrar, PluginView, RenderCtx, ShellChromeConfig, SubstringMatcher, TaskOutcome,
-    TaskRequest, TerminalCaps, Theme, ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory,
-    ViewMessage, VirtualBufferSpec, WindowId, themes,
+    glyphs, themes, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEntry, AppEvent, Axis,
+    Badge, BindingPriority, BufferId, ClipboardOp, CompletionMatcher, ContextMenuContributor,
+    DockOverlay, EditRouteOutcome, EditTarget, FileClipboardState, FocusId, GlobalActionCtx,
+    GlobalPluginHook, IconGlyph, JobStatus, KeyCode, KeyContext, KeyStroke, KeymapBuilder,
+    OpenTarget, PluginGroup, PluginRegistrar, PluginView, RenderCtx, ShellChromeConfig, StyledSpan,
+    SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme, ThemeToken, UiNode, Uri,
+    ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, WindowId,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -25,9 +29,32 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
 
+/// Single application/domain pill displayed on the left of the persistent Top Header Bar.
+#[derive(Debug, Clone)]
+pub struct HeaderAppPill {
+    pub id: String,
+    pub label: String,
+    pub icon: IconGlyph,
+    pub accent: ThemeToken,
+    pub badge: Option<Badge>,
+    pub active: bool,
+}
+
+/// Persistent 1-row Top Header Bar render data (macOS menu bar / Noctalia / Waybar style).
+#[derive(Debug, Clone, Default)]
+pub struct HeaderBarRenderData {
+    pub apps: Vec<HeaderAppPill>,
+    pub home_active: bool,
+    pub tray_badges: Vec<Badge>,
+    pub active_jobs: usize,
+    pub clipboard_summary: Option<String>,
+    pub clock_hm: Option<String>,
+}
+
 /// Frontend-agnostic render tree handed to Ratatui TUI today or GPUI GUI tomorrow.
 #[derive(Debug, Clone)]
 pub struct WorkspaceRenderSnapshot {
+    pub header_bar: HeaderBarRenderData,
     pub tabs: Vec<TabSummary>,
     pub layout: SplitNode,
     pub active_window: WindowId,
@@ -93,6 +120,7 @@ pub struct GlyphstApp {
     vfs_mut_builder: Option<VfsRouter>,
     scratch_fs: ScratchFsProvider,
     introspection: Arc<RwLock<AppIntrospection>>,
+    home_hub: Arc<RwLock<HomeHubSnapshot>>,
     jobs: JobManager,
     clipboard: FileClipboardState,
     completion_matcher: Arc<dyn CompletionMatcher>,
@@ -120,6 +148,7 @@ impl Default for GlyphstApp {
 impl GlyphstApp {
     pub fn new() -> Self {
         let introspection = Arc::new(RwLock::new(AppIntrospection::default()));
+        let home_hub = Arc::new(RwLock::new(HomeHubSnapshot::default()));
         let scratch_fs = ScratchFsProvider::new();
         let mut vfs = VfsRouter::new();
         vfs.register_provider(Arc::new(LocalFsProvider));
@@ -141,10 +170,11 @@ impl GlyphstApp {
             vfs_mut_builder: Some(vfs),
             scratch_fs,
             introspection,
+            home_hub: home_hub.clone(),
             jobs: JobManager::new(),
             clipboard: FileClipboardState::default(),
             completion_matcher: Arc::new(SubstringMatcher),
-            view_factories: Vec::new(),
+            view_factories: vec![Arc::new(HomeHubFactory::new(home_hub))],
             hooks: Vec::new(),
             context_menu_contributors: Vec::new(),
             actions: Vec::new(),
@@ -347,7 +377,8 @@ impl GlyphstApp {
             .instantiate_view(initial_uri, Some(true), None, focus_id, &mut ctx)
             .expect("at least one ViewFactory plugin must be registered");
         self.workspace = Some(Workspace::new(win_id, buf_id, view));
-        let tasks = self.process_view_commands(ctx.into_commands());
+        let mut tasks = self.process_view_commands(ctx.into_commands());
+        tasks.extend(self.start_hooks());
         self.refresh_introspection();
         tasks
     }
@@ -438,9 +469,26 @@ impl GlyphstApp {
         ));
 
         self.status_message = Some(("Session resumed after XMonad reload".into(), false));
-        let tasks = self.process_view_commands(all_cmds);
+        let mut tasks = self.process_view_commands(all_cmds);
+        tasks.extend(self.start_hooks());
         self.refresh_introspection();
         tasks
+    }
+
+    fn start_hooks(&mut self) -> Vec<TaskRequest> {
+        let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
+        for h in &mut self.hooks {
+            let mut ctx = ViewCtx::new(
+                BufferId(0),
+                self.edit_scheme_id.clone(),
+                self.terminal_caps.clone(),
+            )
+            .with_clipboard(clip.clone());
+            h.on_startup(&mut ctx);
+            collected.extend(ctx.into_commands());
+        }
+        self.process_view_commands_for(Some(BufferId(0)), collected)
     }
 
     fn finalize_vfs(&mut self) {
@@ -586,14 +634,24 @@ impl GlyphstApp {
         }
     }
 
-    pub fn tick(&mut self, now: Instant) -> bool {
-        let mut dirty = false;
+    pub fn tick(&mut self, now: Instant) -> (bool, Vec<TaskRequest>) {
+        let mut changed = false;
+        let mut collected = Vec::new();
+        let clip = self.clipboard.clone();
         for h in &mut self.hooks {
-            if h.on_tick(now) {
-                dirty = true;
+            let mut ctx = ViewCtx::new(
+                BufferId(0),
+                self.edit_scheme_id.clone(),
+                self.terminal_caps.clone(),
+            )
+            .with_clipboard(clip.clone());
+            if h.on_tick_ctx(now, &mut ctx) {
+                changed = true;
             }
+            collected.extend(ctx.into_commands());
         }
-        dirty
+        let tasks = self.process_view_commands_for(Some(BufferId(0)), collected);
+        (changed || !tasks.is_empty(), tasks)
     }
 
     pub fn next_wakeup(&self) -> Option<Instant> {
@@ -723,10 +781,16 @@ impl GlyphstApp {
             if let Some((title, content, target)) = outcome.open_scratch {
                 tasks.extend(self.open_scratch_buffer(&title, content, target));
             }
-            if let Some(err) = outcome.error {
-                self.status_message = Some((err, true));
-            } else if let Some(status) = outcome.status {
-                self.status_message = Some((status, false));
+            if outcome.close_buffer {
+                tasks.extend(self.dismiss_buffer_by_id(buffer_id, true));
+            }
+            let suppress_bg = buffer_id == BufferId(0) || !self.is_buffer_active(buffer_id);
+            if !suppress_bg {
+                if let Some(err) = outcome.error {
+                    self.status_message = Some((err, true));
+                } else if let Some(status) = outcome.status {
+                    self.status_message = Some((status, false));
+                }
             }
             self.refresh_introspection();
             return tasks;
@@ -746,7 +810,7 @@ impl GlyphstApp {
             }
             collected = ctx.into_commands();
         }
-        let tasks = self.process_view_commands(collected);
+        let tasks = self.process_view_commands_for(Some(buffer_id), collected);
         self.refresh_introspection();
         tasks
     }
@@ -779,23 +843,41 @@ impl GlyphstApp {
             return all_tasks;
         }
 
-        // Global non-view plugin hooks (e.g., `GitPlugin` handling `Space g ...` or context-menu actions from any view).
-        let (active_bid, active_view_type, active_uri, active_hovered_uri, active_selected_uris, active_cursor_line) =
-            if let Some(ws) = self.workspace.as_ref()
-                && let Some(bid) = ws.active_buffer_id()
-                && let Some(v) = ws.buffers.get(&bid)
-            {
-                (
-                    bid,
-                    Some(v.view_type()),
-                    Some(v.uri()),
-                    v.focused_item_uri(),
-                    v.selected_item_uris(),
-                    v.cursor_line(),
-                )
-            } else {
-                (BufferId(0), None, None, None, Vec::new(), None)
-            };
+        // Global non-view plugin hooks (e.g., `GitPlugin` or external plugins handling global leader or context-menu actions).
+        let (
+            active_bid,
+            active_view_type,
+            active_uri,
+            active_hovered_uri,
+            active_selected_uris,
+            active_cursor_line,
+            active_buffer_text,
+        ) = if let Some(ws) = self.workspace.as_ref()
+            && let Some(bid) = ws.active_buffer_id()
+            && let Some(v) = ws.buffers.get(&bid)
+        {
+            (
+                bid,
+                Some(v.view_type()),
+                Some(v.uri()),
+                v.focused_item_uri(),
+                v.selected_item_uris(),
+                v.cursor_line(),
+                v.export_buffer_text(),
+            )
+        } else {
+            (BufferId(0), None, None, None, Vec::new(), None, None)
+        };
+
+        let hook_active_uri = if active_view_type == Some("home") {
+            self.workspace
+                .as_ref()
+                .and_then(|ws| ws.find_mru_local_files_buffer())
+                .and_then(|bid| self.workspace.as_ref()?.buffers.get(&bid).map(|v| v.uri()))
+                .or(active_uri)
+        } else {
+            active_uri
+        };
 
         let mut hook_handled = false;
         let mut hook_cmds = Vec::new();
@@ -808,10 +890,11 @@ impl GlyphstApp {
         {
             let mut gctx = GlobalActionCtx {
                 active_view_type,
-                active_uri: active_uri.as_ref(),
+                active_uri: hook_active_uri.as_ref(),
                 active_hovered_uri: active_hovered_uri.as_ref(),
                 active_selected_uris: &active_selected_uris,
                 active_cursor_line,
+                active_buffer_text: active_buffer_text.as_deref(),
                 ctx: &mut hook_ctx,
             };
             for hook in &mut self.hooks {
@@ -834,6 +917,176 @@ impl GlyphstApp {
     }
 
     pub fn render_snapshot(&self, width: u16, height: u16) -> WorkspaceRenderSnapshot {
+        // Resolve the active context URI & MRU local working directory so the Top Header Bar
+        // and `home:///` Bento Grid stay context-aware even while viewing non-file plugin views.
+        let (active_view_type_opt, active_uri_opt, context_local_dir) =
+            if let Some(ws) = &self.workspace {
+                let active_v = ws.active_view();
+                let vtype = active_v.map(|v| v.view_type().to_string());
+                let auri = active_v.map(|v| v.uri());
+                let local_dir = auri
+                    .as_ref()
+                    .and_then(|u| u.as_file_path())
+                    .map(|p| if p.is_file() { p.parent().unwrap_or(&p).to_path_buf() } else { p })
+                    .or_else(|| {
+                        ws.find_mru_local_files_buffer()
+                            .and_then(|bid| ws.buffers.get(&bid))
+                            .and_then(|v| v.uri().as_file_path())
+                    })
+                    .or_else(|| std::env::current_dir().ok());
+                (vtype, auri, local_dir)
+            } else {
+                (None, None, std::env::current_dir().ok())
+            };
+
+        let context_uri_for_hooks = active_uri_opt
+            .as_ref()
+            .filter(|u| u.scheme() == "file" || u.scheme() == "git")
+            .cloned()
+            .or_else(|| context_local_dir.as_ref().map(Uri::file));
+
+        // Collect plugin-registered top-level Application entries (Files, Git, and external plugins)
+        let mut raw_entries: Vec<(usize, AppEntry)> = self
+            .hooks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                h.app_entry(
+                    context_uri_for_hooks.as_ref(),
+                    active_view_type_opt.as_deref(),
+                )
+                .map(|e| (i, e))
+            })
+            .collect();
+        raw_entries.sort_by_key(|(_, e)| (e.priority, e.label.clone()));
+
+        let header_apps: Vec<HeaderAppPill> = raw_entries
+            .iter()
+            .map(|(_, e)| {
+                let active = active_view_type_opt
+                    .as_deref()
+                    .is_some_and(|vt| e.view_types.iter().any(|t| t == vt));
+                HeaderAppPill {
+                    id: e.id.clone(),
+                    label: e.label.clone(),
+                    icon: e.icon,
+                    accent: e.accent,
+                    badge: e.badge.clone(),
+                    active,
+                }
+            })
+            .collect();
+
+        // Refresh `home:///` live snapshot ONLY when a HomeHubView is actually visible (0ms cost otherwise!)
+        let home_visible = self.workspace.as_ref().is_some_and(|ws| {
+            let tab = ws.active_tab_state();
+            let mut leaves = Vec::new();
+            tab.effective_layout().collect_leaves(&mut leaves);
+            leaves.into_iter().any(|wid| {
+                tab.windows
+                    .get(&wid)
+                    .and_then(|w| ws.buffers.get(&w.active_buffer))
+                    .is_some_and(|v| v.view_type() == "home")
+            })
+        });
+        if home_visible {
+            let preview_w = ((width as usize * 41) / 100).max(24) as u16;
+            let preview_h = height.saturating_sub(4).max(6);
+            let mut cards = Vec::with_capacity(raw_entries.len() + 1);
+            for (hook_idx, entry) in &raw_entries {
+                let preview = self.hooks[*hook_idx]
+                    .app_preview(context_uri_for_hooks.as_ref(), preview_w, preview_h)
+                    .unwrap_or_else(|| UiNode::RichText {
+                        lines: vec![
+                            vec![
+                                StyledSpan::plain(format!(" {}", entry.label))
+                                    .fg(entry.accent)
+                                    .bold(),
+                            ],
+                            vec![StyledSpan::plain(format!(" {}", entry.summary))
+                                .fg(ThemeToken::FgSecondary)],
+                            vec![],
+                            vec![StyledSpan::plain(" Enter / l: open application")
+                                .fg(ThemeToken::FgMuted)],
+                        ],
+                        scroll_offset: 0,
+                        wrap: true,
+                        bg: Some(ThemeToken::BgPanel.into()),
+                        border: None,
+                        title: None,
+                    });
+                cards.push(HomeAppCard {
+                    entry: entry.clone(),
+                    preview,
+                });
+            }
+            // Built-in System State Plan 9 introspection entry
+            let buf_cnt = self
+                .workspace
+                .as_ref()
+                .map(|w| w.buffers.len())
+                .unwrap_or(0);
+            let job_cnt = self.jobs.active_count();
+            cards.push(HomeAppCard {
+                entry: AppEntry {
+                    id: "state".into(),
+                    label: "State".into(),
+                    icon: glyphs::VIRTUAL,
+                    accent: ThemeToken::StatusInfo,
+                    launch_action: ActionId::new("state.inspect"),
+                    view_types: vec![],
+                    badge: None,
+                    summary: "Plan 9 state:/// runtime inspector".into(),
+                    priority: 90,
+                },
+                preview: UiNode::RichText {
+                    lines: vec![
+                        vec![
+                            StyledSpan::plain(" System State (state:///)")
+                                .fg(ThemeToken::StatusInfo)
+                                .bold(),
+                        ],
+                        vec![
+                            StyledSpan::plain("────────────────────────────────────")
+                                .fg(ThemeToken::BorderSubtle),
+                        ],
+                        vec![
+                            StyledSpan::plain(format!(" Open buffers:  {buf_cnt}"))
+                                .fg(ThemeToken::FgPrimary),
+                        ],
+                        vec![
+                            StyledSpan::plain(format!(" Active jobs:   {job_cnt}"))
+                                .fg(ThemeToken::FgPrimary),
+                        ],
+                        vec![
+                            StyledSpan::plain(format!(" Edit scheme:   {}", self.edit_scheme_id))
+                                .fg(ThemeToken::FgSecondary),
+                        ],
+                        vec![
+                            StyledSpan::plain(format!(
+                                " Active theme:  {}",
+                                self.active_theme().name
+                            ))
+                            .fg(ThemeToken::FgSecondary),
+                        ],
+                        vec![],
+                        vec![
+                            StyledSpan::plain(" Enter / l: inspect state:/// in FilesView")
+                                .fg(ThemeToken::FgMuted),
+                        ],
+                    ],
+                    scroll_offset: 0,
+                    wrap: true,
+                    bg: Some(ThemeToken::BgPanel.into()),
+                    border: None,
+                    title: None,
+                },
+            });
+            let mut guard = self.home_hub.write().unwrap();
+            guard.active_dir = context_local_dir.clone();
+            guard.apps = cards;
+        }
+
         let mut window_renders = HashMap::new();
         let (
             tabs,
@@ -1135,7 +1388,26 @@ impl GlyphstApp {
             .map(|w| w.plugin_badges.clone())
             .unwrap_or_default();
 
+        let tray_badges: Vec<Badge> = self
+            .hooks
+            .iter()
+            .filter_map(|h| h.header_segment(context_uri_for_hooks.as_ref()))
+            .collect();
+        let clock_hm = self
+            .chrome
+            .show_clock
+            .then(|| Local::now().format("%H:%M").to_string());
+        let header_bar = HeaderBarRenderData {
+            apps: header_apps,
+            home_active: active_view_type_opt.as_deref() == Some("home"),
+            tray_badges,
+            active_jobs: self.jobs.active_count(),
+            clipboard_summary: clipboard_summary.clone(),
+            clock_hm,
+        };
+
         WorkspaceRenderSnapshot {
+            header_bar,
             tabs,
             layout,
             active_window,
@@ -2414,6 +2686,12 @@ impl GlyphstApp {
                     .to_string();
                 self.switch_edit_scheme(target)
             }
+            universal::APP_HOME => self.open_uri_in_workspace(
+                Uri::new("home", "", "/"),
+                Some("home".into()),
+                OpenTarget::SameWindow,
+                None,
+            ),
             "state.inspect" => self.open_uri_in_workspace(
                 Uri::state("/"),
                 Some("files".into()),
@@ -2487,34 +2765,39 @@ impl GlyphstApp {
     }
 
     fn open_new_tab(&mut self) -> Vec<TaskRequest> {
-        let initial_uri = self
-            .workspace
-            .as_ref()
-            .and_then(|w| w.active_view())
-            .map(|v| {
-                let u = v.uri();
-                if u.as_file_path().is_some_and(|p| p.is_file()) {
-                    u.parent().unwrap_or(u)
-                } else if u.scheme() == "scratch" {
-                    Uri::state("/")
-                } else {
-                    u
-                }
-            })
-            .unwrap_or_else(|| Uri::state("/"));
+        let Some((active_bid, uri, vtype)) = self.workspace.as_ref().and_then(|w| {
+            let bid = w.active_buffer_id()?;
+            let v = w.buffers.get(&bid)?;
+            Some((bid, v.uri(), v.view_type().to_string()))
+        }) else {
+            return Vec::new();
+        };
+
+        // Mirror `split_active_window`: reusable views (git, editor, home, or external plugin views)
+        // open the same view buffer in the new tab instead of forcing `FilesView` onto a non-file URI.
+        if self.is_view_reusable(&uri, None, Some(&vtype)) {
+            if let Some(ws) = self.workspace.as_mut() {
+                ws.new_tab(active_bid);
+            }
+            self.emit_active_focus_ipc();
+            return Vec::new();
+        }
+
+        let initial_uri = if uri.as_file_path().is_some_and(|p| p.is_file()) {
+            uri.parent().unwrap_or(uri)
+        } else if uri.scheme() == "scratch" {
+            Uri::state("/")
+        } else {
+            uri
+        };
 
         let focus_id = self.alloc_focus_id();
         let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) else {
             return Vec::new();
         };
         let mut ctx = self.make_view_ctx(new_bid);
-        let preferred = self
-            .view_factories
-            .iter()
-            .any(|f| f.view_type() == "files")
-            .then_some("files");
         if let Some(view) =
-            self.instantiate_view(initial_uri, Some(true), preferred, focus_id, &mut ctx)
+            self.instantiate_view(initial_uri, Some(true), Some(&vtype), focus_id, &mut ctx)
         {
             if let Some(ws) = self.workspace.as_mut() {
                 ws.register_buffer(new_bid, view);
@@ -2639,7 +2922,24 @@ impl GlyphstApp {
         Vec::new()
     }
 
+    fn is_buffer_active(&self, bid: BufferId) -> bool {
+        self.workspace
+            .as_ref()
+            .and_then(|w| w.active_buffer_id())
+            == Some(bid)
+    }
+
     fn process_view_commands(&mut self, commands: Vec<ViewCommand>) -> Vec<TaskRequest> {
+        self.process_view_commands_for(None, commands)
+    }
+
+    fn process_view_commands_for(
+        &mut self,
+        source_bid: Option<BufferId>,
+        commands: Vec<ViewCommand>,
+    ) -> Vec<TaskRequest> {
+        let suppress_bg_status = source_bid
+            .is_some_and(|bid| bid == BufferId(0) || !self.is_buffer_active(bid));
         let mut tasks = Vec::new();
         for cmd in commands {
             match cmd {
@@ -2676,8 +2976,16 @@ impl GlyphstApp {
                     self.last_system_clipboard = Some(text.clone());
                     self.pending_system_clipboard = Some(text);
                 }
-                ViewCommand::SetStatus(msg) => self.status_message = Some((msg, false)),
-                ViewCommand::SetError(msg) => self.status_message = Some((msg, true)),
+                ViewCommand::SetStatus(msg) => {
+                    if !suppress_bg_status {
+                        self.status_message = Some((msg, false));
+                    }
+                }
+                ViewCommand::SetError(msg) => {
+                    if !suppress_bg_status {
+                        self.status_message = Some((msg, true));
+                    }
+                }
                 ViewCommand::EmitEvent(ev) => {
                     tasks.extend(self.broadcast_event(ev));
                 }
@@ -2707,6 +3015,9 @@ impl GlyphstApp {
                 }
                 ViewCommand::ClearClipboard => {
                     self.clipboard = FileClipboardState::default();
+                }
+                ViewCommand::DispatchAction(inv) => {
+                    tasks.extend(self.dispatch_action(inv, Instant::now()));
                 }
                 ViewCommand::Task(t) => tasks.push(t),
             }
@@ -2884,7 +3195,7 @@ impl GlyphstApp {
             (universal::CMD_PALETTE, "Open Minibuffer Command Palette (M-x)", "shell"),
             (universal::HELP_WHICH_KEY, "Search active keybindings (Key Inspector)", "shell"),
             (universal::CONTEXT_MENU_OPEN, "Open context menu for hovered item", "menu"),
-            (universal::SELECT_TOGGLE, "Toggle selection on hovered item and advance", "select"),
+            (universal::SELECT_TOGGLE, "Toggle mark on hovered item and advance", "select"),
             (universal::SELECT_ALL, "Select all visible items", "select"),
             (universal::SELECT_INVERT, "Invert selection among visible items", "select"),
             (universal::SELECT_CLEAR, "Clear visual mode, selections, clipboard, or filter", "select"),
@@ -2919,6 +3230,9 @@ impl GlyphstApp {
             ("edit.switch_scheme:modern", "Switch shared editor scheme to Modern (CUA/micro)", "edit"),
             ("edit.switch_scheme:helix", "Switch shared editor scheme to Helix (selection-first)", "edit"),
             ("edit.switch_scheme:emacs", "Switch shared editor scheme to Emacs (chorded)", "edit"),
+            (universal::APP_HOME, "Open Home Bento Grid (Files, Git & Places)", "shell"),
+            (ACTION_HOME_LAUNCH_SLOT, "Launch Home Bento card by slot number (1-9)", "shell"),
+            (ACTION_HOME_CYCLE_PLACE, "Cycle highlighted place or card inside Home Bento Grid", "shell"),
             ("state.inspect", "Browse live Plan 9 state:/// introspection VFS", "shell"),
         ];
         for (id, desc, cat) in core_actions {
@@ -2946,6 +3260,7 @@ impl GlyphstApp {
             .bind("global", "alt-[", universal::BUFFER_PREV)
             .bind("global", "alt-]", universal::BUFFER_NEXT)
             .bind("global", "alt-t", universal::TAB_NEW)
+            .bind("global", "alt-0", universal::APP_HOME)
             .bind("global", "alt-enter", universal::CONTEXT_MENU_OPEN);
         for idx in 1..=9usize {
             shell.bind_with_args(
@@ -2976,7 +3291,7 @@ impl GlyphstApp {
             .bind("mode == 'normal'", "enter", universal::ITEM_OPEN)
             .bind("mode == 'normal'", "o", universal::ITEM_OPEN_SPLIT)
             .bind("mode == 'normal'", ".", universal::CONTEXT_MENU_OPEN)
-            .bind("mode == 'normal'", "tab", universal::SELECT_TOGGLE)
+            .bind("mode == 'normal'", "m", universal::SELECT_TOGGLE)
             .bind("mode == 'normal'", "ctrl-a", universal::SELECT_ALL)
             .bind("mode == 'normal'", "ctrl-r", universal::SELECT_INVERT)
             .bind("mode == 'normal'", "esc", universal::SELECT_CLEAR)
@@ -3094,6 +3409,24 @@ impl GlyphstApp {
                 Value::Null,
                 Some("XMonad compile & reload".into()),
             )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space h",
+                universal::APP_HOME,
+                Value::Null,
+                Some("Home Bento Grid".into()),
+            )
+            // Home Bento Grid (`home:///`) direct 1-9 card launch & Tab place/card cycling
+            .bind("view == 'home' && mode == 'normal'", "tab", ACTION_HOME_CYCLE_PLACE)
+            .bind_with_args("view == 'home' && mode == 'normal'", "1", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 1 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "2", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 2 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "3", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 3 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "4", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 4 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "5", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 5 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "6", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 6 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "7", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 7 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "8", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 8 }))
+            .bind_with_args("view == 'home' && mode == 'normal'", "9", ACTION_HOME_LAUNCH_SLOT, json!({ "slot": 9 }))
             .bind_labeled(
                 "mode == 'normal'",
                 "space j",

@@ -6,7 +6,9 @@ use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
 use crate::theme::ThemeToken;
-use crate::ui::{DockOverlay, EditorRenderData, FocusId, GutterMarkKind, ShellChromeConfig, UiNode};
+use crate::ui::{
+    AppEntry, DockOverlay, EditorRenderData, FocusId, GutterMarkKind, ShellChromeConfig, UiNode,
+};
 use crate::uri::Uri;
 use crate::vfs::{
     Badge, ClipboardOp, FileClipboardState, LineDecorationFetcher, MetadataFetcher, VfsClient,
@@ -144,6 +146,8 @@ pub struct TaskOutcome {
     /// Optional follow-up commands executed by the Kernel (e.g., opening a Vertico picker or scratch buffer).
     pub open_picker: Option<PickerSpec>,
     pub open_scratch: Option<(String, String, OpenTarget)>,
+    /// When `true`, dismisses & kills the owning ephemeral/virtual buffer (e.g., after sending an email).
+    pub close_buffer: bool,
 }
 
 /// Outcome returned by an editable virtual buffer's `on_save` commit handler.
@@ -291,6 +295,8 @@ pub enum ViewCommand {
     SetClipboard(FileClipboardState),
     /// Clear the Kernel-shared file clipboard (e.g., after a successful Copy/Cut+Paste).
     ClearClipboard,
+    /// Dispatch a shell/plugin action (used by `home:///` App Hub to launch decoupled plugin clients).
+    DispatchAction(ActionInvocation),
     Task(TaskRequest),
 }
 
@@ -399,6 +405,10 @@ impl ViewCtx {
 
     pub fn emit_event(&mut self, event: AppEvent) {
         self.commands.push(ViewCommand::EmitEvent(event));
+    }
+
+    pub fn dispatch_action(&mut self, action: ActionInvocation) {
+        self.commands.push(ViewCommand::DispatchAction(action));
     }
 
     pub fn run_job(
@@ -594,6 +604,12 @@ pub trait PluginView: Send {
         None
     }
 
+    /// Export full live text of text-backed buffers (clean or dirty) for global plugin hooks
+    /// (e.g., sending an active Emacs `message-mode` compose buffer via `Ctrl-Enter` / `Alt-S`).
+    fn export_buffer_text(&self) -> Option<String> {
+        self.export_dirty_content()
+    }
+
     /// Restore unsaved buffer text after XMonad `--resume` reload.
     fn restore_dirty_content(&mut self, _content: String) {}
 
@@ -642,17 +658,26 @@ pub struct GlobalActionCtx<'a> {
     pub active_hovered_uri: Option<&'a Uri>,
     pub active_selected_uris: &'a [Uri],
     pub active_cursor_line: Option<usize>,
+    pub active_buffer_text: Option<&'a str>,
     pub ctx: &'a mut ViewCtx,
 }
 
-/// Global non-view plugin hook (powers decoupled plugins like `WhichKeyPlugin` & `GitPlugin`!).
-/// Observes events, handles global plugin actions, contributes modeline badges, schedules timers,
-/// and can render a full-width `DockOverlay`.
+/// Global non-view plugin hook (powers decoupled plugins like `WhichKeyPlugin`, `GitPlugin`, and external plugins).
+/// Runs for the entire application lifecycle: initializes on boot (`on_startup`), schedules periodic
+/// background work (`next_wakeup`/`on_tick_ctx`), registers top-bar/Hub `AppEntry` & live previews,
+/// observes events, handles global plugin actions, contributes modeline/header badges, and can render
+/// a full-width `DockOverlay`.
 pub trait GlobalPluginHook: Send {
     fn id(&self) -> &'static str;
+    /// Called once when `GlyphstApp` boots or resumes from snapshot (starts app-lifecycle services!).
+    fn on_startup(&mut self, _ctx: &mut ViewCtx) {}
     fn on_event(&mut self, _event: &AppEvent, _now: Instant) {}
     fn on_tick(&mut self, _now: Instant) -> bool {
         false
+    }
+    /// Periodic tick with `ViewCtx` so background services (e.g. plugin sync loops) can spawn async tasks.
+    fn on_tick_ctx(&mut self, now: Instant, _ctx: &mut ViewCtx) -> bool {
+        self.on_tick(now)
     }
     fn next_wakeup(&self) -> Option<Instant> {
         None
@@ -668,6 +693,22 @@ pub trait GlobalPluginHook: Send {
         ActionResult::Ignored
     }
     fn modeline_segment(&self, _active_uri: Option<&Uri>) -> Option<Badge> {
+        None
+    }
+    /// Live badge rendered in the persistent Top Header Bar's right status tray.
+    fn header_segment(&self, active_uri: Option<&Uri>) -> Option<Badge> {
+        self.modeline_segment(active_uri)
+    }
+    /// Top-level client/domain entry shown in the Top Header Bar App Switcher and `home:///` App Hub.
+    fn app_entry(
+        &self,
+        _active_uri: Option<&Uri>,
+        _active_view_type: Option<&str>,
+    ) -> Option<AppEntry> {
+        None
+    }
+    /// Live first-column preview `UiNode` rendered in the rightmost pane of `home:///` when this app is hovered.
+    fn app_preview(&self, _active_uri: Option<&Uri>, _width: u16, _height: u16) -> Option<UiNode> {
         None
     }
 }

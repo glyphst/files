@@ -189,7 +189,7 @@ use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_sdk::{{
-    themes, ModelineStyle, OpenTarget, ShellChromeConfig, Uri, WindowBorderStyle,
+    themes, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle, Uri, WindowBorderStyle,
 }};
 use glyphst_ui_tui::{{run_tui, TuiExit}};
 use std::path::PathBuf;
@@ -215,6 +215,8 @@ fn build_app() -> GlyphstApp {{
         .chrome(ShellChromeConfig {{
             modeline: ModelineStyle::PerWindow,
             borders: WindowBorderStyle::MinimalDividers,
+            top_bar: TopBarStyle::Always,
+            show_clock: true,
             show_minibuffer: true,
         }})
         .nerd_icons(true)

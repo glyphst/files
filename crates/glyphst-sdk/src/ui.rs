@@ -1,3 +1,4 @@
+use crate::action::ActionId;
 use crate::icons::IconGlyph;
 use crate::theme::{ThemeToken, TokenRef};
 use crate::uri::Uri;
@@ -40,11 +41,41 @@ pub enum WindowBorderStyle {
     RoundedBorders,
 }
 
+/// Persistent top header bar visibility (macOS menu bar / Noctalia / Waybar style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBarStyle {
+    /// Always render the 1-row top App Switcher + Tabs + Live Status Tray header bar.
+    Always,
+    /// Only render the top bar when 2+ workspace tabs are open.
+    TabsOnly,
+    /// Hide the top header bar completely.
+    Hidden,
+}
+
+/// Top-level application/domain descriptor registered by plugins via `GlobalPluginHook::app_entry`.
+/// Powers both the persistent Top Header Bar App Switcher and the Miller-column `home:///` App Hub.
+#[derive(Debug, Clone)]
+pub struct AppEntry {
+    pub id: String,
+    pub label: String,
+    pub icon: IconGlyph,
+    pub accent: ThemeToken,
+    pub launch_action: ActionId,
+    pub view_types: Vec<String>,
+    pub badge: Option<Badge>,
+    pub summary: String,
+    pub priority: i32,
+}
+
 /// Customizable shell chrome configuration (configured cleanly in pure Rust `main.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellChromeConfig {
     pub modeline: ModelineStyle,
     pub borders: WindowBorderStyle,
+    /// Persistent 1-row top header bar (App Switcher + Tabs + Live Status Tray).
+    pub top_bar: TopBarStyle,
+    /// Show local `HH:MM` clock in the top header bar's right tray.
+    pub show_clock: bool,
     /// Dedicated 1-row bottom Echo Area / Vertico Minibuffer (Emacs & Neovim style).
     pub show_minibuffer: bool,
 }
@@ -54,6 +85,8 @@ impl Default for ShellChromeConfig {
         Self {
             modeline: ModelineStyle::PerWindow,
             borders: WindowBorderStyle::MinimalDividers,
+            top_bar: TopBarStyle::Always,
+            show_clock: true,
             show_minibuffer: true,
         }
     }

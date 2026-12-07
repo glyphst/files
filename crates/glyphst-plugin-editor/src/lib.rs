@@ -331,6 +331,14 @@ impl PluginView for EditorView {
         }
     }
 
+    fn export_buffer_text(&self) -> Option<String> {
+        if self.loading {
+            self.pending_dirty_restore.clone()
+        } else {
+            Some(self.editor.doc.text())
+        }
+    }
+
     fn restore_dirty_content(&mut self, content: String) {
         if self.loading {
             self.pending_dirty_restore = Some(content);

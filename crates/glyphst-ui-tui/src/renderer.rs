@@ -1,12 +1,12 @@
 use crate::image_cache::{ImageLookup, ImageManager};
 use glyphst_core::{
     AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode, StatusBarRenderData,
-    TabSummary, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
+    VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, GutterMarkKind, JobStatus,
     LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle, TerminalCaps, Theme, ThemeToken,
-    TokenRef, UiNode, WindowBorderStyle,
+    TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use ratatui_image::Image;
 use std::time::Instant;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Output metadata from rendering one frame (used to update terminal cursor style cleanly).
 pub struct RenderFrameMeta {
@@ -83,11 +83,15 @@ pub fn render_workspace_with_images(
         _ => 0,
     };
 
-    let tab_bar_h: u16 = if snap.tabs.len() > 1 { 1 } else { 0 };
+    let top_bar_h: u16 = match snap.chrome.top_bar {
+        TopBarStyle::Always => 1,
+        TopBarStyle::TabsOnly => u16::from(snap.tabs.len() > 1),
+        TopBarStyle::Hidden => 0,
+    };
 
     let mut constraints = Vec::with_capacity(6);
-    if tab_bar_h > 0 {
-        constraints.push(Constraint::Length(tab_bar_h));
+    if top_bar_h > 0 {
+        constraints.push(Constraint::Length(top_bar_h));
     }
     constraints.push(Constraint::Min(3));
     if transient_dock_h > 0 {
@@ -109,8 +113,8 @@ pub fn render_workspace_with_images(
         .split(area);
 
     let mut idx = 0usize;
-    if tab_bar_h > 0 {
-        render_tab_bar(frame, chunks[idx], &snap.tabs, theme);
+    if top_bar_h > 0 {
+        render_top_header_bar(frame, chunks[idx], snap, theme, caps);
         idx += 1;
     }
 
@@ -175,61 +179,207 @@ pub fn render_workspace_with_images(
     rstate.meta
 }
 
-/// Auto-hiding Emacs `tab-bar` / Yazi Tabs strip (rendered only when 2+ tabs exist).
-fn render_tab_bar(frame: &mut Frame, area: Rect, tabs: &[TabSummary], theme: &Theme) {
+/// Persistent 1-row Top System & App Header Bar (macOS menu bar / Noctalia / Waybar style):
+/// Left: App Switcher pills (`Files`, `Git`, external plugins...) · Center: Open Tabs · Right: Live Status Tray.
+fn render_top_header_bar(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &WorkspaceRenderSnapshot,
+    theme: &Theme,
+    caps: &TerminalCaps,
+) {
     let bar_bg = to_color(theme.resolve_core(ThemeToken::BgHeader));
     let active_bg = to_color(theme.resolve_core(ThemeToken::BgElevated));
     let accent = to_color(theme.resolve_core(ThemeToken::AccentPrimary));
+    let accent2 = to_color(theme.resolve_core(ThemeToken::AccentSecondary));
+    let border_fg = to_color(theme.resolve_core(ThemeToken::BorderSubtle));
     let fg = to_color(theme.resolve_core(ThemeToken::FgPrimary));
+    let fg_sec = to_color(theme.resolve_core(ThemeToken::FgSecondary));
     let muted = to_color(theme.resolve_core(ThemeToken::FgMuted));
+    let warn = to_color(theme.resolve_core(ThemeToken::StatusWarning));
 
-    let mut spans = Vec::new();
-    let mut used = 0usize;
-    for t in tabs {
-        let split_suffix = if t.window_count > 1 {
-            format!(" ·{}", t.window_count)
-        } else {
-            String::new()
-        };
-        let label = format!(
-            " {}: {}{} ",
-            t.index + 1,
-            truncate_str(&t.title, 22),
-            split_suffix
+    let width = area.width as usize;
+    let hb = &snap.header_bar;
+
+    // 1. Build Right Status Tray first so we reserve exact room for it
+    let mut right_spans: Vec<Span> = Vec::new();
+    let mut right_w = 0usize;
+
+    // Only show tray badges that aren't already displayed on an App Switcher pill
+    let app_badge_texts: Vec<&str> = hb
+        .apps
+        .iter()
+        .filter_map(|a| a.badge.as_ref().map(|b| b.text.as_str()))
+        .collect();
+    for b in &hb.tray_badges {
+        if app_badge_texts.contains(&b.text.as_str()) {
+            continue;
+        }
+        let txt = format!(" {} ", b.text);
+        right_w += UnicodeWidthStr::width(txt.as_str());
+        right_spans.push(Span::styled(
+            txt,
+            Style::default()
+                .fg(to_color(theme.resolve(&b.token)))
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if hb.active_jobs > 0 {
+        let jtxt = format!(
+            " {} {} ",
+            glyphs::JOB_RUNNING.resolve(caps.nerd_icons),
+            hb.active_jobs
         );
-        if t.active {
+        right_w += UnicodeWidthStr::width(jtxt.as_str());
+        right_spans.push(Span::styled(
+            jtxt,
+            Style::default()
+                .fg(warn)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(ref clip) = hb.clipboard_summary {
+        let ctxt = format!(" {clip} ");
+        right_w += UnicodeWidthStr::width(ctxt.as_str());
+        right_spans.push(Span::styled(
+            ctxt,
+            Style::default()
+                .fg(accent2)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(ref hm) = hb.clock_hm {
+        let clk = format!(" {hm} ");
+        right_w += UnicodeWidthStr::width(clk.as_str());
+        right_spans.push(Span::styled(
+            clk,
+            Style::default().fg(fg_sec).bg(bar_bg),
+        ));
+    }
+
+    // 2. Build Left App Switcher Pills + Center Tabs within remaining budget
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    let max_left = width.saturating_sub(right_w + 1);
+
+    // Home Hub anchor pill (`Alt-0` / `Space h`)
+    let home_glyph = glyphs::VIRTUAL.resolve(caps.nerd_icons);
+    let home_txt = format!(" {home_glyph} ");
+    let home_w = UnicodeWidthStr::width(home_txt.as_str()) + usize::from(hb.home_active);
+    if used + home_w <= max_left {
+        if hb.home_active {
             spans.push(Span::styled("▌", Style::default().fg(accent).bg(active_bg)));
             spans.push(Span::styled(
-                label.clone(),
+                home_txt,
                 Style::default()
-                    .fg(fg)
+                    .fg(accent)
                     .bg(active_bg)
                     .add_modifier(Modifier::BOLD),
             ));
-            used += 1 + label.chars().count();
         } else {
             spans.push(Span::styled(
-                label.clone(),
+                home_txt,
                 Style::default().fg(muted).bg(bar_bg),
             ));
-            used += label.chars().count();
         }
-        spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
-        used += 1;
+        used += home_w;
     }
 
-    let hint = " M-t new · M-1..9 tab ";
-    let width = area.width as usize;
-    if width > used + hint.chars().count() {
-        let pad = width - used - hint.chars().count();
-        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
-        spans.push(Span::styled(hint, Style::default().fg(muted).bg(bar_bg)));
-    } else if width > used {
-        spans.push(Span::styled(
-            " ".repeat(width - used),
-            Style::default().bg(bar_bg),
-        ));
+    for app in &hb.apps {
+        let icon = app.icon.resolve(caps.nerd_icons);
+        let core_txt = format!(" {icon} {} ", app.label);
+        let badge_txt = app
+            .badge
+            .as_ref()
+            .map(|b| format!("{} ", b.text))
+            .unwrap_or_default();
+        let pill_w = usize::from(app.active)
+            + UnicodeWidthStr::width(core_txt.as_str())
+            + UnicodeWidthStr::width(badge_txt.as_str());
+        if used + pill_w > max_left {
+            break;
+        }
+        let pill_bg = if app.active { active_bg } else { bar_bg };
+        let app_accent = to_color(theme.resolve_core(app.accent));
+        if app.active {
+            spans.push(Span::styled(
+                "▌",
+                Style::default().fg(app_accent).bg(pill_bg),
+            ));
+            spans.push(Span::styled(
+                core_txt,
+                Style::default()
+                    .fg(fg)
+                    .bg(pill_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                core_txt,
+                Style::default().fg(fg_sec).bg(pill_bg),
+            ));
+        }
+        if let Some(ref b) = app.badge {
+            spans.push(Span::styled(
+                badge_txt,
+                Style::default()
+                    .fg(to_color(theme.resolve(&b.token)))
+                    .bg(pill_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        used += pill_w;
     }
+
+    // Center Tabs (when 2+ tabs exist)
+    if snap.tabs.len() > 1 && used + 6 < max_left {
+        spans.push(Span::styled(" │ ", Style::default().fg(border_fg).bg(bar_bg)));
+        used += 3;
+        for t in &snap.tabs {
+            let split_suffix = if t.window_count > 1 {
+                format!("·{}", t.window_count)
+            } else {
+                String::new()
+            };
+            let label = format!(
+                " {}: {}{} ",
+                t.index + 1,
+                truncate_str(&t.title, 16),
+                split_suffix
+            );
+            let tab_w = usize::from(t.active) + UnicodeWidthStr::width(label.as_str()) + 1;
+            if used + tab_w > max_left {
+                break;
+            }
+            if t.active {
+                spans.push(Span::styled("▌", Style::default().fg(accent).bg(active_bg)));
+                spans.push(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(fg)
+                        .bg(active_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(label, Style::default().fg(muted).bg(bar_bg)));
+            }
+            spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
+            used += tab_w;
+        }
+    }
+
+    // Fill space between left/center and right tray
+    let pad = width.saturating_sub(used + right_w);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bar_bg)));
+    }
+    spans.extend(right_spans);
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_bg)),
@@ -1565,17 +1715,17 @@ fn push_row_element_clamped(
     caps: &TerminalCaps,
     row_bg: Option<Color>,
     bold_sel: bool,
-    max_chars: usize,
+    max_cols: usize,
     out: &mut Vec<Span>,
     len: &mut usize,
 ) {
-    if max_chars == 0 {
+    if max_cols == 0 {
         return;
     }
     match elem {
         RowElement::Text(s) => {
-            let txt = truncate_str(&s.text, max_chars);
-            *len += txt.chars().count();
+            let txt = truncate_str(&s.text, max_cols);
+            *len += UnicodeWidthStr::width(txt.as_str());
             let mut st = styled_span_style(s, theme, row_bg);
             if bold_sel {
                 st = st.add_modifier(Modifier::BOLD);
@@ -1584,9 +1734,9 @@ fn push_row_element_clamped(
         }
         RowElement::Icon { glyph, fg } => {
             let txt = format!("{} ", glyph.resolve(caps.nerd_icons));
-            let c = txt.chars().count();
-            if c <= max_chars {
-                *len += c;
+            let w = UnicodeWidthStr::width(txt.as_str());
+            if w <= max_cols {
+                *len += w;
                 let color = fg
                     .as_ref()
                     .map(|t| to_color(theme.resolve(t)))
@@ -1600,9 +1750,9 @@ fn push_row_element_clamped(
         }
         RowElement::Badge(b) => {
             let txt = format!("{} ", b.text);
-            let c = txt.chars().count();
-            if c <= max_chars {
-                *len += c;
+            let w = UnicodeWidthStr::width(txt.as_str());
+            if w <= max_cols {
+                *len += w;
                 let mut st = Style::default()
                     .fg(to_color(theme.resolve(&b.token)))
                     .add_modifier(Modifier::BOLD);
@@ -1613,8 +1763,8 @@ fn push_row_element_clamped(
             }
         }
         RowElement::Image { fallback, .. } => {
-            let txt = truncate_str(&format!("[{fallback}] "), max_chars);
-            *len += txt.chars().count();
+            let txt = truncate_str(&format!("[{fallback}] "), max_cols);
+            *len += UnicodeWidthStr::width(txt.as_str());
             let mut st = Style::default().fg(to_color(theme.resolve_core(ThemeToken::SyntaxEmphasis)));
             if let Some(bgc) = row_bg {
                 st = st.bg(bgc);
@@ -1622,14 +1772,14 @@ fn push_row_element_clamped(
             out.push(Span::styled(txt, st));
         }
         RowElement::ProgressBar { ratio, width, fg } => {
-            let w = (*width as usize).min(max_chars.saturating_sub(1)).max(3);
+            let w = (*width as usize).min(max_cols.saturating_sub(1)).max(3);
             let filled = ((ratio.clamp(0.0, 1.0)) * (w as f32)).round() as usize;
             let bar = format!(
                 "{}{} ",
                 "█".repeat(filled.min(w)),
                 "░".repeat(w.saturating_sub(filled))
             );
-            *len += bar.chars().count();
+            *len += UnicodeWidthStr::width(bar.as_str());
             let mut st = Style::default().fg(to_color(theme.resolve_core(*fg)));
             if let Some(bgc) = row_bg {
                 st = st.bg(bgc);
@@ -2486,20 +2636,29 @@ fn to_color(spec: ColorSpec) -> Color {
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn truncate_str(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+    if UnicodeWidthStr::width(s) <= max_cols {
+        return s.to_string();
     }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 
 fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
@@ -2519,4 +2678,180 @@ fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - pct_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glyphst_sdk::{themes, StyledSpan};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn virtual_list_cjk_rows_keep_right_aligned_metadata_visible() {
+        let backend = TestBackend::new(40, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = themes::catppuccin_mocha();
+        let caps = TerminalCaps::default();
+        let rows = vec![
+            ListRow::from_elements(
+                "r1",
+                vec![
+                    RowElement::Text(StyledSpan::plain("● 张三  会议纪要与下周架构评审详情汇总超长标题")),
+                    RowElement::Spacer,
+                    RowElement::Text(StyledSpan::plain(" 14:20")),
+                ],
+                true,
+                false,
+            ),
+            ListRow::from_elements(
+                "r2",
+                vec![
+                    RowElement::Text(StyledSpan::plain("  Alice Short subject")),
+                    RowElement::Spacer,
+                    RowElement::Text(StyledSpan::plain(" Nov 28")),
+                ],
+                false,
+                false,
+            ),
+        ];
+
+        terminal
+            .draw(|f| {
+                render_virtual_list(
+                    f,
+                    f.area(),
+                    &rows,
+                    0,
+                    true,
+                    "empty",
+                    None,
+                    None,
+                    None,
+                    &theme,
+                    &caps,
+                );
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let row0: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
+        let row1: String = (0..40).map(|x| buf[(x, 1)].symbol()).collect();
+        assert!(
+            row0.ends_with("14:20"),
+            "CJK row should keep right-aligned date flush at right edge, got: {row0:?}"
+        );
+        assert!(
+            row1.ends_with("Nov 28"),
+            "ASCII row should keep right-aligned date flush at right edge, got: {row1:?}"
+        );
+    }
+
+    #[test]
+    fn top_header_bar_renders_app_pills_tabs_and_status_tray() {
+        use glyphst_core::{HeaderAppPill, HeaderBarRenderData, TabSummary};
+        use glyphst_sdk::{Badge, ShellChromeConfig, TabId, WindowId};
+        use std::collections::HashMap;
+
+        let backend = TestBackend::new(100, 1);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = themes::catppuccin_mocha();
+        let caps = TerminalCaps {
+            nerd_icons: false,
+            ..Default::default()
+        };
+        let snap = WorkspaceRenderSnapshot {
+            header_bar: HeaderBarRenderData {
+                apps: vec![
+                    HeaderAppPill {
+                        id: "files".into(),
+                        label: "Files".into(),
+                        icon: glyphs::FOLDER,
+                        accent: ThemeToken::AccentPrimary,
+                        badge: None,
+                        active: true,
+                    },
+                    HeaderAppPill {
+                        id: "git".into(),
+                        label: "Git".into(),
+                        icon: glyphs::GIT,
+                        accent: ThemeToken::AccentSecondary,
+                        badge: Some(Badge::new("main", ThemeToken::StatusSuccess)),
+                        active: false,
+                    },
+                    HeaderAppPill {
+                        id: "tasks".into(),
+                        label: "Tasks".into(),
+                        icon: glyphs::VIRTUAL,
+                        accent: ThemeToken::AccentPrimary,
+                        badge: Some(Badge::new("3", ThemeToken::StatusInfo)),
+                        active: false,
+                    },
+                ],
+                home_active: false,
+                tray_badges: vec![Badge::new("Syncing", ThemeToken::StatusInfo)],
+                active_jobs: 0,
+                clipboard_summary: None,
+                clock_hm: Some("17:45".into()),
+            },
+            tabs: vec![
+                TabSummary {
+                    id: TabId(1),
+                    index: 0,
+                    title: "proj".into(),
+                    window_count: 1,
+                    active: true,
+                },
+                TabSummary {
+                    id: TabId(2),
+                    index: 1,
+                    title: "Tasks".into(),
+                    window_count: 1,
+                    active: false,
+                },
+            ],
+            layout: SplitNode::Leaf(WindowId(1)),
+            active_window: WindowId(1),
+            zoomed: false,
+            windows: HashMap::new(),
+            status_bar: StatusBarRenderData {
+                mode_label: "FILES".into(),
+                mode_token: ThemeToken::AccentPrimary,
+                edit_scheme: "modern".into(),
+                theme_name: "test".into(),
+                active_uri: "file:///tmp".into(),
+                active_title: "tmp".into(),
+                active_dirty: false,
+                active_history_depth: 0,
+                status_right: None,
+                plugin_badges: vec![],
+                clipboard_summary: None,
+                buffer_count: 1,
+                active_jobs: 0,
+                zoomed: false,
+                conflict_count: 0,
+            },
+            minibuffer: MinibufferRenderData::Echo {
+                message: None,
+                pending_chord: None,
+            },
+            dock_overlays: vec![],
+            overlay: None,
+            chrome: ShellChromeConfig::default(),
+            terminal_caps: caps.clone(),
+            theme: theme.clone(),
+        };
+
+        terminal
+            .draw(|f| render_top_header_bar(f, f.area(), &snap, &theme, &caps))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(line.contains("Files"), "missing Files pill: {line:?}");
+        assert!(line.contains("Git"), "missing Git pill: {line:?}");
+        assert!(line.contains("Tasks"), "missing Tasks pill: {line:?}");
+        assert!(line.contains("1: proj"), "missing Tab 1: {line:?}");
+        assert!(line.contains("Syncing"), "missing Syncing tray badge: {line:?}");
+        assert!(line.ends_with("17:45 "), "clock should sit flush right: {line:?}");
+    }
 }

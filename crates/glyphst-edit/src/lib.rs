@@ -131,4 +131,21 @@ mod tests {
         assert_eq!(ed.scheme_id(), "emacs");
         assert_eq!(ed.doc.text(), "hello");
     }
+
+    #[test]
+    fn multi_line_editor_bubbles_ctrl_enter_and_alt_shift_s() {
+        for scheme in ["modern", "helix", "emacs"] {
+            let mut ed = TextEditorState::multi_line("hello", scheme);
+            assert_eq!(
+                send(&mut ed, "ctrl-enter"),
+                EditRouteOutcome::Unhandled,
+                "{scheme} C-RET"
+            );
+            assert_eq!(
+                send(&mut ed, "alt-S"),
+                EditRouteOutcome::Unhandled,
+                "{scheme} M-S-s"
+            );
+        }
+    }
 }

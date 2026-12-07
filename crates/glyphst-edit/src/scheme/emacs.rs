@@ -121,6 +121,10 @@ impl EditScheme for EmacsScheme {
             };
         }
 
+        if ctrl && alt {
+            return EditKeyOutcome::Unhandled;
+        }
+
         if alt && !ctrl {
             return match key.code {
                 KeyCode::Char('f') => {

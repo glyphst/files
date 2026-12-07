@@ -7,6 +7,7 @@ description = "Headless, frontend-agnostic workspace kernel for glyphst-files"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 glyphst-edit.workspace = true
 glyphst-sdk.workspace = true
 serde.workspace = true

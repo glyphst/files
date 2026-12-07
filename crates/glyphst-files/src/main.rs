@@ -9,8 +9,8 @@ use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_sdk::{
-    glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, Uri,
-    WindowBorderStyle,
+    glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle,
+    Uri, WindowBorderStyle,
 };
 use glyphst_ui_tui::{run_tui, TuiExit};
 use std::path::PathBuf;
@@ -66,11 +66,13 @@ fn build_app() -> GlyphstApp {
     GlyphstApp::new()
         .theme(themes::catppuccin_mocha())
         .add_theme(themes::tokyo_night())
-        // Customize Modeline & Window Dividers directly here in pure Rust!
-        // Options: ModelineStyle::{PerWindow, Global, Both}, WindowBorderStyle::{MinimalDividers, RoundedBorders}
+        // Customize Top Header Bar, Modeline & Window Dividers directly here in pure Rust!
+        // Options: TopBarStyle::{Always, TabsOnly, Hidden}, ModelineStyle::{PerWindow, Global, Both}
         .chrome(ShellChromeConfig {
             modeline: ModelineStyle::PerWindow,
             borders: WindowBorderStyle::MinimalDividers,
+            top_bar: TopBarStyle::Always,
+            show_clock: true,
             show_minibuffer: true,
         })
         .nerd_icons(true)
@@ -416,7 +418,7 @@ mod tests {
         let t0 = Instant::now();
         app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
         assert!(app.render_snapshot(110, 30).dock_overlays.is_empty());
-        assert!(app.tick(t0 + Duration::from_millis(300)));
+        assert!(app.tick(t0 + Duration::from_millis(300)).0);
         assert_eq!(app.render_snapshot(110, 30).dock_overlays.len(), 1);
         app.handle_key(KeyStroke::parse("esc").unwrap());
 
@@ -1095,7 +1097,7 @@ mod tests {
         let t0 = Instant::now();
         app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
         app.handle_key_at(KeyStroke::char('g'), t0);
-        assert!(app.tick(t0 + Duration::from_millis(300)));
+        assert!(app.tick(t0 + Duration::from_millis(300)).0);
         let wk_files = render_text(&app, &mut terminal);
         assert!(wk_files.contains("Git status") && wk_files.contains("Git stash options"));
         assert!(
@@ -1244,7 +1246,7 @@ mod tests {
         let t1 = Instant::now();
         app.handle_key_at(KeyStroke::parse("space").unwrap(), t1);
         app.handle_key_at(KeyStroke::char('g'), t1);
-        assert!(app.tick(t1 + Duration::from_millis(300)));
+        assert!(app.tick(t1 + Duration::from_millis(300)).0);
         let wk_pager = render_text(&app, &mut terminal);
         assert!(
             wk_pager.contains("Preview hunk") && wk_pager.contains("Stage hunk"),
@@ -1429,6 +1431,211 @@ mod tests {
         assert!(!app.should_quit);
         app.handle_key(KeyStroke::char('q'));
         assert!(app.should_quit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_superapp_top_bar_bento_home_reusable_tab_mark_and_git_portal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glyphst_e2e_superapp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("README.md"), "# SuperApp Test\n").unwrap();
+
+        // Initialize a real Git repo so `.git` portal preview & jump can be tested end-to-end!
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&tmp)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "Initial superapp commit"]);
+
+        let mut app = GlyphstApp::new()
+            .theme(themes::catppuccin_mocha())
+            .edit_scheme_id("modern")
+            .add_plugins((
+                FilesPlugin::default(),
+                EditorPlugin,
+                GitPlugin::default(),
+                WhichKeyPlugin::default(),
+                OrderlessPlugin::default(),
+            ));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let boot = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(boot, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        let backend = TestBackend::new(130, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let render_screen = |a: &GlyphstApp, term: &mut Terminal<TestBackend>| -> String {
+            let snap = a.render_snapshot(130, 36);
+            term.draw(|f| {
+                glyphst_ui_tui::render_workspace(f, &snap);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..36 {
+                for x in 0..130 {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        // 1. Zero keybinding conflicts + persistent Top Header Bar renders Files & Git pills!
+        let snap = app.render_snapshot(130, 36);
+        assert_eq!(snap.status_bar.conflict_count, 0);
+        let screen = render_screen(&app, &mut terminal);
+        let top_row = screen.lines().next().unwrap_or("");
+        assert!(
+            top_row.contains("Files") && top_row.contains("Git"),
+            "Top Header Bar must display Files and Git pills; got: {top_row:?}"
+        );
+
+        // 2. Open Git (`Space g s`), then press `Alt-t` (New Tab):
+        //    MUST mirror reusable `GitView`, NOT fall back to `FilesView` on `git://`!
+        for k in ["space", "g", "s"] {
+            let t = app.handle_key(KeyStroke::parse(k).unwrap());
+            app.spawn_tasks(t, &tx);
+        }
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git"
+        );
+        let t = app.handle_key(KeyStroke::parse("alt-t").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(app.render_snapshot(130, 36).tabs.len(), 2);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git",
+            "M-t in reusable GitView must stay in GitView"
+        );
+        app.handle_key(KeyStroke::char('q')); // close extra tab
+        assert_eq!(app.render_snapshot(130, 36).tabs.len(), 1);
+        app.handle_key(KeyStroke::char('q')); // return to FilesView
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        // 3. `Space h` opens the Superfile-inspired Live Bento Card Grid (`home:///`)
+        //    showing Files [1], Git [2], and Places & System [3] simultaneously!
+        let t = app.handle_key(KeyStroke::parse("space").unwrap());
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('h'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "home"
+        );
+        let home_screen = render_screen(&app, &mut terminal);
+        assert!(
+            home_screen.contains("[1]")
+                && home_screen.contains("[2]")
+                && home_screen.contains("[3]")
+                && home_screen.contains("Files")
+                && home_screen.contains("Git")
+                && home_screen.contains("Places & System"),
+            "home:/// Bento Grid must render all live rounded cards simultaneously:\n{home_screen}"
+        );
+        // 2D Bento Grid navigation (`l`, `j`, `k`) + direct `2` launch to Git!
+        app.handle_key(KeyStroke::char('l'));
+        app.handle_key(KeyStroke::char('j'));
+        app.handle_key(KeyStroke::char('k'));
+        let t = app.handle_key(KeyStroke::char('2'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git",
+            "Pressing `2` inside home:/// Bento Grid must launch Git directly"
+        );
+        while app.workspace().unwrap().active_view().unwrap().view_type() != "files" {
+            app.handle_key(KeyStroke::char('q'));
+        }
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        // Verify unified `m` key marks the hovered file in `FilesView`!
+        app.handle_key(KeyStroke::char('m'));
+        assert_eq!(
+            app.workspace()
+                .unwrap()
+                .active_view()
+                .unwrap()
+                .selected_item_uris()
+                .len(),
+            1,
+            "Unified `m` key must mark hovered entry in FilesView"
+        );
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // 4. Contextual `.git` Portal in `FilesView`: show hidden (`z h`), hover `.git`,
+        //    verify live Git Summary preview & context menu, and press `Enter` -> opens `GitView`!
+        let t = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('h'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        let hovered = app
+            .workspace()
+            .unwrap()
+            .active_view()
+            .unwrap()
+            .focused_item_uri()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        assert!(
+            hovered.ends_with("/.git"),
+            "expected `.git` directory to be focused first, got {hovered}"
+        );
+        let git_portal_screen = render_screen(&app, &mut terminal);
+        assert!(
+            git_portal_screen.contains("Git Repository:")
+                && git_portal_screen.contains("Initial superapp commit")
+                && git_portal_screen.contains("Enter / l: open Git client"),
+            "Hovering `.git` must render live Git Portal preview in right column:\n{git_portal_screen}"
+        );
+
+        // Context menu `.` on `.git` shows Open Git Client + Browse raw .git/ directory!
+        app.handle_key(KeyStroke::char('.'));
+        let dotgit_menu = render_screen(&app, &mut terminal);
+        assert!(
+            dotgit_menu.contains("Open Git Client")
+                && dotgit_menu.contains("Browse raw .git/ directory"),
+            "Context menu on `.git` must offer Open Git Client and Browse raw .git/:\n{dotgit_menu}"
+        );
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // Pressing `Enter` on `.git` launches `GitView` directly!
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "git",
+            "Enter on `.git` must open GitView"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

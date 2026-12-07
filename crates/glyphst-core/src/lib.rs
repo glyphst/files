@@ -1,4 +1,5 @@
 pub mod app;
+pub mod home_view;
 pub mod ipc;
 pub mod jobs;
 pub mod keymap;
@@ -7,7 +8,10 @@ pub mod reload;
 pub mod vfs;
 pub mod workspace;
 
-pub use app::{GlyphstApp, StatusBarRenderData, WindowRenderSnapshot, WorkspaceRenderSnapshot};
+pub use app::{
+    GlyphstApp, HeaderAppPill, HeaderBarRenderData, StatusBarRenderData, WindowRenderSnapshot,
+    WorkspaceRenderSnapshot,
+};
 pub use ipc::{default_runtime_dir, discover_instance_dir, IpcRequest, IpcServerHandle};
 pub use jobs::JobManager;
 pub use keymap::{KeyDispatch, KeymapConflict, KeymapEngine, ResolvedBinding};
@@ -314,5 +318,192 @@ mod tests {
         assert_eq!(jobs.active_count(), 0);
         jobs.clear_finished();
         assert!(jobs.list().is_empty());
+    }
+
+    #[test]
+    fn top_bar_home_hub_reusable_tab_mirror_startup_hook_and_background_status_suppression() {
+        use glyphst_sdk::{
+            glyphs, ActionId, AppEntry, Badge, GlobalPluginHook, StyledSpan, ThemeToken,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct ReusableAppView(Uri, FocusId);
+        impl PluginView for ReusableAppView {
+            fn view_type(&self) -> &'static str {
+                "reusable_app"
+            }
+            fn uri(&self) -> Uri {
+                self.0.clone()
+            }
+            fn title(&self) -> String {
+                "ReusableApp".into()
+            }
+            fn focus_id(&self) -> FocusId {
+                self.1
+            }
+            fn key_context(&self) -> glyphst_sdk::KeyContext {
+                glyphst_sdk::KeyContext::new()
+                    .with("view", "reusable_app")
+                    .with("mode", "normal")
+            }
+            fn mode_badge(&self) -> (String, ThemeToken) {
+                ("APP".into(), ThemeToken::AccentPrimary)
+            }
+            fn render(&self, _ctx: &RenderCtx) -> UiNode {
+                UiNode::RichText {
+                    lines: vec![vec![StyledSpan::plain("Reusable App Body")]],
+                    scroll_offset: 0,
+                    wrap: false,
+                    bg: None,
+                    border: None,
+                    title: None,
+                }
+            }
+            fn handle_action(&mut self, _: &ActionInvocation, _: &mut ViewCtx) -> ActionResult {
+                ActionResult::Ignored
+            }
+        }
+
+        struct ReusableAppFactory;
+        impl ViewFactory for ReusableAppFactory {
+            fn view_type(&self) -> &'static str {
+                "reusable_app"
+            }
+            fn reusable(&self) -> bool {
+                true
+            }
+            fn supports_uri(&self, uri: &Uri, _: Option<bool>) -> Option<u32> {
+                (uri.scheme() == "myapp").then_some(200)
+            }
+            fn create(&self, uri: Uri, focus_id: FocusId, _: &str, _: &mut ViewCtx) -> Box<dyn PluginView> {
+                Box::new(ReusableAppView(uri, focus_id))
+            }
+        }
+
+        struct LifecycleHook {
+            started: Arc<AtomicBool>,
+            ticked: Arc<AtomicBool>,
+            due: Option<Instant>,
+        }
+        impl GlobalPluginHook for LifecycleHook {
+            fn id(&self) -> &'static str {
+                "lifecycle_test"
+            }
+            fn on_startup(&mut self, ctx: &mut ViewCtx) {
+                self.started.store(true, Ordering::SeqCst);
+                self.due = Some(Instant::now() + Duration::from_millis(50));
+                // Background startup status must NOT pollute active view echo bar!
+                ctx.set_status("NOISY STARTUP STATUS");
+            }
+            fn next_wakeup(&self) -> Option<Instant> {
+                self.due
+            }
+            fn on_tick_ctx(&mut self, now: Instant, ctx: &mut ViewCtx) -> bool {
+                if self.due.is_some_and(|d| now >= d) {
+                    self.ticked.store(true, Ordering::SeqCst);
+                    self.due = None;
+                    ctx.set_status("NOISY BACKGROUND TICK");
+                    return true;
+                }
+                false
+            }
+            fn app_entry(&self, _: Option<&Uri>, _: Option<&str>) -> Option<AppEntry> {
+                Some(AppEntry {
+                    id: "myapp".into(),
+                    label: "MyApp".into(),
+                    icon: glyphs::VIRTUAL,
+                    accent: ThemeToken::AccentPrimary,
+                    launch_action: ActionId::new("myapp.open"),
+                    view_types: vec!["reusable_app".into()],
+                    badge: Some(Badge::new("7", ThemeToken::StatusInfo)),
+                    summary: "Test app".into(),
+                    priority: 15,
+                })
+            }
+            fn header_segment(&self, _: Option<&Uri>) -> Option<Badge> {
+                Some(Badge::new("TrayOK", ThemeToken::StatusSuccess))
+            }
+            fn app_preview(&self, _: Option<&Uri>, _: u16, _: u16) -> Option<UiNode> {
+                Some(UiNode::RichText {
+                    lines: vec![vec![StyledSpan::plain("LIVE MYAPP PREVIEW")]],
+                    scroll_offset: 0,
+                    wrap: false,
+                    bg: None,
+                    border: None,
+                    title: None,
+                })
+            }
+        }
+
+        struct LifecyclePlugin {
+            started: Arc<AtomicBool>,
+            ticked: Arc<AtomicBool>,
+        }
+        impl AppPlugin for LifecyclePlugin {
+            fn id(&self) -> &'static str {
+                "lifecycle_plugin"
+            }
+            fn build(&self, reg: &mut dyn PluginRegistrar) {
+                reg.register_view_factory(Arc::new(ReusableAppFactory));
+                reg.register_hook(Box::new(LifecycleHook {
+                    started: self.started.clone(),
+                    ticked: self.ticked.clone(),
+                    due: None,
+                }));
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let ticked = Arc::new(AtomicBool::new(false));
+        let mut app = GlyphstApp::new()
+            .add_plugins(DummyPlugin)
+            .add_plugins(LifecyclePlugin {
+                started: started.clone(),
+                ticked: ticked.clone(),
+            });
+
+        // 1. `bootstrap()` invokes `on_startup`, and suppresses background startup status spam!
+        let _ = app.bootstrap(Uri::new("myapp", "main", "/"));
+        assert!(started.load(Ordering::SeqCst));
+        let snap = app.render_snapshot(100, 30);
+        assert!(
+            matches!(snap.minibuffer, MinibufferRenderData::Echo { message: None, .. }),
+            "background startup status must not spam active view echo bar"
+        );
+        assert!(snap.header_bar.apps.iter().any(|a| a.id == "myapp" && a.active));
+        assert!(snap.header_bar.tray_badges.iter().any(|b| b.text == "TrayOK"));
+
+        // 2. `tick()` fires `on_tick_ctx`, returns `(true, _)`, and suppresses background tick status!
+        let (changed, _tasks) = app.tick(Instant::now() + Duration::from_secs(1));
+        assert!(changed);
+        assert!(ticked.load(Ordering::SeqCst));
+        assert!(matches!(
+            app.render_snapshot(100, 30).minibuffer,
+            MinibufferRenderData::Echo { message: None, .. }
+        ));
+
+        // 3. `tab.new` (`M-t`) inside a reusable view mirrors split behavior (stays in `reusable_app`!).
+        let _ = app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::TAB_NEW),
+            Instant::now(),
+        );
+        assert_eq!(app.render_snapshot(100, 30).tabs.len(), 2);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "reusable_app"
+        );
+
+        // 4. `app.home` (`Space h` / `Alt-0`) opens the 3-column `home:///` App Hub!
+        let _ = app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::APP_HOME),
+            Instant::now(),
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "home"
+        );
+        let home_snap = app.render_snapshot(120, 32);
+        assert!(home_snap.header_bar.home_active);
     }
 }

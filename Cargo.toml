@@ -23,6 +23,7 @@ license = "Apache-2.0"
 anyhow = "1.0"
 arboard = "3.7"
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 crossterm = "0.29.0"
 fast_image_resize = { version = "6", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }

@@ -20,8 +20,8 @@ use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEvent, AppPlugin, Badge,
     ContextMenuItem, FocusId, GlobalActionCtx, GlobalPluginHook, OpenTarget, PickerItem,
-    PickerSpec, PluginRegistrar, PluginView, TaskOutcome, TransientAction, TransientSpec, Uri,
-    ViewCtx, ViewFactory, ViewMessage,
+    PickerSpec, PluginRegistrar, PluginView, StyledSpan, TaskOutcome, ThemeToken, TransientAction,
+    TransientSpec, UiNode, Uri, ViewCtx, ViewFactory, ViewMessage,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -1237,6 +1237,148 @@ impl GlobalPluginHook for GitHook {
         };
         let summary = self.summary_cache.get_for_path(&path)?;
         Some(summary.format_modeline_badge(self.config.nerd_icons))
+    }
+
+    fn app_entry(
+        &self,
+        active_uri: Option<&Uri>,
+        _active_view_type: Option<&str>,
+    ) -> Option<glyphst_sdk::AppEntry> {
+        let repo_path = active_uri
+            .and_then(|u| u.as_file_path())
+            .and_then(|p| find_repo_root(&p));
+        let cached = repo_path
+            .as_deref()
+            .and_then(|p| self.summary_cache.get_for_path(p));
+        let (badge, summary) = if let Some(ref s) = cached {
+            let dirty = s.staged + s.unstaged + s.untracked + s.conflicts;
+            let badge_txt = if dirty > 0 {
+                format!("{} ±{dirty}", s.branch)
+            } else {
+                s.branch.clone()
+            };
+            let tok = if s.conflicts > 0 {
+                ThemeToken::StatusError
+            } else if dirty > 0 {
+                ThemeToken::StatusWarning
+            } else {
+                ThemeToken::StatusSuccess
+            };
+            let repo_name = repo_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "repo".into());
+            (
+                Some(Badge::new(badge_txt, tok)),
+                format!("{repo_name} ({})", s.branch),
+            )
+        } else if let Some(ref root) = repo_path {
+            let repo_name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "repo".into());
+            (None, format!("{repo_name} · status & commits"))
+        } else {
+            (None, "Repository status, graph & diffs".into())
+        };
+
+        Some(glyphst_sdk::AppEntry {
+            id: "git".into(),
+            label: "Git".into(),
+            icon: glyphs::GIT,
+            accent: ThemeToken::AccentSecondary,
+            launch_action: ActionId::new(actions::OPEN_STATUS),
+            view_types: vec!["git".into()],
+            badge,
+            summary,
+            priority: 20,
+        })
+    }
+
+    fn header_segment(&self, _active_uri: Option<&Uri>) -> Option<Badge> {
+        // Git branch & dirty count are already rendered on the `Git` App Switcher pill.
+        None
+    }
+
+    fn app_preview(&self, active_uri: Option<&Uri>, _width: u16, _height: u16) -> Option<UiNode> {
+        let repo_path = active_uri
+            .and_then(|u| u.as_file_path())
+            .and_then(|p| find_repo_root(&p));
+        let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+        if let Some(ref root) = repo_path {
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.display().to_string());
+            lines.push(vec![
+                StyledSpan::plain(" Repo:     ").fg(ThemeToken::FgMuted),
+                StyledSpan::plain(name).fg(ThemeToken::FgPrimary).bold(),
+            ]);
+            if let Some(s) = self.summary_cache.get_for_path(root) {
+                lines.push(vec![
+                    StyledSpan::plain(" Branch:   ").fg(ThemeToken::FgMuted),
+                    StyledSpan::plain(format!("{} (↑{} ↓{})", s.branch, s.ahead, s.behind))
+                        .fg(ThemeToken::AccentPrimary)
+                        .bold(),
+                ]);
+                lines.push(vec![
+                    StyledSpan::plain(" Staged:   ").fg(ThemeToken::FgMuted),
+                    StyledSpan::plain(format!("{}", s.staged)).fg(if s.staged > 0 {
+                        ThemeToken::StatusSuccess
+                    } else {
+                        ThemeToken::FgSecondary
+                    }),
+                    StyledSpan::plain("   Unstaged: ").fg(ThemeToken::FgMuted),
+                    StyledSpan::plain(format!("{}", s.unstaged)).fg(if s.unstaged > 0 {
+                        ThemeToken::StatusWarning
+                    } else {
+                        ThemeToken::FgSecondary
+                    }),
+                ]);
+                lines.push(vec![
+                    StyledSpan::plain(" Untrack:  ").fg(ThemeToken::FgMuted),
+                    StyledSpan::plain(format!("{}", s.untracked)).fg(ThemeToken::FgSecondary),
+                ]);
+                if s.conflicts > 0 {
+                    lines.push(vec![
+                        StyledSpan::plain(" Conflict: ").fg(ThemeToken::FgMuted),
+                        StyledSpan::plain(format!("{}", s.conflicts))
+                            .fg(ThemeToken::StatusError)
+                            .bold(),
+                    ]);
+                }
+            } else {
+                lines.push(vec![
+                    StyledSpan::plain(" Open Git to inspect live status & commit graph.")
+                        .fg(ThemeToken::FgMuted)
+                        .italic(),
+                ]);
+            }
+        } else {
+            lines.push(vec![
+                StyledSpan::plain(" Active directory is not a Git repository.")
+                    .fg(ThemeToken::FgMuted),
+            ]);
+            lines.push(vec![
+                StyledSpan::plain(" Navigate into a repo in Files or hover `.git`.")
+                    .fg(ThemeToken::FgMuted)
+                    .italic(),
+            ]);
+        }
+        lines.push(Vec::new());
+        lines.push(vec![
+            StyledSpan::plain(" Space g s: status · Space g l: commit graph")
+                .fg(ThemeToken::FgMuted),
+        ]);
+        Some(UiNode::RichText {
+            lines,
+            scroll_offset: 0,
+            wrap: true,
+            bg: Some(ThemeToken::BgPanel.into()),
+            border: None,
+            title: None,
+        })
     }
 
     fn handle_action(

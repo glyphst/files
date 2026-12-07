@@ -443,10 +443,11 @@ mod tests {
 
         let mut app = GlyphstApp::new().add_plugins(WrappedEdPlugin);
         app.bootstrap(Uri::file("/tmp/wrap.txt"));
-        // Width 17 => canonical gutter is 7 ("   1 │ "), text_width is 10 => "abcdefghij" on row 0, "1234567890" on row 1
-        let backend = TestBackend::new(17, 6);
+        // Width 17 => canonical gutter is 7 ("   1 │ "), text_width is 10.
+        // Row 0 is the persistent Top Header Bar (`TopBarStyle::Always`), so editor lines start at row 1!
+        let backend = TestBackend::new(17, 7);
         let mut terminal = Terminal::new(backend).unwrap();
-        let snap = app.render_snapshot(17, 6);
+        let snap = app.render_snapshot(17, 7);
         terminal
             .draw(|f| {
                 render_workspace(f, &snap);
@@ -458,8 +459,8 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                 .collect()
         };
-        assert_eq!(row_str(0), "   1 │ abcdefghij");
-        assert_eq!(row_str(1), "     ┆ 1234567890");
-        assert_eq!(row_str(2), "   2 │ second    ");
+        assert_eq!(row_str(1), "   1 │ abcdefghij");
+        assert_eq!(row_str(2), "     ┆ 1234567890");
+        assert_eq!(row_str(3), "   2 │ second    ");
     }
 }

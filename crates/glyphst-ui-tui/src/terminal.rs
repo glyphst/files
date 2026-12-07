@@ -13,7 +13,111 @@ use glyphst_sdk::{CursorShape, TerminalCaps};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Frame, Terminal};
 use ratatui_image::picker::Picker;
+use std::backtrace::Backtrace;
 use std::io::{self, Stdout, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Default crash log path (`$XDG_STATE_HOME/glyphst-files/crash.log`, falling back to
+/// `$HOME/.local/state/glyphst-files/crash.log` or system temp dir).
+pub fn default_crash_log_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("glyphst-files").join("crash.log");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("glyphst-files")
+            .join("crash.log");
+    }
+    std::env::temp_dir().join("glyphst-files-crash.log")
+}
+
+/// Format and append a timestamped crash record to `log_path`.
+pub fn append_crash_log(
+    log_path: &Path,
+    location: &str,
+    payload: &str,
+    backtrace: &str,
+) -> io::Result<()> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    writeln!(f, "================================================================")?;
+    writeln!(f, "glyphst-files panic @ unix={secs}")?;
+    writeln!(f, "location: {location}")?;
+    writeln!(f, "message:  {payload}")?;
+    writeln!(f, "backtrace:\n{backtrace}")?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Best-effort restoration of raw mode, alternate screen, DEC 2026 sync, and Kitty keyboard
+/// before printing a panic so crash messages are never erased by `LeaveAlternateScreen`.
+fn restore_terminal_on_panic() {
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(b"\x1b[?2026l");
+    let _ = execute!(
+        stdout,
+        SetCursorStyle::DefaultUserShape,
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    let _ = stdout.flush();
+    let _ = disable_raw_mode();
+}
+
+/// Install a process-wide panic hook once that cleanly exits TUI alternate screen,
+/// persists full backtrace diagnostics to `crash.log`, and prints the panic summary to `stderr`.
+pub fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            restore_terminal_on_panic();
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".into()
+            };
+            let bt = Backtrace::force_capture().to_string();
+            let log_path = default_crash_log_path();
+            let log_written = append_crash_log(&log_path, &location, &payload, &bt).is_ok();
+
+            let mut stderr = io::stderr();
+            let _ = writeln!(stderr, "\nglyphst-files crashed (panic at {location}):");
+            let _ = writeln!(stderr, "  {payload}");
+            if log_written {
+                let _ = writeln!(stderr, "Full backtrace written to: {}", log_path.display());
+            } else {
+                let _ = writeln!(stderr, "{bt}");
+            }
+            let _ = stderr.flush();
+        }));
+    });
+}
 
 /// Detect modern terminal emulator capabilities (Kitty, Ghostty, WezTerm, Rio, Foot, Alacritty, etc.).
 pub fn detect_terminal_caps(kitty_keyboard: bool) -> TerminalCaps {
@@ -72,6 +176,7 @@ pub struct TuiTerminal {
 
 impl TuiTerminal {
     pub fn enter() -> Result<Self> {
+        install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -143,5 +248,36 @@ impl Drop for TuiTerminal {
         );
         let _ = disable_raw_mode();
         let _ = self.terminal.show_cursor();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_crash_log_persists_location_message_and_backtrace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glyphst_crash_log_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let log_path = tmp.join("state").join("crash.log");
+
+        append_crash_log(
+            &log_path,
+            "crates/glyphst-ui-tui/src/renderer.rs:42:12",
+            "byte index 10 is not a char boundary",
+            "0: test_frame",
+        )
+        .unwrap();
+
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(contents.contains("glyphst-files panic @ unix="));
+        assert!(contents.contains("renderer.rs:42:12"));
+        assert!(contents.contains("byte index 10 is not a char boundary"));
+        assert!(contents.contains("0: test_frame"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
