@@ -1,8 +1,9 @@
 use crate::action::ActionId;
 use crate::icons::IconGlyph;
-use crate::theme::{ThemeToken, TokenRef};
+use crate::theme::{ColorSpec, ThemeToken, TokenRef};
 use crate::uri::Uri;
 use crate::vfs::Badge;
+use std::sync::Arc;
 
 /// Unique focus node identifier inspired by GPUI's `FocusHandle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -311,6 +312,38 @@ pub struct DockOverlay {
     pub node: UiNode,
 }
 
+/// Run-length encoded styled span inside an embedded `UiNode::Terminal` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSpan {
+    pub text: String,
+    pub fg: Option<ColorSpec>,
+    pub bg: Option<ColorSpec>,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub inverse: bool,
+}
+
+/// Frontend-agnostic render snapshot of an embedded VT terminal emulator (e.g. `libghostty-vt`).
+#[derive(Debug, Clone)]
+pub struct TerminalRenderData {
+    pub cols: u16,
+    pub rows: u16,
+    pub lines: Vec<Vec<TerminalSpan>>,
+    pub cursor: Option<(u16, u16)>,
+    pub cursor_shape: CursorShape,
+    pub scrollback_offset: usize,
+    pub is_alt_screen: bool,
+    pub focused: bool,
+    pub default_fg: Option<ColorSpec>,
+    pub default_bg: Option<ColorSpec>,
+    pub bg: Option<TokenRef>,
+    pub border: Option<TokenRef>,
+    pub title: Option<String>,
+}
+
 /// Frontend-agnostic declarative UI IR (GPUI-inspired fluent builder).
 /// Plugins build `UiNode` trees styled exclusively with semantic `ThemeToken`s.
 #[derive(Debug, Clone)]
@@ -372,6 +405,8 @@ pub enum UiNode {
         border: Option<TokenRef>,
         title: Option<String>,
     },
+    /// Frontend-agnostic embedded terminal cell-grid snapshot (backed by `libghostty-vt`).
+    Terminal(Arc<TerminalRenderData>),
     Empty,
 }
 

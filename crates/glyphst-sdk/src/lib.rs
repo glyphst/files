@@ -32,16 +32,18 @@ pub use picker::{
 pub use plugin::{
     ActionResult, AppEvent, AppPlugin, BufferId, BufferSummary, EditRouteOutcome, EditTarget,
     GlobalActionCtx, GlobalPluginHook, JobFuture, JobTaskFn, OpenTarget, PaneId, PluginGroup,
-    PluginRegistrar, PluginView, RenderCtx, TabId, TaskOutcome, TaskRequest, VfsTaskFn,
-    VfsTaskFuture, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
-    VirtualSaveFuture, VirtualSaveHandler, VirtualSaveOutcome, WindowId,
+    PluginRegistrar, PluginView, RawKeyOutcome, RenderCtx, StreamFuture, StreamSender,
+    StreamTaskFn, TabId, TaskOutcome, TaskRequest, VfsTaskFn, VfsTaskFuture, ViewCommand, ViewCtx,
+    ViewFactory, ViewMessage, VirtualBufferSpec, VirtualSaveFuture, VirtualSaveHandler,
+    VirtualSaveOutcome, WindowId,
 };
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{
     col, line_gutter_width, line_number_digits, row, AppEntry, Axis, ContainerBuilder, CursorShape,
     DockOverlay, EditorRenderData, ExpandHint, FocusId, GridCell, GutterMarkKind, LayoutSize,
     ListRow, ModelineStyle, RowElement, RowMarkStyle, ShellChromeConfig, StyledSpan,
-    TextSelectionRange, TopBarStyle, UiChild, UiNode, WindowBorderStyle,
+    TerminalRenderData, TerminalSpan, TextSelectionRange, TopBarStyle, UiChild, UiNode,
+    WindowBorderStyle,
 };
 pub use uri::Uri;
 pub use vfs::{

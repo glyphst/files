@@ -590,8 +590,14 @@ impl ViewFactory for FilesViewFactory {
         edit_scheme: &str,
         ctx: &mut ViewCtx,
     ) -> Box<dyn PluginView> {
-        let mut view = FilesView::new(uri, focus_id, self.config.clone(), edit_scheme);
+        let mut view = FilesView::new(uri.clone(), focus_id, self.config.clone(), edit_scheme);
         view.request_refresh(ctx);
+        if uri.scheme() == "file" {
+            ctx.emit_event(AppEvent::DirectoryChanged {
+                buffer_id: ctx.buffer_id,
+                uri,
+            });
+        }
         Box::new(view)
     }
 }
@@ -1659,12 +1665,18 @@ impl PluginView for FilesView {
             universal::NAV_LEFT => {
                 if let Some(parent) = self.current_dir.parent() {
                     self.preferred_select_name = self.current_dir.file_name().map(str::to_string);
-                    self.current_dir = parent;
+                    self.current_dir = parent.clone();
                     self.search_query.clear();
                     self.filter_query.clear();
                     self.visual_mode = None;
                     self.selected_idx = 0;
                     self.request_refresh(ctx);
+                    if parent.scheme() == "file" {
+                        ctx.emit_event(AppEvent::DirectoryChanged {
+                            buffer_id: ctx.buffer_id,
+                            uri: parent,
+                        });
+                    }
                 }
                 ActionResult::Handled
             }
@@ -1692,12 +1704,19 @@ impl PluginView for FilesView {
                         return ActionResult::Handled;
                     }
                     if entry.is_dir() {
-                        self.current_dir = entry.uri;
+                        let next_dir = entry.uri;
+                        self.current_dir = next_dir.clone();
                         self.search_query.clear();
                         self.filter_query.clear();
                         self.visual_mode = None;
                         self.selected_idx = 0;
                         self.request_refresh(ctx);
+                        if next_dir.scheme() == "file" {
+                            ctx.emit_event(AppEvent::DirectoryChanged {
+                                buffer_id: ctx.buffer_id,
+                                uri: next_dir,
+                            });
+                        }
                     } else {
                         // Enter / `l` / `->` opens `bat`/`less`-style PagerView by default (press `e` to edit!).
                         ctx.open_uri(
@@ -1713,12 +1732,19 @@ impl PluginView for FilesView {
                 if let Some(entry) = self.hovered_entry() {
                     if entry.is_dir() && entry.name == ".git" {
                         // Pressing `e` on `.git` explicitly enters the raw `.git/` directory!
-                        self.current_dir = entry.uri;
+                        let next_dir = entry.uri;
+                        self.current_dir = next_dir.clone();
                         self.search_query.clear();
                         self.filter_query.clear();
                         self.visual_mode = None;
                         self.selected_idx = 0;
                         self.request_refresh(ctx);
+                        if next_dir.scheme() == "file" {
+                            ctx.emit_event(AppEvent::DirectoryChanged {
+                                buffer_id: ctx.buffer_id,
+                                uri: next_dir,
+                            });
+                        }
                     } else if !entry.is_dir() {
                         ctx.open_uri(
                             entry.uri,

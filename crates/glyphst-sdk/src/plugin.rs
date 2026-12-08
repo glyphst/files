@@ -78,6 +78,8 @@ pub enum AppEvent {
     VfsInvalidated { uri: Uri },
     BufferSaved { uri: Uri },
     WindowFocused { window_id: WindowId, buffer_id: BufferId, uri: Uri },
+    /// Emitted when a view changes its active directory (e.g. `FilesView` navigation or Terminal OSC 7).
+    DirectoryChanged { buffer_id: BufferId, uri: Uri },
     EditSchemeChanged { scheme_id: String },
     BadgesUpdated {
         parent: Uri,
@@ -185,6 +187,29 @@ pub type JobTaskFn = Box<dyn FnOnce(JobId, CancelFlag) -> JobFuture + Send>;
 pub type VfsTaskFuture = Pin<Box<dyn Future<Output = ViewMessage> + Send>>;
 pub type VfsTaskFn = Box<dyn FnOnce(Arc<dyn VfsClient>) -> VfsTaskFuture + Send>;
 
+/// Multi-message channel handle passed to streaming background tasks (e.g., progressive scanners, PTY readers).
+#[derive(Clone)]
+pub struct StreamSender {
+    send_fn: Arc<dyn Fn(ViewMessage) -> bool + Send + Sync>,
+}
+
+impl StreamSender {
+    pub fn new(f: impl Fn(ViewMessage) -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            send_fn: Arc::new(f),
+        }
+    }
+
+    pub fn send(&self, msg: ViewMessage) -> bool {
+        (self.send_fn)(msg)
+    }
+}
+
+/// Boxed streaming async task returning an optional completion summary string.
+pub type StreamFuture = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>;
+pub type StreamTaskFn =
+    Box<dyn FnOnce(Option<JobId>, CancelFlag, StreamSender) -> StreamFuture + Send>;
+
 /// Background async requests a `PluginView` can enqueue on the Kernel scheduler.
 /// Long-running mutations (`WriteFile`, `Copy`, `Remove`, `Trash`, `Rename`, `RunJob`) are tracked in `JobManager`.
 pub enum TaskRequest {
@@ -249,6 +274,15 @@ pub enum TaskRequest {
         buffer_id: BufferId,
         task: VfsTaskFn,
     },
+    /// Streaming background task emitting multiple `ViewMessage`s over time via `StreamSender`.
+    /// When `title` is `Some`, also registers a cancellable `JobRecord` in `JobManager`.
+    RunStream {
+        buffer_id: BufferId,
+        title: Option<String>,
+        category: String,
+        cancellable: bool,
+        task: StreamTaskFn,
+    },
     /// Re-run registered `LineDecorationFetcher`s (e.g. Git diff gutter bars) for `uri`.
     FetchLineDecorations {
         buffer_id: BufferId,
@@ -275,6 +309,13 @@ pub enum ViewCommand {
     OpenVirtualBuffer(VirtualBufferSpec),
     /// Pop the active window back to the previous buffer on its history stack (Emacs-style!).
     PopBuffer,
+    /// Display an existing live buffer by `BufferId` in the current window or a new split.
+    ShowBuffer {
+        buffer_id: BufferId,
+        target: OpenTarget,
+    },
+    /// Permanently kill a specific buffer by `BufferId` (invoking `PluginView::on_kill`).
+    KillBuffer(BufferId),
     /// Smart view dismissal (pop back stack, or close split window; optionally kill buffer).
     DismissView {
         kill_buffer: bool,
@@ -377,6 +418,14 @@ impl ViewCtx {
 
     pub fn dismiss_view(&mut self, kill_buffer: bool) {
         self.commands.push(ViewCommand::DismissView { kill_buffer });
+    }
+
+    pub fn show_buffer(&mut self, buffer_id: BufferId, target: OpenTarget) {
+        self.commands.push(ViewCommand::ShowBuffer { buffer_id, target });
+    }
+
+    pub fn kill_buffer(&mut self, buffer_id: BufferId) {
+        self.commands.push(ViewCommand::KillBuffer(buffer_id));
     }
 
     pub fn open_virtual_buffer(&mut self, spec: VirtualBufferSpec) {
@@ -517,6 +566,36 @@ impl ViewCtx {
             }));
     }
 
+    /// Spawn a silent streaming task (no `JobManager` entry; ideal for PTY output readers).
+    pub fn run_stream(&mut self, category: impl Into<String>, task: StreamTaskFn) {
+        self.commands
+            .push(ViewCommand::Task(TaskRequest::RunStream {
+                buffer_id: self.buffer_id,
+                title: None,
+                category: category.into(),
+                cancellable: true,
+                task,
+            }));
+    }
+
+    /// Spawn a tracked, cancellable streaming job in `JobManager` (ideal for progressive disk scans).
+    pub fn run_tracked_stream(
+        &mut self,
+        title: impl Into<String>,
+        category: impl Into<String>,
+        cancellable: bool,
+        task: StreamTaskFn,
+    ) {
+        self.commands
+            .push(ViewCommand::Task(TaskRequest::RunStream {
+                buffer_id: self.buffer_id,
+                title: Some(title.into()),
+                category: category.into(),
+                cancellable,
+                task,
+            }));
+    }
+
     pub fn fetch_line_decorations(&mut self, uri: Uri) {
         self.commands
             .push(ViewCommand::Task(TaskRequest::FetchLineDecorations {
@@ -566,6 +645,13 @@ pub enum ActionResult {
     Ignored,
 }
 
+/// Outcome when routing a raw keystroke directly to a view (e.g. embedded PTY terminal passthrough).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawKeyOutcome {
+    Consumed,
+    Unhandled,
+}
+
 /// Trait implemented by every plugin-owned custom UI buffer (Files, Editor, Pager, Git, Mail, Jobs, etc.).
 pub trait PluginView: Send {
     fn view_type(&self) -> &'static str;
@@ -587,6 +673,14 @@ pub trait PluginView: Send {
     fn is_dirty(&self) -> bool {
         false
     }
+
+    /// Optional human-readable reason guarding against accidental app quit (defaults to `"unsaved edits"` when dirty).
+    fn quit_guard_reason(&self) -> Option<String> {
+        self.is_dirty().then(|| "unsaved edits".to_string())
+    }
+
+    /// Invoked right before this buffer is permanently killed/removed from `BufferStore`.
+    fn on_kill(&mut self) {}
 
     /// Current 0-based line position (used for Pager -> Editor handoff).
     fn cursor_line(&self) -> Option<usize> {
@@ -628,6 +722,12 @@ pub trait PluginView: Send {
 
     fn render(&self, ctx: &RenderCtx) -> UiNode;
     fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult;
+
+    /// Optional raw keystroke passthrough executed after `ShellProtected` and pending chords,
+    /// before `KeymapEngine` (used by embedded PTY terminals in input passthrough mode).
+    fn handle_raw_key(&mut self, _key: KeyStroke, _ctx: &mut ViewCtx) -> RawKeyOutcome {
+        RawKeyOutcome::Unhandled
+    }
 
     fn on_message(&mut self, _msg: ViewMessage, _ctx: &mut ViewCtx) {}
     fn on_event(&mut self, _event: &AppEvent, _ctx: &mut ViewCtx) {}
@@ -735,6 +835,8 @@ pub trait GlobalPluginHook: Send {
     fn app_preview(&self, _active_uri: Option<&Uri>, _width: u16, _height: u16) -> Option<UiNode> {
         None
     }
+    /// Called once when `GlyphstApp` is shutting down (normal quit or reload) to clean up external resources.
+    fn on_shutdown(&mut self) {}
 }
 
 /// Registrar interface exposed to `AppPlugin::build` (Bevy-style modular composition).
@@ -787,3 +889,5 @@ impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9);
+impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9, P10: 10);
+impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9, P10: 10, P11: 11);

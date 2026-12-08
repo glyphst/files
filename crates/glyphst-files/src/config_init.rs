@@ -382,6 +382,9 @@ serde_json = "1.0"
 {which_key}
 {orderless}
 {consult}
+{zoxide}
+{diskusage}
+{terminal}
 
 [profile.dev]
 opt-level = 1
@@ -400,6 +403,9 @@ debug = false
         which_key = dep_spec("glyphst-plugin-which-key"),
         orderless = dep_spec("glyphst-plugin-orderless"),
         consult = dep_spec("glyphst-plugin-consult"),
+        zoxide = dep_spec("glyphst-plugin-zoxide"),
+        diskusage = dep_spec("glyphst-plugin-diskusage"),
+        terminal = dep_spec("glyphst-plugin-terminal"),
     );
 
     let cargo_config_content = r#"# Fast Linux linking (uncomment if `clang` and `mold` are installed and not set globally):
@@ -443,11 +449,14 @@ debug = false
         r#"use anyhow::Result;
 use glyphst_core::{{{core_imports}}};
 use glyphst_plugin_consult::ConsultPlugin;
+use glyphst_plugin_diskusage::DiskUsagePlugin;
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{{formatters, FilesPlugin, SortBy}};
 use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
+use glyphst_plugin_terminal::TerminalPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
+use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{{
     themes, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle, Uri, WindowBorderStyle,
 }};
@@ -494,6 +503,12 @@ use std::time::Duration;
             OrderlessPlugin::default(),
             // Emacs Consult live-preview search (ripgrep, fd, line, outline, multi-source buffer).
             ConsultPlugin::default(),
+            // Pure-Rust Zoxide frecency jump (Auto prioritizes managed DB if present, else reuses system db.zo).
+            ZoxidePlugin::default(),
+            // Spatial Disk Usage Workbench (Tree / Largest Files / By Type lenses).
+            DiskUsagePlugin::default(),
+            // Embedded libghostty-vt 1.0.1 PTY terminal (Background by default on close) & external launcher.
+            TerminalPlugin::default(),
         ))
         .keymap(|km| {{
             // Your custom overrides (always beat plugin defaults):

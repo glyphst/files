@@ -425,6 +425,20 @@ impl Workspace {
         self.buffers.values().filter(|v| v.is_dirty()).count()
     }
 
+    pub fn quit_guard_reasons(&self) -> Vec<String> {
+        self.buffers
+            .values()
+            .filter_map(|v| v.quit_guard_reason())
+            .collect()
+    }
+
+    pub fn shutdown_all_buffers(&mut self) {
+        for view in self.buffers.values_mut() {
+            view.on_kill();
+        }
+        self.buffers.clear();
+    }
+
     pub fn register_buffer(&mut self, id: BufferId, view: Box<dyn PluginView>) {
         self.buffers.insert(id, view);
         self.touch_mru(id);
@@ -437,7 +451,9 @@ impl Workspace {
 
     /// Remove a temporary preview buffer from `buffers` and `mru_buffers`.
     pub fn remove_preview_buffer(&mut self, id: BufferId) {
-        self.buffers.remove(&id);
+        if let Some(mut v) = self.buffers.remove(&id) {
+            v.on_kill();
+        }
         self.mru_buffers.retain(|b| *b != id);
     }
 
@@ -676,6 +692,63 @@ impl Workspace {
         }
     }
 
+    /// Close any split windows (or inactive single-window tabs) dedicated solely to `target`
+    /// (i.e. showing `target` with an empty `back_stack`), without disturbing other panes.
+    pub fn close_windows_dedicated_to_buffer(&mut self, target: BufferId) -> bool {
+        let mut changed = false;
+        let mut tab_idx = 0;
+        while tab_idx < self.tabs.len() {
+            let mut dedicated_wins: Vec<WindowId> = self.tabs[tab_idx]
+                .windows
+                .iter()
+                .filter_map(|(&wid, w)| {
+                    (w.active_buffer == target && w.back_stack.is_empty()).then_some(wid)
+                })
+                .collect();
+            dedicated_wins.sort_by_key(|w| w.0);
+
+            for wid in dedicated_wins {
+                let tab = &mut self.tabs[tab_idx];
+                if tab.windows.len() > 1 {
+                    tab.push_layout_history();
+                    if tab.zoomed_window == Some(wid) {
+                        tab.zoomed_window = None;
+                    }
+                    if let Some(next_focus) = tab.layout.remove_leaf(wid) {
+                        tab.windows.remove(&wid);
+                        if tab.active_window == wid {
+                            tab.active_window = next_focus;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            // If an inactive tab is left with a single window solely showing `target`, close that tab too.
+            let is_sole_dead_tab = self.tabs.len() > 1
+                && tab_idx != self.active_tab
+                && self.tabs[tab_idx].windows.len() == 1
+                && self.tabs[tab_idx]
+                    .windows
+                    .values()
+                    .next()
+                    .is_some_and(|w| w.active_buffer == target && w.back_stack.is_empty());
+            if is_sole_dead_tab {
+                self.tabs.remove(tab_idx);
+                if tab_idx < self.active_tab {
+                    self.active_tab = self.active_tab.saturating_sub(1);
+                }
+                changed = true;
+                continue;
+            }
+            tab_idx += 1;
+        }
+        if changed && let Some(bid) = self.active_buffer_id() {
+            self.touch_mru(bid);
+        }
+        changed
+    }
+
     /// Kill a buffer (Emacs `kill-buffer`). Any windows across any tab displaying it pop back or fall back.
     pub fn kill_buffer(&mut self, target: BufferId) -> Result<(), String> {
         if self.buffers.len() <= 1 {
@@ -684,7 +757,9 @@ impl Workspace {
         if !self.buffers.contains_key(&target) {
             return Err("Buffer not found".into());
         }
-        self.buffers.remove(&target);
+        if let Some(mut v) = self.buffers.remove(&target) {
+            v.on_kill();
+        }
         self.mru_buffers.retain(|b| *b != target);
         let fallback = self.mru_buffers[0];
 

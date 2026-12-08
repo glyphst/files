@@ -4,11 +4,14 @@ mod ctl;
 use anyhow::Result;
 use glyphst_core::{GlyphstApp, ReloadConfig, SessionSnapshot};
 use glyphst_plugin_consult::ConsultPlugin;
+use glyphst_plugin_diskusage::DiskUsagePlugin;
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{formatters, FilesPlugin, SortBy};
 use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
+use glyphst_plugin_terminal::TerminalPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
+use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{
     glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle,
     Uri, WindowBorderStyle,
@@ -101,6 +104,12 @@ fn build_app() -> GlyphstApp {
             OrderlessPlugin::default(),
             // Emacs-style Consult live-preview search & multi-source buffer switcher plugin.
             ConsultPlugin::default(),
+            // Pure-Rust Zoxide frecency directory tracking & live-preview quick jump plugin.
+            ZoxidePlugin::default(),
+            // Reimagined 2-pane Spatial Disk Usage Workbench (`du:///path`).
+            DiskUsagePlugin::default(),
+            // Embedded `libghostty-vt 1.0.1` PTY terminal buffer & external OS terminal launcher.
+            TerminalPlugin::default(),
         ))
         .keymap(|km| {
             // Example user override layer (always beats plugin defaults):
@@ -461,9 +470,15 @@ mod tests {
         assert!(cargo.contains("glyphst-plugin-git"));
         assert!(cargo.contains("glyphst-plugin-orderless"));
         assert!(cargo.contains("glyphst-plugin-consult"));
+        assert!(cargo.contains("glyphst-plugin-zoxide"));
+        assert!(cargo.contains("glyphst-plugin-diskusage"));
+        assert!(cargo.contains("glyphst-plugin-terminal"));
         assert!(main.contains("GitPlugin::default()"));
         assert!(main.contains("OrderlessPlugin::default()"));
         assert!(main.contains("ConsultPlugin::default()"));
+        assert!(main.contains("ZoxidePlugin::default()"));
+        assert!(main.contains("DiskUsagePlugin::default()"));
+        assert!(main.contains("TerminalPlugin::default()"));
         assert!(main.contains("with_install_path"));
         assert!(tmp.join(".gitignore").exists());
         // Refuses accidental overwrite without `--force`
@@ -2112,6 +2127,385 @@ mod tests {
             other => panic!("expected Consult Line in Pager, got {other:?}"),
         }
         app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_zoxide_diskusage_and_libghostty_terminal_plugins_zero_conflicts() {
+        use glyphst_plugin_terminal::TerminalClosePolicy;
+        use glyphst_plugin_zoxide::ZoxideDatabase;
+
+        // 1. Verify full stock `build_app()` has ZERO keybinding conflicts across all 9 plugins!
+        let mut stock_app = build_app();
+        let stock_dir = std::env::temp_dir().join(format!("glyphst_qol_stock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stock_dir);
+        std::fs::create_dir_all(&stock_dir).unwrap();
+        let _ = stock_app.bootstrap(Uri::file(&stock_dir));
+        let stock_snap = stock_app.render_snapshot(120, 34);
+        assert_eq!(
+            stock_snap.status_bar.conflict_count, 0,
+            "stock build_app() must have 0 keybinding conflicts across all plugins"
+        );
+        assert!(stock_snap.header_bar.apps.iter().any(|a| a.id == "diskusage"));
+        assert!(stock_snap.header_bar.apps.iter().any(|a| a.id == "terminal"));
+        stock_app.shutdown();
+
+        // 2. Build isolated workspace testing Zoxide + DiskUsage + libghostty-vt Terminal end-to-end!
+        let tmp = std::env::temp_dir().join(format!("glyphst_qol_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj_a = tmp.join("alpha-service");
+        let proj_b = tmp.join("beta-assets");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_a.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(proj_b.join("blob.bin"), vec![b'Z'; 16_384]).unwrap();
+        let test_db = tmp.join("managed-db.zo");
+
+        let mut app = GlyphstApp::new().add_plugins((
+            FilesPlugin::default(),
+            EditorPlugin,
+            OrderlessPlugin::default(),
+            ZoxidePlugin::default()
+                .database(ZoxideDatabase::Custom(test_db.clone()))
+                .exclude_dirs(Vec::new()),
+            DiskUsagePlugin::default(),
+            TerminalPlugin::default()
+                .shell("/bin/sh")
+                .on_close(TerminalClosePolicy::Background),
+        ));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        // Flush pending zoxide visit and navigate into `alpha-service` via Enter
+        let (_, t_tasks) = app.tick(Instant::now());
+        app.spawn_tasks(t_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+
+        let enter_a = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(enter_a, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::file(&proj_a)
+        );
+        // Back out to `tmp` (`h`), move down to `beta-assets`, enter it too
+        let h_tasks = app.handle_key(KeyStroke::char('h'));
+        app.spawn_tasks(h_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        let j_tasks = app.handle_key(KeyStroke::char('j'));
+        app.spawn_tasks(j_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 4).await;
+        let enter_b = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(enter_b, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::file(&proj_b)
+        );
+
+        // Press `z z` -> opens Zoxide Jump Vertico picker containing `alpha-service`, type "alpha", Enter jumps!
+        let t1 = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t1, &tx);
+        let t2 = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(t2, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        for ch in "alpha".chars() {
+            let kt = app.handle_key(KeyStroke::char(ch));
+            app.spawn_tasks(kt, &tx);
+        }
+        match &app.render_snapshot(120, 34).minibuffer {
+            MinibufferRenderData::Vertico { title, rows, .. } => {
+                assert!(title.contains("Zoxide Jump"), "expected Zoxide Jump, got {title}");
+                assert!(
+                    rows.iter().any(|r| r.primary.contains("alpha-service")),
+                    "expected alpha-service in Zoxide Jump rows: {rows:?}"
+                );
+            }
+            other => panic!("expected Vertico Zoxide Jump, got {other:?}"),
+        }
+        let jump_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(jump_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().uri(),
+            Uri::file(&proj_a)
+        );
+
+        // 3. Press `z u` -> opens Spatial Disk Usage Workbench (`du:///...`), streams results, switches lenses, renders!
+        let du1 = app.handle_key(KeyStroke::char('z'));
+        app.spawn_tasks(du1, &tx);
+        let du2 = app.handle_key(KeyStroke::char('u'));
+        app.spawn_tasks(du2, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 16).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "diskusage"
+        );
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let du_snap = app.render_snapshot(120, 34);
+        terminal.draw(|f| { render_workspace(f, &du_snap); }).unwrap();
+        let du_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(du_buf.contains("1:Tree") && du_buf.contains("2:Largest") && du_buf.contains("3:Types"));
+        assert!(du_buf.contains("main.rs"));
+
+        // Switch to Largest (`2`) and Types (`3`), then quit back to Files (`q`)
+        app.handle_key(KeyStroke::char('2'));
+        assert_eq!(app.render_snapshot(120, 34).status_bar.mode_label, "DISK·LARGEST");
+        app.handle_key(KeyStroke::char('3'));
+        assert_eq!(app.render_snapshot(120, 34).status_bar.mode_label, "DISK·TYPES");
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+
+        // 4. Press `Space '` -> opens embedded `libghostty-vt 1.0.1` Terminal split!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        let term_tasks = app.handle_key(KeyStroke::char('\''));
+        app.spawn_tasks(term_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "terminal"
+        );
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+
+        // Render embedded `UiNode::Terminal` onto Ratatui `TestBackend`!
+        let term_snap = app.render_snapshot(120, 34);
+        assert_eq!(term_snap.status_bar.mode_label, "TERMINAL");
+        terminal.draw(|f| { render_workspace(f, &term_snap); }).unwrap();
+
+        // Press `Alt-`` -> hides terminal split while keeping PTY running in the background (`1 live` badge)!
+        let hide_tasks = app.handle_key(KeyStroke::parse("alt-`").unwrap());
+        app.spawn_tasks(hide_tasks, &tx);
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        let bg_snap = app.render_snapshot(120, 34);
+        assert!(
+            bg_snap
+                .header_bar
+                .apps
+                .iter()
+                .any(|a| a.id == "terminal" && a.badge.as_ref().is_some_and(|b| b.text == "1 live")),
+            "expected live background terminal badge in top header bar"
+        );
+
+        // Attempting `Space q` while terminal is alive in background triggers quit guard!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::char('q'));
+        assert!(!app.should_quit, "running background terminal must guard Space q");
+
+        // Pressing `Space '` re-attaches the SAME background terminal!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        let reattach_tasks = app.handle_key(KeyStroke::char('\''));
+        app.spawn_tasks(reattach_tasks, &tx);
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "terminal"
+        );
+
+        // Enter Normal mode (`Ctrl-\`) and force-kill (`Q`) -> terminates PTY cleanly!
+        app.handle_key(KeyStroke::ctrl('\\'));
+        assert_eq!(app.render_snapshot(120, 34).status_bar.mode_label, "TERM-NORM");
+        app.handle_key(KeyStroke::char('Q'));
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+        assert!(
+            app.render_snapshot(120, 34)
+                .header_bar
+                .apps
+                .iter()
+                .all(|a| a.id != "terminal" || a.badge.is_none()),
+            "killed terminal must clear top bar live badge"
+        );
+
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&stock_dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_dead_terminal_auto_closes_pane_by_default_and_respects_keep_open_option() {
+        use glyphst_plugin_terminal::TerminalExitPolicy;
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_term_auto_exit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. Default (`TerminalExitPolicy::Close`): short-lived shell exits -> pane closes automatically!
+        let mut app_auto = GlyphstApp::new().add_plugins((
+            FilesPlugin::default(),
+            TerminalPlugin::default()
+                .shell("/bin/sh")
+                .shell_args(vec!["-c".into(), "exit 0".into()]),
+        ));
+        let init_tasks = app_auto.bootstrap(Uri::file(&tmp));
+        app_auto.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app_auto, &tx, &mut rx, 8).await;
+
+        app_auto.handle_key(KeyStroke::parse("space").unwrap());
+        let open_tasks = app_auto.handle_key(KeyStroke::char('\''));
+        app_auto.spawn_tasks(open_tasks, &tx);
+
+        // Wait up to 3s for the spawned `/bin/sh -c "exit 0"` to exit and auto-close its split pane
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            {
+                let more = app_auto.deliver_message(bid, msg);
+                app_auto.spawn_tasks(more, &tx);
+                if app_auto.workspace().unwrap().active_windows().len() == 1
+                    && app_auto
+                        .workspace()
+                        .unwrap()
+                        .active_view()
+                        .unwrap()
+                        .view_type()
+                        == "files"
+                    && app_auto.workspace().unwrap().buffers.len() == 1
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            app_auto.workspace().unwrap().active_windows().len(),
+            1,
+            "dead terminal split pane must close automatically by default"
+        );
+        assert_eq!(
+            app_auto
+                .workspace()
+                .unwrap()
+                .active_view()
+                .unwrap()
+                .view_type(),
+            "files"
+        );
+        assert_eq!(
+            app_auto.workspace().unwrap().buffers.len(),
+            1,
+            "dead terminal buffer must be removed automatically by default"
+        );
+        app_auto.shutdown();
+
+        // 2. Custom `TerminalExitPolicy::KeepOpen`: dead shell stays open in Normal mode (`TERM EXITED(0)`).
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let mut app_keep = GlyphstApp::new().add_plugins((
+            FilesPlugin::default(),
+            TerminalPlugin::default()
+                .shell("/bin/sh")
+                .shell_args(vec!["-c".into(), "exit 0".into()])
+                .on_exit(TerminalExitPolicy::KeepOpen),
+        ));
+        let init2 = app_keep.bootstrap(Uri::file(&tmp));
+        app_keep.spawn_tasks(init2, &tx2);
+        drain_tasks(&mut app_keep, &tx2, &mut rx2, 8).await;
+
+        app_keep.handle_key(KeyStroke::parse("space").unwrap());
+        let open2 = app_keep.handle_key(KeyStroke::char('\''));
+        app_keep.spawn_tasks(open2, &tx2);
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_millis(50), rx2.recv()).await
+            {
+                let more = app_keep.deliver_message(bid, msg);
+                app_keep.spawn_tasks(more, &tx2);
+                if app_keep.render_snapshot(120, 34).status_bar.mode_label == "TERM EXITED(0)" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            app_keep.workspace().unwrap().active_windows().len(),
+            2,
+            "KeepOpen policy must keep dead terminal split pane open"
+        );
+        assert_eq!(
+            app_keep.render_snapshot(120, 34).status_bar.mode_label,
+            "TERM EXITED(0)"
+        );
+        app_keep.shutdown();
+
+        // 3. Unfocused split pane exiting in the background closes ONLY its dedicated pane without disturbing FilesView!
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let mut app_unfocused = GlyphstApp::new().add_plugins((
+            FilesPlugin::default(),
+            TerminalPlugin::default()
+                .shell("/bin/sh")
+                .shell_args(vec!["-c".into(), "sleep 0.15; exit 0".into()]),
+        ));
+        let init3 = app_unfocused.bootstrap(Uri::file(&tmp));
+        app_unfocused.spawn_tasks(init3, &tx3);
+        drain_tasks(&mut app_unfocused, &tx3, &mut rx3, 8).await;
+
+        app_unfocused.handle_key(KeyStroke::parse("space").unwrap());
+        let open3 = app_unfocused.handle_key(KeyStroke::char('\''));
+        app_unfocused.spawn_tasks(open3, &tx3);
+        assert_eq!(app_unfocused.workspace().unwrap().active_windows().len(), 2);
+
+        // Leave Terminal Input mode and move focus back up to FilesView (`Alt-k`)
+        app_unfocused.handle_key(KeyStroke::ctrl('\\'));
+        app_unfocused.handle_key(KeyStroke::parse("alt-k").unwrap());
+        assert_eq!(
+            app_unfocused
+                .workspace()
+                .unwrap()
+                .active_view()
+                .unwrap()
+                .view_type(),
+            "files"
+        );
+
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline3 {
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_millis(50), rx3.recv()).await
+            {
+                let more = app_unfocused.deliver_message(bid, msg);
+                app_unfocused.spawn_tasks(more, &tx3);
+                if app_unfocused.workspace().unwrap().active_windows().len() == 1
+                    && app_unfocused.workspace().unwrap().buffers.len() == 1
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            app_unfocused.workspace().unwrap().active_windows().len(),
+            1,
+            "unfocused dead terminal split must auto-close its own pane"
+        );
+        assert_eq!(
+            app_unfocused
+                .workspace()
+                .unwrap()
+                .active_view()
+                .unwrap()
+                .view_type(),
+            "files"
+        );
+        assert_eq!(app_unfocused.workspace().unwrap().buffers.len(), 1);
+        app_unfocused.shutdown();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

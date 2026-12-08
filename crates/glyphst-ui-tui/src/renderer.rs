@@ -5,8 +5,8 @@ use glyphst_core::{
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, GutterMarkKind, JobStatus,
-    LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle, TerminalCaps, Theme, ThemeToken,
-    TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
+    LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle, TerminalCaps, TerminalRenderData,
+    Theme, ThemeToken, TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -1564,6 +1564,119 @@ fn render_ui_node(
                 rstate,
             );
         }
+        UiNode::Terminal(term) => {
+            render_terminal(frame, area, term, theme, &mut rstate.meta);
+        }
+    }
+}
+
+fn render_terminal(
+    frame: &mut Frame,
+    area: Rect,
+    term: &TerminalRenderData,
+    theme: &Theme,
+    meta: &mut RenderFrameMeta,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let fallback_bg = term
+        .default_bg
+        .map(to_color)
+        .or_else(|| term.bg.as_ref().map(|t| to_color(theme.resolve(t))))
+        .unwrap_or_else(|| to_color(theme.resolve_core(ThemeToken::BgCanvas)));
+    let fallback_fg = term
+        .default_fg
+        .map(to_color)
+        .unwrap_or_else(|| to_color(theme.resolve_core(ThemeToken::FgPrimary)));
+
+    let mut block = Block::default().style(Style::default().fg(fallback_fg).bg(fallback_bg));
+    if let Some(ref b_tok) = term.border {
+        block = block
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(to_color(theme.resolve(b_tok))));
+    }
+    if let Some(ref t) = term.title {
+        block = block.title(Span::styled(
+            format!(" {t} "),
+            Style::default()
+                .fg(to_color(theme.resolve_core(ThemeToken::FgSecondary)))
+                .bg(fallback_bg),
+        ));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
+    for row_idx in 0..(inner.height as usize) {
+        if let Some(row_spans) = term.lines.get(row_idx) {
+            let mut spans = Vec::with_capacity(row_spans.len());
+            for sp in row_spans {
+                let mut fg = sp.fg.map(to_color).unwrap_or(fallback_fg);
+                let mut bg = sp.bg.map(to_color).unwrap_or(fallback_bg);
+                if sp.inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let mut st = Style::default().fg(fg).bg(bg);
+                if sp.bold {
+                    st = st.add_modifier(Modifier::BOLD);
+                }
+                if sp.italic {
+                    st = st.add_modifier(Modifier::ITALIC);
+                }
+                if sp.dim {
+                    st = st.add_modifier(Modifier::DIM);
+                }
+                if sp.underline {
+                    st = st.add_modifier(Modifier::UNDERLINED);
+                }
+                if sp.strikethrough {
+                    st = st.add_modifier(Modifier::CROSSED_OUT);
+                }
+                spans.push(Span::styled(sp.text.clone(), st));
+            }
+            lines.push(Line::from(spans));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "",
+                Style::default().fg(fallback_fg).bg(fallback_bg),
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().fg(fallback_fg).bg(fallback_bg)),
+        inner,
+    );
+
+    if term.scrollback_offset > 0 && inner.width >= 12 {
+        let badge = format!(" SCROLL -{} ", term.scrollback_offset);
+        let bw = (UnicodeWidthStr::width(badge.as_str()) as u16).min(inner.width);
+        let badge_rect = Rect::new(inner.x + inner.width.saturating_sub(bw), inner.y, bw, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                badge,
+                Style::default()
+                    .fg(to_color(theme.resolve_core(ThemeToken::FgOnAccent)))
+                    .bg(to_color(theme.resolve_core(ThemeToken::StatusWarning)))
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            badge_rect,
+        );
+    }
+
+    if term.focused
+        && term.scrollback_offset == 0
+        && let Some((cy, cx)) = term.cursor
+        && cx < inner.width
+        && cy < inner.height
+    {
+        frame.set_cursor_position(Position::new(inner.x + cx, inner.y + cy));
+        meta.cursor_shape = Some(term.cursor_shape);
     }
 }
 

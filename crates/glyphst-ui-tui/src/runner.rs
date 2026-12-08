@@ -143,6 +143,9 @@ pub async fn run_tui(
         }
     }
 
+    // Notify plugins to clean up background resources & PTYs before restoring terminal.
+    app.shutdown();
+
     // Explicitly restore terminal & remove IPC sockets BEFORE dropping persistent clipboard or `execve` reload!
     drop(tui);
     drop(ipc_server);

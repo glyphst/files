@@ -1,0 +1,16 @@
+[package]
+name = "glyphst-plugin-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded libghostty-vt 1.0.1 PTY terminal buffer & external OS terminal launcher plugin for glyphst-files"
+
+[dependencies]
+ghostty-vt.workspace = true
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true
+portable-pty.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -23,10 +23,10 @@ use glyphst_sdk::{
     ContextMenuContributor, DockOverlay, EditRouteOutcome, EditTarget, FileClipboardState, FocusId,
     GlobalActionCtx, GlobalPluginHook, IconGlyph, JobStatus, KeyCode, KeyContext, KeyStroke,
     KeymapBuilder, OpenTarget, PickerDecision, PickerKeyCtx, PickerSession, PluginGroup,
-    PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RenderCtx, ShellChromeConfig,
-    StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme, ThemeToken,
-    UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, WindowId,
-    PICKER_BUFFER_ID,
+    PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx,
+    ShellChromeConfig, StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest,
+    TerminalCaps, Theme, ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage,
+    VirtualBufferSpec, WindowId, PICKER_BUFFER_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -361,6 +361,16 @@ impl GlyphstApp {
 
     pub fn take_pending_reload_exec(&mut self) -> Option<ReloadExecRequest> {
         self.pending_reload_exec.take()
+    }
+
+    /// Run plugin shutdown hooks and cleanly tear down live buffers (e.g. PTY/external terminals).
+    pub fn shutdown(&mut self) {
+        for h in &mut self.hooks {
+            h.on_shutdown();
+        }
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.shutdown_all_buffers();
+        }
     }
 
     /// Handle completion of background XMonad `cargo build`.
@@ -811,6 +821,31 @@ impl GlyphstApp {
                 }
                 EditRouteOutcome::Unhandled => {}
             }
+        }
+
+        // 4.5. Raw key passthrough (e.g., embedded PTY terminal in input mode)
+        let mut raw_collected = Vec::new();
+        let mut raw_consumed = false;
+        let clip = self.clipboard.clone();
+        if let Some(ws) = self.workspace.as_mut()
+            && let Some(bid) = ws.active_buffer_id()
+            && let Some(v) = ws.active_view_mut()
+        {
+            let mut ctx = ViewCtx::new(
+                bid,
+                self.edit_scheme_id.clone(),
+                self.terminal_caps.clone(),
+            )
+            .with_clipboard(clip);
+            if v.handle_raw_key(key, &mut ctx) == RawKeyOutcome::Consumed {
+                raw_consumed = true;
+                raw_collected = ctx.into_commands();
+            }
+        }
+        if raw_consumed {
+            let tasks = self.process_view_commands(raw_collected);
+            self.refresh_introspection();
+            return tasks;
         }
 
         // 5. Context-Scored Keymap Lookup -> Focus-Tree Action Bubbling
@@ -1971,6 +2006,59 @@ impl GlyphstApp {
                         let msg = task(router.clone()).await;
                         let _ = tx.send((buffer_id, msg));
                     }
+                    TaskRequest::RunStream {
+                        buffer_id,
+                        title,
+                        category,
+                        cancellable,
+                        task,
+                    } => {
+                        let (job_id, flag) = if let Some(t) = title {
+                            let (jid, flag, rec) = jobs.create_job(t, category, cancellable);
+                            if let Some(ref e) = ev_tx {
+                                let _ = e.send(format_ipc_event("job_started", json!(rec)));
+                            }
+                            (Some(jid), flag)
+                        } else {
+                            (None, glyphst_sdk::CancelFlag::new())
+                        };
+                        let tx_stream = tx.clone();
+                        let sender = StreamSender::new(move |msg| tx_stream.send((buffer_id, msg)).is_ok());
+                        let res = task(job_id, flag.clone(), sender).await;
+                        if let Some(jid) = job_id {
+                            let finished = match res {
+                                Ok(summary) => {
+                                    if flag.is_cancelled() {
+                                        None
+                                    } else {
+                                        jobs.complete(jid, summary.unwrap_or_else(|| "Done".into()))
+                                    }
+                                }
+                                Err(err) => {
+                                    let r = jobs.fail(jid, err.clone());
+                                    let _ = tx.send((
+                                        buffer_id,
+                                        ViewMessage::TaskOutcome(TaskOutcome {
+                                            error: Some(err),
+                                            ..Default::default()
+                                        }),
+                                    ));
+                                    r
+                                }
+                            };
+                            if let (Some(e), Some(r)) = (&ev_tx, finished) {
+                                let _ = e.send(format_ipc_event("job_finished", json!(r)));
+                            }
+                        } else if let Err(err) = res {
+                            let _ = tx.send((
+                                buffer_id,
+                                ViewMessage::TaskOutcome(TaskOutcome {
+                                    error: Some(err),
+                                    ..Default::default()
+                                }),
+                            ));
+                        }
+                    }
                     TaskRequest::FetchLineDecorations { buffer_id, uri } => {
                         let line_fetchers = router.line_fetchers_for(uri.scheme());
                         let mut marks = Vec::new();
@@ -2078,25 +2166,57 @@ impl GlyphstApp {
         let kill = force_kill || self.ephemeral_buffers.remove(&bid);
         if kill {
             self.scratch_fs.remove_entry(&uri);
+            let is_local_files = view_type == "files" && uri.scheme() == "file";
+            let need_floor = self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.buffers.len() <= 1)
+                && !is_local_files;
+            let mut floor_tasks = Vec::new();
+            if need_floor {
+                let fallback_dir = derive_local_fallback_dir(&uri);
+                let focus_id = self.alloc_focus_id();
+                if let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) {
+                    let mut ctx = self.make_view_ctx(new_bid);
+                    let preferred = self
+                        .view_factories
+                        .iter()
+                        .any(|f| f.view_type() == "files")
+                        .then_some("files");
+                    if let Some(view) =
+                        self.instantiate_view(fallback_dir, Some(true), preferred, focus_id, &mut ctx)
+                    {
+                        if let Some(ws) = self.workspace.as_mut() {
+                            ws.register_buffer(new_bid, view);
+                            ws.replace_active_window_buffer(new_bid);
+                        }
+                        floor_tasks = self.process_view_commands(ctx.into_commands());
+                    }
+                }
+            }
             if let Some(ws) = self.workspace.as_mut() {
-                let active_win = ws.active_window_id();
-                let had_back = ws
-                    .active_windows()
-                    .get(&active_win)
-                    .is_some_and(|w| !w.back_stack.is_empty());
-                if !had_back && ws.active_windows().len() > 1 {
-                    ws.close_active_window();
+                if !need_floor {
+                    let active_win = ws.active_window_id();
+                    let had_back = ws
+                        .active_windows()
+                        .get(&active_win)
+                        .is_some_and(|w| !w.back_stack.is_empty());
+                    if !had_back && ws.active_windows().len() > 1 {
+                        ws.close_active_window();
+                    } else if !had_back && ws.tabs.len() > 1 {
+                        ws.close_active_tab();
+                    }
                 }
                 if ws.buffers.len() > 1 {
                     let _ = ws.kill_buffer(bid);
                 } else {
                     self.status_message =
                         Some(("Cannot dismiss the last remaining buffer".into(), false));
-                    return Vec::new();
+                    return floor_tasks;
                 }
             }
             self.emit_active_focus_ipc();
-            return Vec::new();
+            return floor_tasks;
         }
 
         // Steps 1 -> 2 -> 3: pop window stack, close split window, or close extra tab
@@ -2148,18 +2268,13 @@ impl GlyphstApp {
         }
 
         // Step 5: Already at the sole single-window, single-tab, bottom-most local `FilesView` -> quit app cleanly!
-        let dirty_count = self
+        let guard_reasons = self
             .workspace
             .as_ref()
-            .map(|w| w.has_dirty_buffers())
-            .unwrap_or(0);
-        if !force && dirty_count > 0 {
-            self.status_message = Some((
-                format!(
-                    "Unsaved edits in {dirty_count} buffer(s) — save (Ctrl-s) or press Q / :app.force_quit"
-                ),
-                true,
-            ));
+            .map(|w| w.quit_guard_reasons())
+            .unwrap_or_default();
+        if !force && !guard_reasons.is_empty() {
+            self.status_message = Some((format_quit_guard_message(&guard_reasons), true));
         } else {
             self.should_quit = true;
         }
@@ -2185,10 +2300,15 @@ impl GlyphstApp {
             if let Some(u) = uri {
                 self.scratch_fs.remove_entry(&u);
             }
+            let mut layout_changed = false;
             if let Some(ws) = self.workspace.as_mut()
                 && ws.buffers.len() > 1
             {
+                layout_changed = ws.close_windows_dedicated_to_buffer(target_bid);
                 let _ = ws.kill_buffer(target_bid);
+            }
+            if layout_changed {
+                self.emit_active_focus_ipc();
             }
         }
         Vec::new()
@@ -3218,18 +3338,13 @@ impl GlyphstApp {
             universal::VIEW_QUIT => self.dismiss_active_view(false, false),
             universal::VIEW_FORCE_QUIT => self.dismiss_active_view(true, false),
             universal::APP_QUIT => {
-                let dirty_count = self
+                let guard_reasons = self
                     .workspace
                     .as_ref()
-                    .map(|w| w.has_dirty_buffers())
-                    .unwrap_or(0);
-                if dirty_count > 0 {
-                    self.status_message = Some((
-                        format!(
-                            "Unsaved edits in {dirty_count} buffer(s) — save (Ctrl-s) or press Q / :app.force_quit"
-                        ),
-                        true,
-                    ));
+                    .map(|w| w.quit_guard_reasons())
+                    .unwrap_or_default();
+                if !guard_reasons.is_empty() {
+                    self.status_message = Some((format_quit_guard_message(&guard_reasons), true));
                 } else {
                     self.should_quit = true;
                 }
@@ -3772,6 +3887,27 @@ impl GlyphstApp {
                     {
                         self.emit_active_focus_ipc();
                     }
+                }
+                ViewCommand::ShowBuffer { buffer_id, target } => {
+                    if let Some(ws) = self.workspace.as_mut()
+                        && ws.buffers.contains_key(&buffer_id)
+                    {
+                        match target {
+                            OpenTarget::SameWindow => {
+                                ws.show_buffer_in_active(buffer_id);
+                            }
+                            OpenTarget::SplitHorizontal => {
+                                ws.split_active_with_buffer(Axis::Horizontal, buffer_id);
+                            }
+                            OpenTarget::SplitVertical => {
+                                ws.split_active_with_buffer(Axis::Vertical, buffer_id);
+                            }
+                        }
+                        self.emit_active_focus_ipc();
+                    }
+                }
+                ViewCommand::KillBuffer(buffer_id) => {
+                    tasks.extend(self.dismiss_buffer_by_id(buffer_id, true));
                 }
                 ViewCommand::DismissView { kill_buffer } => {
                     tasks.extend(self.dismiss_active_view(true, kill_buffer));
@@ -4361,6 +4497,34 @@ impl PluginRegistrar for GlyphstApp {
     }
 }
 
+fn format_quit_guard_message(reasons: &[String]) -> String {
+    let mut dirty_cnt = 0usize;
+    let mut other: Vec<&str> = Vec::new();
+    for r in reasons {
+        if r == "unsaved edits" {
+            dirty_cnt += 1;
+        } else {
+            other.push(r.as_str());
+        }
+    }
+    if other.is_empty() {
+        format!(
+            "Unsaved edits in {dirty_cnt} buffer(s) — save (Ctrl-s) or press Q / :app.force_quit"
+        )
+    } else if dirty_cnt == 0 {
+        format!(
+            "{} active session(s) ({}) — close/kill them or press Q / Space Q (:app.force_quit)",
+            other.len(),
+            other[0]
+        )
+    } else {
+        format!(
+            "{dirty_cnt} unsaved buffer(s) and {} active session(s) — press Q / Space Q (:app.force_quit)",
+            other.len()
+        )
+    }
+}
+
 fn derive_local_fallback_dir(uri: &Uri) -> Uri {
     if let Some(p) = uri.as_file_path() {
         if p.is_dir() {
@@ -4369,11 +4533,12 @@ fn derive_local_fallback_dir(uri: &Uri) -> Uri {
             return Uri::file(parent);
         }
     }
-    if uri.scheme() == "git"
-        && matches!(
-            uri.authority.as_str(),
-            "status" | "log" | "history" | "blame" | "diff"
-        )
+    if matches!(uri.scheme(), "du" | "term")
+        || (uri.scheme() == "git"
+            && matches!(
+                uri.authority.as_str(),
+                "status" | "log" | "history" | "blame" | "diff"
+            ))
     {
         let p = std::path::PathBuf::from(uri.path());
         if p.is_dir() {

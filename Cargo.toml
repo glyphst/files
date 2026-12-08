@@ -11,6 +11,9 @@ members = [
     "crates/glyphst-plugin-which-key",
     "crates/glyphst-plugin-orderless",
     "crates/glyphst-plugin-consult",
+    "crates/glyphst-plugin-zoxide",
+    "crates/glyphst-plugin-diskusage",
+    "crates/glyphst-plugin-terminal",
     "crates/glyphst-engine-dylib",
     "crates/glyphst-files",
 ]
@@ -27,7 +30,10 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 crossterm = "0.29.0"
 fast_image_resize = { version = "6", features = ["image"] }
+ghostty-vt = "0.9.0"
 image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+libc = "0.2"
+portable-pty = "0.9"
 ratatui = "0.30.2"
 ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
 resvg = "0.50"
@@ -54,6 +60,9 @@ glyphst-plugin-git = { path = "crates/glyphst-plugin-git" }
 glyphst-plugin-which-key = { path = "crates/glyphst-plugin-which-key" }
 glyphst-plugin-orderless = { path = "crates/glyphst-plugin-orderless" }
 glyphst-plugin-consult = { path = "crates/glyphst-plugin-consult" }
+glyphst-plugin-zoxide = { path = "crates/glyphst-plugin-zoxide" }
+glyphst-plugin-diskusage = { path = "crates/glyphst-plugin-diskusage" }
+glyphst-plugin-terminal = { path = "crates/glyphst-plugin-terminal" }
 glyphst-engine-dylib = { path = "crates/glyphst-engine-dylib" }
 
 # Bevy-inspired fast incremental dev build profile:

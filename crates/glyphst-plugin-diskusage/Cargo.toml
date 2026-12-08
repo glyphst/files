@@ -1,0 +1,13 @@
+[package]
+name = "glyphst-plugin-diskusage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reimagined 2-pane spatial disk usage analyzer workbench for glyphst-files"
+
+[dependencies]
+async-trait.workspace = true
+glyphst-edit.workspace = true
+glyphst-sdk.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
