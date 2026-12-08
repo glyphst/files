@@ -16,7 +16,11 @@ pub use ipc::{default_runtime_dir, discover_instance_dir, IpcRequest, IpcServerH
 pub use jobs::JobManager;
 pub use keymap::{KeyDispatch, KeymapConflict, KeymapEngine, ResolvedBinding};
 pub use overlay::{MinibufferRenderData, OverlayRenderData, VerticoRow};
-pub use reload::{run_reload_build, ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
+pub use reload::{
+    compute_config_fingerprint, default_build_stamp_path, default_cache_dir,
+    default_cache_target_dir, read_build_stamp, resolve_cache_dir, run_reload_build,
+    write_build_stamp, ConfigBuildStamp, ReloadBuildOutcome, ReloadConfig, ReloadExecRequest,
+};
 pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 pub use workspace::{
     AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, TabSnapshot,

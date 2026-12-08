@@ -110,12 +110,17 @@ fn print_help() {
         "glyphst-files — Pure XMonad-Rust keyboard-first file manager & super-app\n\n\
          USAGE:\n  \
            glyphst-files [OPTIONS] [PATH|URI]\n  \
-           glyphst-files init-config [--dir <path>] [--local-workspace <path>] [--force]\n  \
+           glyphst-files init-config [--dir <path>] [--local-workspace <path> | --git <url>] [--no-install] [--force]\n  \
            glyphst-files ctl <ping|query|list|dispatch|open|events|reload>\n\n\
          OPTIONS:\n  \
            --stock               Bypass user-compiled custom binary and run stock defaults\n  \
+           --rebuild             Force recompilation of custom config before launching\n  \
+           --no-rebuild          Skip auto-rebuild check and launch existing custom binary\n  \
            --resume <snapshot>   Internal flag used by XMonad execve hot-reload\n  \
-           -h, --help            Show this help message"
+           -h, --help            Show this help message\n\n\
+         ENVIRONMENT:\n  \
+           GLYPHST_CONFIG_DIR    Override path to user config crate (default: $XDG_CONFIG_HOME/glyphst-files)\n  \
+           GLYPHST_CUSTOM_BIN    Override path to custom compiled binary (default: $XDG_DATA_HOME/glyphst-files/glyphst-files-custom)"
     );
 }
 
@@ -151,7 +156,7 @@ async fn main() -> Result<()> {
                 i += 2;
                 continue;
             }
-        } else if args[i] == "--stock" {
+        } else if matches!(args[i].as_str(), "--stock" | "--rebuild" | "--no-rebuild") {
             i += 1;
             continue;
         } else if start_arg.is_none() {
@@ -455,8 +460,116 @@ mod tests {
         assert!(main.contains("GitPlugin::default()"));
         assert!(main.contains("OrderlessPlugin::default()"));
         assert!(main.contains("with_install_path"));
+        assert!(tmp.join(".gitignore").exists());
         // Refuses accidental overwrite without `--force`
         assert!(config_init::scaffold_user_config(&tmp, Some(&ws), false).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_config_supports_git_deps_no_install_and_custom_bin_override() {
+        let custom = config_init::resolve_custom_binary_path(
+            Some(PathBuf::from("/tmp/alt-glyphst-custom")),
+            Some(PathBuf::from("/xdg/data")),
+            Some(PathBuf::from("/home/u")),
+        );
+        assert_eq!(custom, PathBuf::from("/tmp/alt-glyphst-custom"));
+
+        let fallback = config_init::resolve_custom_binary_path(
+            Some(PathBuf::new()),
+            Some(PathBuf::from("/xdg/data")),
+            Some(PathBuf::from("/home/u")),
+        );
+        assert_eq!(
+            fallback,
+            PathBuf::from("/xdg/data/glyphst-files/glyphst-files-custom")
+        );
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_init_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let res = config_init::scaffold_user_config_with_options(
+            &tmp,
+            &config_init::ScaffoldOptions {
+                dep_source: config_init::DepSource::Git(
+                    "ssh://git@github.com/glyphst/files.git".into(),
+                ),
+                install_on_reload: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(res.custom_bin.is_none());
+        let cargo = std::fs::read_to_string(&res.cargo_toml).unwrap();
+        let main = std::fs::read_to_string(&res.main_rs).unwrap();
+        assert!(cargo.contains("glyphst-sdk = { git = \"ssh://git@github.com/glyphst/files.git\" }"));
+        assert!(cargo.contains("glyphst-plugin-git = { git = \"ssh://git@github.com/glyphst/files.git\" }"));
+        assert!(!main.contains("with_install_path"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_rebuild_tracks_config_dir_stamp_and_launcher_flags() {
+        use glyphst_core::{compute_config_fingerprint, write_build_stamp, ConfigBuildStamp};
+
+        assert_eq!(
+            config_init::resolve_config_dir(
+                Some(PathBuf::from("/custom/cfg")),
+                Some(PathBuf::from("/xdg/cfg")),
+                Some(PathBuf::from("/home/u")),
+            ),
+            PathBuf::from("/custom/cfg")
+        );
+        assert_eq!(
+            config_init::resolve_config_dir(
+                None,
+                Some(PathBuf::from("/xdg/cfg")),
+                Some(PathBuf::from("/home/u")),
+            ),
+            PathBuf::from("/xdg/cfg/glyphst-files")
+        );
+        assert_eq!(
+            config_init::strip_launcher_flags(&[
+                "--rebuild".into(),
+                "README.md".into(),
+                "--no-rebuild".into()
+            ]),
+            vec!["README.md".to_string()]
+        );
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_autobuild_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg_dir = tmp.join("cfg");
+        let bin_path = tmp.join("bin/glyphst-files-custom");
+        let stamp_path = tmp.join("cache/build-stamp.json");
+        std::fs::create_dir_all(cfg_dir.join("src")).unwrap();
+        std::fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+        std::fs::write(cfg_dir.join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+        std::fs::write(cfg_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Missing binary -> needs rebuild
+        assert!(config_init::needs_auto_rebuild(&cfg_dir, &bin_path, &stamp_path, false).unwrap());
+
+        // Create executable binary, still missing stamp -> needs rebuild
+        std::fs::write(&bin_path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(config_init::needs_auto_rebuild(&cfg_dir, &bin_path, &stamp_path, false).unwrap());
+
+        // Write matching stamp -> fast path (no rebuild!)
+        let fp = compute_config_fingerprint(&cfg_dir).unwrap();
+        write_build_stamp(&stamp_path, &ConfigBuildStamp::new(&cfg_dir, &bin_path, fp)).unwrap();
+        assert!(!config_init::needs_auto_rebuild(&cfg_dir, &bin_path, &stamp_path, false).unwrap());
+
+        // --rebuild forces rebuild even when stamp matches
+        assert!(config_init::needs_auto_rebuild(&cfg_dir, &bin_path, &stamp_path, true).unwrap());
+
+        // Editing src/main.rs invalidates stamp -> triggers rebuild
+        std::fs::write(cfg_dir.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        assert!(config_init::needs_auto_rebuild(&cfg_dir, &bin_path, &stamp_path, false).unwrap());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
