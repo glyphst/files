@@ -6,8 +6,8 @@ use crate::jobs::JobManager;
 use crate::keymap::{KeyDispatch, KeymapEngine};
 use crate::overlay::{
     ActiveOverlay, BufferSwitcherState, CommandPaletteEntry, CommandPaletteState, ContextMenuState,
-    JobOverlayState, KeyInspectorEntry, KeyInspectorState, MinibufferRenderData, OverlayRenderData,
-    PickerState, TransientState, VerticoRow,
+    JobOverlayState, KeyInspectorEntry, KeyInspectorState, LivePickerState, LivePreviewController,
+    MinibufferRenderData, OverlayRenderData, PickerState, TransientState, VerticoRow,
 };
 use crate::reload::{ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
 use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
@@ -16,12 +16,14 @@ use chrono::Local;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, themes, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEntry, AppEvent, Axis,
-    Badge, BindingPriority, BufferId, ClipboardOp, CompletionMatcher, ContextMenuContributor,
-    DockOverlay, EditRouteOutcome, EditTarget, FileClipboardState, FocusId, GlobalActionCtx,
-    GlobalPluginHook, IconGlyph, JobStatus, KeyCode, KeyContext, KeyStroke, KeymapBuilder,
-    OpenTarget, PluginGroup, PluginRegistrar, PluginView, RenderCtx, ShellChromeConfig, StyledSpan,
-    SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme, ThemeToken, UiNode, Uri,
-    ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, WindowId,
+    Badge, BindingPriority, BufferId, BufferSummary, ClipboardOp, CompletionMatcher,
+    ContextMenuContributor, DockOverlay, EditRouteOutcome, EditTarget, FileClipboardState, FocusId,
+    GlobalActionCtx, GlobalPluginHook, IconGlyph, JobStatus, KeyCode, KeyContext, KeyStroke,
+    KeymapBuilder, OpenTarget, PickerDecision, PickerKeyCtx, PickerSession, PluginGroup,
+    PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RenderCtx, ShellChromeConfig,
+    StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme, ThemeToken,
+    UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, WindowId,
+    PICKER_BUFFER_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -379,6 +381,7 @@ impl GlyphstApp {
         self.workspace = Some(Workspace::new(win_id, buf_id, view));
         let mut tasks = self.process_view_commands(ctx.into_commands());
         tasks.extend(self.start_hooks());
+        self.emit_active_focus_ipc();
         self.refresh_introspection();
         tasks
     }
@@ -471,6 +474,7 @@ impl GlyphstApp {
         self.status_message = Some(("Session resumed after XMonad reload".into(), false));
         let mut tasks = self.process_view_commands(all_cmds);
         tasks.extend(self.start_hooks());
+        self.emit_active_focus_ipc();
         self.refresh_introspection();
         tasks
     }
@@ -650,12 +654,43 @@ impl GlyphstApp {
             }
             collected.extend(ctx.into_commands());
         }
-        let tasks = self.process_view_commands_for(Some(BufferId(0)), collected);
+        let mut tasks = self.process_view_commands_for(Some(BufferId(0)), collected);
+
+        // Tick active LivePicker session (async search debounce + debounced live preview!)
+        let matcher = self.completion_matcher.clone();
+        let mut due_preview: Option<PreviewTarget> = None;
+        if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+            let session_tasks = lp.session.on_tick(now, matcher.as_ref());
+            if !session_tasks.is_empty() {
+                changed = true;
+                tasks.extend(session_tasks);
+            }
+            if let Some(ref mut prev) = lp.preview
+                && let Some((_, at)) = prev.pending
+                && now >= at
+                && let Some((target, _)) = prev.pending.take()
+            {
+                due_preview = Some(target);
+            }
+        }
+        if let Some(target) = due_preview {
+            changed = true;
+            tasks.extend(self.apply_live_preview_target(target));
+        }
+
         (changed || !tasks.is_empty(), tasks)
     }
 
     pub fn next_wakeup(&self) -> Option<Instant> {
-        self.hooks.iter().filter_map(|h| h.next_wakeup()).min()
+        let hook_wake = self.hooks.iter().filter_map(|h| h.next_wakeup()).min();
+        let picker_wake = match self.overlay.as_ref() {
+            Some(ActiveOverlay::LivePicker(lp)) => lp.next_wakeup(),
+            _ => None,
+        };
+        match (hook_wake, picker_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyStroke) -> Vec<TaskRequest> {
@@ -752,6 +787,21 @@ impl GlyphstApp {
     }
 
     pub fn deliver_message(&mut self, buffer_id: BufferId, msg: ViewMessage) -> Vec<TaskRequest> {
+        if buffer_id == PICKER_BUFFER_ID {
+            let matcher = self.completion_matcher.clone();
+            let mut updated = false;
+            if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut()
+                && lp.session.on_message(msg, matcher.as_ref())
+            {
+                lp.refresh_view(matcher.as_ref(), false);
+                updated = true;
+            }
+            if updated {
+                return self.schedule_or_apply_live_preview(Instant::now(), false);
+            }
+            return Vec::new();
+        }
+
         if let ViewMessage::VirtualSaveApplied { outcome, .. } = msg {
             let mut tasks = Vec::new();
             for ev in outcome.events {
@@ -879,6 +929,24 @@ impl GlyphstApp {
             active_uri
         };
 
+        let open_buffers: Vec<BufferSummary> = self
+            .workspace
+            .as_ref()
+            .map(|ws| {
+                ws.list_buffers()
+                    .into_iter()
+                    .map(|b| BufferSummary {
+                        id: b.id,
+                        view_type: b.view_type,
+                        title: b.title,
+                        uri: b.uri,
+                        dirty: b.dirty,
+                        active_in_focused_window: b.active_in_focused_window,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut hook_handled = false;
         let mut hook_cmds = Vec::new();
         let mut hook_ctx = ViewCtx::new(
@@ -889,12 +957,14 @@ impl GlyphstApp {
         .with_clipboard(self.clipboard.clone());
         {
             let mut gctx = GlobalActionCtx {
+                active_buffer_id: (active_bid.0 != 0).then_some(active_bid),
                 active_view_type,
                 active_uri: hook_active_uri.as_ref(),
                 active_hovered_uri: active_hovered_uri.as_ref(),
                 active_selected_uris: &active_selected_uris,
                 active_cursor_line,
                 active_buffer_text: active_buffer_text.as_deref(),
+                open_buffers: &open_buffers,
                 ctx: &mut hook_ctx,
             };
             for hook in &mut self.hooks {
@@ -1227,7 +1297,7 @@ impl GlyphstApp {
 
         let matcher = self.completion_matcher.as_ref();
 
-        // CommandPalette, BufferSwitcher, and KeyInspector all render bottom-anchored as Vertico Minibuffers!
+        // CommandPalette, BufferSwitcher, KeyInspector, Picker, and LivePicker all render bottom-anchored as Vertico Minibuffers!
         let mut modal_overlay = None;
         let minibuffer = match self.overlay.as_ref() {
             Some(ActiveOverlay::CommandPalette(cp)) => {
@@ -1240,12 +1310,16 @@ impl GlyphstApp {
                         tag: entry.meta.category.clone(),
                         detail: entry.meta.description.clone(),
                         shortcut: entry.shortcut.clone(),
+                        group: None,
                         primary_highlights: m.primary_spans,
+                        detail_highlights: Vec::new(),
                         active_mark: false,
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
                     title: format!("Command [{}]", matcher.id()),
+                    status_badge: None,
+                    hint: None,
                     editor: cp.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: cp.selected,
@@ -1264,13 +1338,17 @@ impl GlyphstApp {
                             tag: b.view_type.clone(),
                             detail: b.uri.to_string(),
                             shortcut: None,
+                            group: None,
                             primary_highlights: m.primary_spans,
+                            detail_highlights: Vec::new(),
                             active_mark: b.active_in_focused_window,
                         }
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
                     title: format!("Buffers [{}]", matcher.id()),
+                    status_badge: None,
+                    hint: None,
                     editor: bs.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: bs.selected,
@@ -1287,12 +1365,16 @@ impl GlyphstApp {
                         tag: entry.binding.source.clone(),
                         detail: format!("{}  ({})", entry.description, entry.binding.context),
                         shortcut: None,
+                        group: None,
                         primary_highlights: m.primary_spans,
+                        detail_highlights: Vec::new(),
                         active_mark: false,
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
                     title: format!("Keys [{}] ({})", matcher.id(), ki.context_summary),
+                    status_badge: None,
+                    hint: None,
                     editor: ki.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: ki.selected,
@@ -1309,15 +1391,57 @@ impl GlyphstApp {
                         tag: item.tag.clone(),
                         detail: item.detail.clone(),
                         shortcut: None,
+                        group: None,
                         primary_highlights: m.primary_spans,
+                        detail_highlights: Vec::new(),
                         active_mark: item.active_mark,
                     })
                     .collect();
                 MinibufferRenderData::Vertico {
                     title: format!("{} [{}]", pk.spec.title, matcher.id()),
+                    status_badge: None,
+                    hint: None,
                     editor: pk.input.to_render_data(true, Vec::new()),
                     rows,
                     selected: pk.selected,
+                    total_count: total,
+                }
+            }
+            Some(ActiveOverlay::LivePicker(lp)) => {
+                let total = lp.cached_view.items.len();
+                let rows = lp
+                    .cached_view
+                    .items
+                    .iter()
+                    .map(|item| VerticoRow {
+                        primary: item.primary.clone(),
+                        tag: item.tag.clone(),
+                        detail: item.detail.clone(),
+                        shortcut: item.annotation.clone(),
+                        group: item.group.clone(),
+                        primary_highlights: item.primary_highlights.clone(),
+                        detail_highlights: item.detail_highlights.clone(),
+                        active_mark: item.active_mark,
+                    })
+                    .collect();
+                let preview_tag = match lp.preview_mode {
+                    PreviewMode::Auto => None,
+                    PreviewMode::Manual => Some("preview:M-."),
+                    PreviewMode::Disabled => Some("preview:off"),
+                };
+                let status_badge = match (&lp.cached_view.status_badge, preview_tag) {
+                    (Some(b), Some(p)) => Some(format!("{b} · {p}")),
+                    (Some(b), None) => Some(b.clone()),
+                    (None, Some(p)) => Some(p.to_string()),
+                    (None, None) => None,
+                };
+                MinibufferRenderData::Vertico {
+                    title: format!("{} [{}]", lp.cached_view.title, matcher.id()),
+                    status_badge,
+                    hint: lp.cached_view.hint.clone(),
+                    editor: lp.input.to_render_data(true, Vec::new()),
+                    rows,
+                    selected: lp.selected,
                     total_count: total,
                 }
             }
@@ -1339,7 +1463,8 @@ impl GlyphstApp {
                         ActiveOverlay::CommandPalette(_)
                         | ActiveOverlay::BufferSwitcher(_)
                         | ActiveOverlay::KeyInspector(_)
-                        | ActiveOverlay::Picker(_) => {
+                        | ActiveOverlay::Picker(_)
+                        | ActiveOverlay::LivePicker(_) => {
                             unreachable!()
                         }
                     });
@@ -1835,11 +1960,12 @@ impl GlyphstApp {
         }
     }
 
-    fn emit_active_focus_ipc(&self) {
-        if let Some(ws) = &self.workspace
+    fn emit_active_focus_ipc(&mut self) {
+        let event = if let Some(ws) = &self.workspace
             && let Some(bid) = ws.active_buffer_id()
             && let Some(view) = ws.buffers.get(&bid)
         {
+            let uri = view.uri();
             self.emit_ipc(
                 "window_focused",
                 json!({
@@ -1847,9 +1973,19 @@ impl GlyphstApp {
                     "window_id": ws.active_window_id().0,
                     "buffer_id": bid.0,
                     "view_type": view.view_type(),
-                    "uri": view.uri().to_string(),
+                    "uri": uri.to_string(),
                 }),
             );
+            Some(AppEvent::WindowFocused {
+                window_id: ws.active_window_id(),
+                buffer_id: bid,
+                uri,
+            })
+        } else {
+            None
+        };
+        if let Some(ev) = event {
+            self.notify_hooks(&ev, Instant::now());
         }
     }
 
@@ -2084,6 +2220,10 @@ impl GlyphstApp {
     }
 
     fn handle_overlay_key(&mut self, key: KeyStroke, now: Instant) -> Vec<TaskRequest> {
+        if matches!(self.overlay, Some(ActiveOverlay::LivePicker(_))) {
+            return self.handle_live_picker_key(key, now);
+        }
+
         enum OverlayAction {
             None,
             Close,
@@ -2282,6 +2422,7 @@ impl GlyphstApp {
                         }
                     }
                 }
+                ActiveOverlay::LivePicker(_) => unreachable!(),
                 ActiveOverlay::Transient(ts) => {
                     if is_cancel {
                         if !ts.pending_prefix.is_empty() {
@@ -2405,6 +2546,634 @@ impl GlyphstApp {
                 }
                 self.refresh_introspection();
                 Vec::new()
+            }
+        }
+    }
+
+    fn open_live_picker(
+        &mut self,
+        mut session: Box<dyn PickerSession>,
+        now: Instant,
+    ) -> Vec<TaskRequest> {
+        if matches!(self.overlay, Some(ActiveOverlay::LivePicker(_))) {
+            self.close_and_unwind_live_picker(None, None);
+        }
+
+        let preview = self.workspace.as_ref().and_then(|ws| {
+            let orig_tab = ws.active_tab;
+            let orig_window = ws.active_window_id();
+            let orig_buffer = ws.active_buffer_id()?;
+            let orig_cursor_line = ws.buffers.get(&orig_buffer).and_then(|v| v.cursor_line());
+            Some(LivePreviewController::new(
+                orig_tab,
+                orig_window,
+                orig_buffer,
+                orig_cursor_line,
+            ))
+        });
+
+        let matcher = self.completion_matcher.clone();
+        let mut tasks = session.on_open(matcher.as_ref());
+        let state = LivePickerState::new(session, &self.edit_scheme_id, preview, matcher.as_ref());
+        self.overlay = Some(ActiveOverlay::LivePicker(Box::new(state)));
+        tasks.extend(self.schedule_or_apply_live_preview(now, false));
+        tasks
+    }
+
+    fn handle_live_picker_key(&mut self, key: KeyStroke, now: Instant) -> Vec<TaskRequest> {
+        let is_next = (key.mods.ctrl && key.code == KeyCode::Char('n'))
+            || key.code == KeyCode::Down
+            || key.code == KeyCode::Tab;
+        let is_prev = (key.mods.ctrl && key.code == KeyCode::Char('p'))
+            || key.code == KeyCode::Up
+            || key.code == KeyCode::BackTab;
+        let is_page_down =
+            key.code == KeyCode::PageDown || (key.mods.ctrl && key.code == KeyCode::Char('v'));
+        let is_page_up =
+            key.code == KeyCode::PageUp || (key.mods.alt && key.code == KeyCode::Char('v'));
+        let is_cancel =
+            key.code == KeyCode::Esc || (key.mods.ctrl && key.code == KeyCode::Char('g'));
+        let is_manual_preview =
+            key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('.');
+        let is_toggle_preview =
+            key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('p');
+
+        if is_next || is_prev || is_page_down || is_page_up {
+            let delta = if is_next {
+                1
+            } else if is_prev {
+                -1
+            } else if is_page_down {
+                5
+            } else {
+                -5
+            };
+            if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                lp.move_selection(delta);
+            }
+            return self.schedule_or_apply_live_preview(now, false);
+        }
+
+        if is_manual_preview {
+            return self.schedule_or_apply_live_preview(now, true);
+        }
+
+        if is_toggle_preview {
+            let mut switch_to_auto = false;
+            if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                lp.preview_mode = match lp.preview_mode {
+                    PreviewMode::Auto => {
+                        if let Some(ref mut prev) = lp.preview {
+                            prev.pending = None;
+                        }
+                        PreviewMode::Manual
+                    }
+                    PreviewMode::Manual | PreviewMode::Disabled => {
+                        switch_to_auto = true;
+                        PreviewMode::Auto
+                    }
+                };
+            }
+            return if switch_to_auto {
+                self.schedule_or_apply_live_preview(now, true)
+            } else {
+                Vec::new()
+            };
+        }
+
+        let matcher = self.completion_matcher.clone();
+        let mut session_decision: Option<PickerDecision> = None;
+        let mut query_tasks: Vec<TaskRequest> = Vec::new();
+        let mut query_changed = false;
+
+        if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+            let cur_query = lp.query();
+            let cursor_at_end = lp.cursor_at_end();
+            let selected_clone = lp.selected_item().cloned();
+            let items_snapshot = lp.cached_view.items.clone();
+            let key_ctx = PickerKeyCtx {
+                query: &cur_query,
+                cursor_at_end,
+                selected: selected_clone.as_ref(),
+                items: &items_snapshot,
+            };
+            if let Some(dec) = lp.session.on_key(key, &key_ctx) {
+                session_decision = Some(dec);
+            } else {
+                match lp.input.handle_key(key) {
+                    EditRouteOutcome::Consumed => {
+                        let new_query = lp.query();
+                        if new_query != cur_query {
+                            query_changed = true;
+                            query_tasks = lp.session.on_query_changed(
+                                &new_query,
+                                now,
+                                matcher.as_ref(),
+                            );
+                            lp.refresh_view(matcher.as_ref(), true);
+                        }
+                    }
+                    EditRouteOutcome::Cancelled => {
+                        session_decision = Some(PickerDecision::Cancel);
+                    }
+                    EditRouteOutcome::Submitted(_) => {
+                        let q = lp.query();
+                        let sel = lp.selected_item().cloned();
+                        let items = lp.cached_view.items.clone();
+                        session_decision = Some(lp.session.on_submit(&q, sel.as_ref(), &items));
+                    }
+                    EditRouteOutcome::Unhandled => {
+                        if is_cancel {
+                            session_decision = Some(PickerDecision::Cancel);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(decision) = session_decision {
+            return self.apply_live_picker_decision(decision, now);
+        }
+
+        if query_changed {
+            query_tasks.extend(self.schedule_or_apply_live_preview(now, false));
+        }
+        query_tasks
+    }
+
+    fn apply_live_picker_decision(
+        &mut self,
+        decision: PickerDecision,
+        now: Instant,
+    ) -> Vec<TaskRequest> {
+        match decision {
+            PickerDecision::Continue {
+                mut tasks,
+                trigger_preview,
+            } => {
+                let matcher = self.completion_matcher.clone();
+                if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                    lp.refresh_view(matcher.as_ref(), false);
+                }
+                if trigger_preview {
+                    tasks.extend(self.schedule_or_apply_live_preview(now, true));
+                }
+                tasks
+            }
+            PickerDecision::Cancel => {
+                self.close_and_unwind_live_picker(None, None);
+                Vec::new()
+            }
+            PickerDecision::CommitSameBufferLine(line) => {
+                let orig_buf = match self.overlay.as_ref() {
+                    Some(ActiveOverlay::LivePicker(lp)) => {
+                        lp.preview.as_ref().map(|p| p.orig_buffer)
+                    }
+                    _ => None,
+                };
+                self.close_and_unwind_live_picker(None, orig_buf);
+                if let Some(bid) = orig_buf
+                    && let Some(ws) = self.workspace.as_mut()
+                    && let Some(view) = ws.buffers.get_mut(&bid)
+                {
+                    view.jump_to_line(line);
+                }
+                self.refresh_introspection();
+                Vec::new()
+            }
+            PickerDecision::CommitBuffer {
+                buffer_id,
+                target,
+                line,
+            } => {
+                let skip_restore = line.map(|_| buffer_id);
+                self.close_and_unwind_live_picker(None, skip_restore);
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.buffers.contains_key(&buffer_id)
+                {
+                    if let Some(l) = line
+                        && let Some(v) = ws.buffers.get_mut(&buffer_id)
+                    {
+                        v.jump_to_line(l);
+                    }
+                    match target {
+                        OpenTarget::SameWindow => {
+                            ws.show_buffer_in_active(buffer_id);
+                        }
+                        OpenTarget::SplitHorizontal => {
+                            ws.split_active_with_buffer(Axis::Horizontal, buffer_id);
+                        }
+                        OpenTarget::SplitVertical => {
+                            ws.split_active_with_buffer(Axis::Vertical, buffer_id);
+                        }
+                    }
+                }
+                self.emit_active_focus_ipc();
+                self.refresh_introspection();
+                Vec::new()
+            }
+            PickerDecision::CommitUri {
+                uri,
+                preferred_view,
+                target,
+                line,
+            } => {
+                // Zero-flicker promotion when committing SameWindow to an already-loaded preview buffer!
+                let promote_temp = if target == OpenTarget::SameWindow {
+                    match self.overlay.as_ref() {
+                        Some(ActiveOverlay::LivePicker(lp)) => lp.preview.as_ref().and_then(|p| {
+                            p.temp_by_uri
+                                .get(&(uri.clone(), preferred_view.clone()))
+                                .copied()
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(temp_bid) = promote_temp
+                    && self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| ws.buffers.contains_key(&temp_bid))
+                {
+                    self.close_and_unwind_live_picker(Some(temp_bid), None);
+                    if let Some(ws) = self.workspace.as_mut() {
+                        if let Some(l) = line
+                            && let Some(v) = ws.buffers.get_mut(&temp_bid)
+                        {
+                            v.jump_to_line(l);
+                        }
+                        ws.show_buffer_in_active(temp_bid);
+                    }
+                    self.emit_active_focus_ipc();
+                    self.refresh_introspection();
+                    return Vec::new();
+                }
+
+                self.close_and_unwind_live_picker(None, None);
+                let tasks = self.open_uri_in_workspace(uri, preferred_view, target, line);
+                self.refresh_introspection();
+                tasks
+            }
+            PickerDecision::CommitCommands(cmds) => {
+                self.close_and_unwind_live_picker(None, None);
+                let tasks = self.process_view_commands(cmds);
+                self.refresh_introspection();
+                tasks
+            }
+            PickerDecision::KillBuffer(bid) => {
+                let mut killed = false;
+                if let Some(ws) = self.workspace.as_mut() {
+                    match ws.kill_buffer(bid) {
+                        Ok(()) => killed = true,
+                        Err(e) => self.status_message = Some((e, true)),
+                    }
+                }
+                if killed {
+                    let matcher = self.completion_matcher.clone();
+                    let new_active = self.workspace.as_ref().and_then(|ws| {
+                        let b = ws.active_buffer_id()?;
+                        let line = ws.buffers.get(&b).and_then(|v| v.cursor_line());
+                        Some((b, line))
+                    });
+                    if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                        if let Some(ref mut prev) = lp.preview {
+                            prev.saved_buffer_lines.remove(&bid);
+                            prev.temp_buffers.retain(|b| *b != bid);
+                            prev.temp_by_uri.retain(|_, v| *v != bid);
+                            if prev.orig_buffer == bid
+                                && let Some((nb, nl)) = new_active
+                            {
+                                prev.orig_buffer = nb;
+                                prev.orig_cursor_line = nl;
+                            }
+                            prev.applied = None;
+                        }
+                        lp.session.on_buffer_killed(bid);
+                        lp.refresh_view(matcher.as_ref(), false);
+                    }
+                    self.refresh_introspection();
+                    return self.schedule_or_apply_live_preview(now, false);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn schedule_or_apply_live_preview(
+        &mut self,
+        now: Instant,
+        force_immediate: bool,
+    ) -> Vec<TaskRequest> {
+        let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() else {
+            return Vec::new();
+        };
+        if !force_immediate && lp.preview_mode != PreviewMode::Auto {
+            return Vec::new();
+        }
+        if lp.preview_mode == PreviewMode::Disabled && !force_immediate {
+            return Vec::new();
+        }
+
+        let target = lp.selected_preview();
+        let debounce = lp.session.preview_debounce();
+        let Some(ref mut prev) = lp.preview else {
+            return Vec::new();
+        };
+
+        let Some(target) = target else {
+            prev.pending = None;
+            if prev.applied.is_some() {
+                prev.applied = None;
+                self.restore_preview_window_to_origin();
+            }
+            return Vec::new();
+        };
+
+        if prev.applied.as_ref() == Some(&target) {
+            prev.pending = None;
+            return Vec::new();
+        }
+
+        // In-memory previews (`SameBufferLine`, `Buffer`, or already-cached URI) apply immediately in 0ms!
+        let already_in_memory = match &target {
+            PreviewTarget::SameBufferLine(_) | PreviewTarget::Buffer { .. } => true,
+            PreviewTarget::Uri {
+                uri,
+                preferred_view,
+                ..
+            } => {
+                prev.temp_by_uri
+                    .contains_key(&(uri.clone(), preferred_view.clone()))
+                    || self.workspace.as_ref().is_some_and(|ws| {
+                        ws.find_real_buffer_by_uri(
+                            uri,
+                            preferred_view.as_deref(),
+                            &prev.temp_buffers,
+                        )
+                        .is_some()
+                    })
+            }
+        };
+
+        if force_immediate || debounce.is_zero() || already_in_memory {
+            prev.pending = None;
+            self.apply_live_preview_target(target)
+        } else {
+            prev.pending = Some((target, now + debounce));
+            Vec::new()
+        }
+    }
+
+    fn restore_preview_window_to_origin(&mut self) {
+        let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() else {
+            return;
+        };
+        let Some(ref mut prev) = lp.preview else {
+            return;
+        };
+        if let Some(ws) = self.workspace.as_mut() {
+            for (bid, saved_line) in prev.saved_buffer_lines.drain() {
+                if let Some(l) = saved_line
+                    && let Some(v) = ws.buffers.get_mut(&bid)
+                {
+                    v.jump_to_line(l);
+                }
+            }
+            ws.set_window_buffer_raw(prev.orig_tab, prev.orig_window, prev.orig_buffer);
+            if let Some(l) = prev.orig_cursor_line
+                && let Some(v) = ws.buffers.get_mut(&prev.orig_buffer)
+            {
+                v.jump_to_line(l);
+            }
+        }
+    }
+
+    fn apply_live_preview_target(&mut self, target: PreviewTarget) -> Vec<TaskRequest> {
+        const MAX_PREVIEW_TEMP_BUFFERS: usize = 6;
+
+        let Some((orig_tab, orig_window, orig_buffer, temp_snapshot, cached_temp)) =
+            (match self.overlay.as_ref() {
+                Some(ActiveOverlay::LivePicker(lp)) => lp.preview.as_ref().map(|p| {
+                    let cached = match &target {
+                        PreviewTarget::Uri {
+                            uri,
+                            preferred_view,
+                            ..
+                        } => p
+                            .temp_by_uri
+                            .get(&(uri.clone(), preferred_view.clone()))
+                            .copied(),
+                        _ => None,
+                    };
+                    (
+                        p.orig_tab,
+                        p.orig_window,
+                        p.orig_buffer,
+                        p.temp_buffers.clone(),
+                        cached,
+                    )
+                }),
+                _ => None,
+            })
+        else {
+            return Vec::new();
+        };
+
+        let mut tasks = Vec::new();
+        let mut newly_created: Option<(BufferId, Uri, Option<String>)> = None;
+        let mut shifted_existing: Option<(BufferId, Option<usize>)> = None;
+        let mut displayed_bid: Option<BufferId> = None;
+
+        match &target {
+            PreviewTarget::SameBufferLine(line) => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    ws.set_window_buffer_raw(orig_tab, orig_window, orig_buffer);
+                    if let Some(v) = ws.buffers.get_mut(&orig_buffer) {
+                        v.jump_to_line(*line);
+                    }
+                    displayed_bid = Some(orig_buffer);
+                }
+            }
+            PreviewTarget::Buffer { buffer_id, line } => {
+                if let Some(ws) = self.workspace.as_mut()
+                    && ws.buffers.contains_key(buffer_id)
+                {
+                    if let Some(l) = line
+                        && let Some(v) = ws.buffers.get_mut(buffer_id)
+                    {
+                        shifted_existing = Some((*buffer_id, v.cursor_line()));
+                        v.jump_to_line(*l);
+                    }
+                    ws.set_window_buffer_raw(orig_tab, orig_window, *buffer_id);
+                    displayed_bid = Some(*buffer_id);
+                }
+            }
+            PreviewTarget::Uri {
+                uri,
+                preferred_view,
+                line,
+            } => {
+                let real_match = self.workspace.as_ref().and_then(|ws| {
+                    ws.find_real_buffer_by_uri(uri, preferred_view.as_deref(), &temp_snapshot)
+                });
+                if let Some(existing_bid) = real_match {
+                    if let Some(ws) = self.workspace.as_mut() {
+                        if let Some(l) = line
+                            && let Some(v) = ws.buffers.get_mut(&existing_bid)
+                        {
+                            shifted_existing = Some((existing_bid, v.cursor_line()));
+                            v.jump_to_line(*l);
+                        }
+                        ws.set_window_buffer_raw(orig_tab, orig_window, existing_bid);
+                        displayed_bid = Some(existing_bid);
+                    }
+                } else if let Some(temp_bid) = cached_temp
+                    && self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| ws.buffers.contains_key(&temp_bid))
+                {
+                    if let Some(ws) = self.workspace.as_mut() {
+                        if let Some(l) = line
+                            && let Some(v) = ws.buffers.get_mut(&temp_bid)
+                        {
+                            v.jump_to_line(*l);
+                        }
+                        ws.set_window_buffer_raw(orig_tab, orig_window, temp_bid);
+                        displayed_bid = Some(temp_bid);
+                    }
+                } else {
+                    let is_dir_hint = uri
+                        .as_file_path()
+                        .map(|p| p.is_dir())
+                        .or_else(|| (uri.scheme() == "state" && uri.path() == "/").then_some(true))
+                        .or_else(|| {
+                            (uri.scheme() == "git"
+                                && uri.authority.contains('@')
+                                && uri.path() == "/")
+                                .then_some(true)
+                        })
+                        .or_else(|| (uri.scheme() == "scratch").then_some(false));
+                    let focus_id = self.alloc_focus_id();
+                    if let Some(new_bid) = self.workspace.as_mut().map(|w| w.alloc_buffer_id()) {
+                        let mut ctx = self.make_view_ctx(new_bid);
+                        if let Some(mut view) = self.instantiate_view(
+                            uri.clone(),
+                            is_dir_hint,
+                            preferred_view.as_deref(),
+                            focus_id,
+                            &mut ctx,
+                        ) {
+                            if let Some(l) = line {
+                                view.jump_to_line(*l);
+                            }
+                            if let Some(ws) = self.workspace.as_mut() {
+                                ws.insert_preview_buffer(new_bid, view);
+                                ws.set_window_buffer_raw(orig_tab, orig_window, new_bid);
+                            }
+                            displayed_bid = Some(new_bid);
+                            newly_created = Some((new_bid, uri.clone(), preferred_view.clone()));
+                            tasks.extend(
+                                self.process_view_commands_for(Some(new_bid), ctx.into_commands()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update controller bookkeeping, restore previously shifted non-active open buffers, and enforce LRU cap.
+        let mut to_restore: Vec<(BufferId, usize)> = Vec::new();
+        let mut to_evict: Vec<BufferId> = Vec::new();
+        if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut()
+            && let Some(ref mut prev) = lp.preview
+        {
+            if let Some((bid, orig_line)) = shifted_existing {
+                prev.saved_buffer_lines.entry(bid).or_insert(orig_line);
+            }
+            if let Some((new_bid, uri, pref)) = newly_created {
+                prev.temp_buffers.push(new_bid);
+                prev.temp_by_uri.insert((uri, pref), new_bid);
+            }
+            // Restore any previously shifted real buffer that is no longer displayed in the preview window.
+            let active_now = displayed_bid;
+            prev.saved_buffer_lines.retain(|&bid, &mut saved| {
+                if Some(bid) != active_now && bid != prev.orig_buffer {
+                    if let Some(l) = saved {
+                        to_restore.push((bid, l));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            // Evict oldest unused temporary preview buffers above LRU cap.
+            while prev.temp_buffers.len() > MAX_PREVIEW_TEMP_BUFFERS {
+                if let Some(pos) = prev
+                    .temp_buffers
+                    .iter()
+                    .position(|&b| Some(b) != active_now)
+                {
+                    let evict = prev.temp_buffers.remove(pos);
+                    prev.temp_by_uri.retain(|_, v| *v != evict);
+                    to_evict.push(evict);
+                } else {
+                    break;
+                }
+            }
+            prev.applied = Some(target);
+        }
+
+        if let Some(ws) = self.workspace.as_mut() {
+            for (bid, line) in to_restore {
+                if let Some(v) = ws.buffers.get_mut(&bid) {
+                    v.jump_to_line(line);
+                }
+            }
+            for evict in to_evict {
+                ws.remove_preview_buffer(evict);
+            }
+        }
+
+        tasks
+    }
+
+    fn close_and_unwind_live_picker(
+        &mut self,
+        keep_temp: Option<BufferId>,
+        skip_line_restore_for: Option<BufferId>,
+    ) {
+        let Some(ActiveOverlay::LivePicker(mut lp)) = self.overlay.take() else {
+            return;
+        };
+        lp.session.on_close();
+        if let Some(prev) = lp.preview
+            && let Some(ws) = self.workspace.as_mut()
+        {
+            for (bid, saved_line) in prev.saved_buffer_lines {
+                if Some(bid) == skip_line_restore_for {
+                    continue;
+                }
+                if let Some(l) = saved_line
+                    && let Some(v) = ws.buffers.get_mut(&bid)
+                {
+                    v.jump_to_line(l);
+                }
+            }
+            ws.set_window_buffer_raw(prev.orig_tab, prev.orig_window, prev.orig_buffer);
+            if Some(prev.orig_buffer) != skip_line_restore_for
+                && let Some(l) = prev.orig_cursor_line
+                && let Some(v) = ws.buffers.get_mut(&prev.orig_buffer)
+            {
+                v.jump_to_line(l);
+            }
+            for temp_bid in prev.temp_buffers {
+                if Some(temp_bid) != keep_temp {
+                    ws.remove_preview_buffer(temp_bid);
+                }
             }
         }
     }
@@ -2998,6 +3767,9 @@ impl GlyphstApp {
                         &self.edit_scheme_id,
                     )));
                 }
+                ViewCommand::OpenLivePicker(session) => {
+                    tasks.extend(self.open_live_picker(session, Instant::now()));
+                }
                 ViewCommand::OpenContextMenu { mut base, context } => {
                     for contrib in &self.context_menu_contributors {
                         let extra = contrib(&context);
@@ -3443,7 +4215,7 @@ impl GlyphstApp {
             )
             .bind_labeled(
                 "mode == 'normal'",
-                "space s",
+                "space S",
                 "state.inspect",
                 Value::Null,
                 Some("Inspect Plan 9 state:///".into()),

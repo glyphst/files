@@ -3,6 +3,7 @@ mod ctl;
 
 use anyhow::Result;
 use glyphst_core::{GlyphstApp, ReloadConfig, SessionSnapshot};
+use glyphst_plugin_consult::ConsultPlugin;
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{formatters, FilesPlugin, SortBy};
 use glyphst_plugin_git::GitPlugin;
@@ -98,6 +99,8 @@ fn build_app() -> GlyphstApp {
                 .max_columns(4),
             // Emacs-style Orderless completion plugin (loaded by default; omit to use basic substring match).
             OrderlessPlugin::default(),
+            // Emacs-style Consult live-preview search & multi-source buffer switcher plugin.
+            ConsultPlugin::default(),
         ))
         .keymap(|km| {
             // Example user override layer (always beats plugin defaults):
@@ -457,8 +460,10 @@ mod tests {
         assert!(cargo.contains("glyphst-plugin-files"));
         assert!(cargo.contains("glyphst-plugin-git"));
         assert!(cargo.contains("glyphst-plugin-orderless"));
+        assert!(cargo.contains("glyphst-plugin-consult"));
         assert!(main.contains("GitPlugin::default()"));
         assert!(main.contains("OrderlessPlugin::default()"));
+        assert!(main.contains("ConsultPlugin::default()"));
         assert!(main.contains("with_install_path"));
         assert!(tmp.join(".gitignore").exists());
         // Refuses accidental overwrite without `--force`
@@ -1749,6 +1754,364 @@ mod tests {
             "git",
             "Enter on `.git` must open GitView"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_consult_live_preview_ripgrep_fd_line_outline_goto_buffer_and_export() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_consult_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"consult_demo\"\n").unwrap();
+        std::fs::write(
+            tmp.join("src/alpha.rs"),
+            "pub struct AlphaEngine {}\n\
+             \n\
+             impl AlphaEngine {\n\
+                 pub fn init() {}\n\
+                 pub fn beacon_token_alpha() {}\n\
+                 pub fn skip_beacon_token() {}\n\
+                 pub fn finish() {}\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/beta.rs"),
+            "// line 1\n\
+             // line 2\n\
+             // line 3\n\
+             // line 4\n\
+             pub fn beacon_token_beta() {\n\
+                 let value = 42;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("notes.md"),
+            "# Top Heading\n\nSome text\n\n## Second Section\n\nMore text\n\n### Deep Dive\n",
+        )
+        .unwrap();
+
+        let mut app = build_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let render_screen = |app: &GlyphstApp, term: &mut Terminal<TestBackend>| -> String {
+            let snap = app.render_snapshot(120, 34);
+            term.draw(|f| {
+                render_workspace(f, &snap);
+            })
+            .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        // 0. Zero keybinding conflicts across all loaded plugins (including ConsultPlugin!)
+        assert_eq!(app.render_snapshot(120, 34).status_bar.conflict_count, 0);
+
+        // 1. `FilesView` keeps its own `/` local highlight search completely intact!
+        app.handle_key(KeyStroke::char('/'));
+        assert!(
+            matches!(
+                app.render_snapshot(120, 34).minibuffer,
+                MinibufferRenderData::InlinePrompt(_)
+            ),
+            "FilesView `/` must stay an inline highlight prompt"
+        );
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // 2. `consult-ripgrep` (`Space /`) with `#query#orderless` two-part filtering,
+        //    debounced live active-window preview, and full cleanup on `C-g`!
+        let initial_buf_count = app.workspace().unwrap().buffers.len();
+        let t0 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t0);
+        let t = app.handle_key_at(KeyStroke::char('/'), t0);
+        app.spawn_tasks(t, &tx);
+
+        // Input is pre-filled with `#` (classic Consult Perl async style)
+        match &app.render_snapshot(120, 34).minibuffer {
+            MinibufferRenderData::Vertico { title, editor, .. } => {
+                assert!(title.contains("Consult Ripgrep"), "got {title}");
+                assert_eq!(editor.lines[0], "#");
+            }
+            other => panic!("expected Consult Ripgrep Vertico, got {other:?}"),
+        }
+
+        for ch in "beacon_token".chars() {
+            let t = app.handle_key_at(KeyStroke::char(ch), t0);
+            app.spawn_tasks(t, &tx);
+        }
+        // Advance past async_debounce to spawn ripgrep (or fallback)
+        let (_, search_tasks) = app.tick(t0 + Duration::from_millis(120));
+        app.spawn_tasks(search_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        // Refine locally with Orderless `#beta` (zero re-spawn!)
+        for ch in "#beta".chars() {
+            let t = app.handle_key_at(KeyStroke::char(ch), t0 + Duration::from_millis(150));
+            app.spawn_tasks(t, &tx);
+        }
+        // Advance past preview_debounce so active window live-previews `src/beta.rs` at line 5 (0-based 4)!
+        let (_, prev_tasks) = app.tick(Instant::now() + Duration::from_millis(200));
+        app.spawn_tasks(prev_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        let rg_screen = render_screen(&app, &mut terminal);
+        assert!(
+            rg_screen.contains("Consult Ripgrep") && rg_screen.contains("src/beta.rs:5"),
+            "Ripgrep Vertico must show matched file:line:\n{rg_screen}"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager",
+            "Active window must live-preview matched file in PagerView"
+        );
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(4),
+            "Live preview must jump to exact 0-based matched line 4"
+        );
+
+        // Press `C-g` -> restores `FilesView` AND cleans up temporary preview buffers!
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "files"
+        );
+        assert_eq!(
+            app.workspace().unwrap().buffers.len(),
+            initial_buf_count,
+            "Temporary preview buffers must be completely removed on cancel"
+        );
+
+        // 3. Re-open `Space /`, search `#beacon_token#beta`, preview, and press `Enter` -> zero-flicker promote!
+        let t1 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t1);
+        app.handle_key_at(KeyStroke::char('/'), t1);
+        for ch in "beacon_token".chars() {
+            let t = app.handle_key_at(KeyStroke::char(ch), t1);
+            app.spawn_tasks(t, &tx);
+        }
+        let (_, st) = app.tick(t1 + Duration::from_millis(120));
+        app.spawn_tasks(st, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        for ch in "#beta".chars() {
+            let t = app.handle_key_at(KeyStroke::char(ch), t1 + Duration::from_millis(140));
+            app.spawn_tasks(t, &tx);
+        }
+        let (_, pt) = app.tick(Instant::now() + Duration::from_millis(200));
+        app.spawn_tasks(pt, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        let commit_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(commit_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 6).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        assert!(app
+            .workspace()
+            .unwrap()
+            .active_view()
+            .unwrap()
+            .uri()
+            .to_string()
+            .ends_with("/src/beta.rs"));
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(4)
+        );
+
+        // 4. Embark-style Export (`M-E`) from `consult-ripgrep` creates a split scratch buffer with results!
+        let t2 = Instant::now();
+        app.handle_key_at(KeyStroke::parse("space").unwrap(), t2);
+        app.handle_key_at(KeyStroke::char('/'), t2);
+        for ch in "beacon_token".chars() {
+            let t = app.handle_key_at(KeyStroke::char(ch), t2);
+            app.spawn_tasks(t, &tx);
+        }
+        let (_, st) = app.tick(t2 + Duration::from_millis(120));
+        app.spawn_tasks(st, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        let exp_tasks = app.handle_key(KeyStroke::parse("alt-E").unwrap());
+        app.spawn_tasks(exp_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 2);
+        let export_text = app
+            .workspace()
+            .unwrap()
+            .active_view()
+            .unwrap()
+            .export_buffer_text()
+            .unwrap_or_default();
+        assert!(
+            export_text.contains("src/alpha.rs") && export_text.contains("src/beta.rs"),
+            "Embark export buffer must contain all ripgrep hits:\n{export_text}"
+        );
+        // Close split export buffer (`q`) back to `src/beta.rs`
+        app.handle_key(KeyStroke::char('q'));
+        assert_eq!(app.workspace().unwrap().active_windows().len(), 1);
+
+        // 5. `consult-fd` (`Space s f`) finds files immediately, Orderless-filters, and `M-e` opens in EditorView!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::char('s'));
+        let fd_tasks = app.handle_key(KeyStroke::char('f'));
+        app.spawn_tasks(fd_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        for ch in "alpha rs".chars() {
+            let t = app.handle_key(KeyStroke::char(ch));
+            app.spawn_tasks(t, &tx);
+        }
+        let edit_tasks = app.handle_key(KeyStroke::parse("alt-e").unwrap());
+        app.spawn_tasks(edit_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "editor"
+        );
+        assert!(app
+            .workspace()
+            .unwrap()
+            .active_view()
+            .unwrap()
+            .uri()
+            .to_string()
+            .ends_with("/src/alpha.rs"));
+
+        // 6. `consult-line` via `Alt-/` works INSIDE `EditorView` (`modern` insert-like mode!)
+        //    with instant 0ms live preview, Orderless `!skip` negation, restore on `C-g`, and commit on `Enter`!
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(0)
+        );
+        app.handle_key(KeyStroke::parse("alt-/").unwrap());
+        for ch in "beacon !skip".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        // Live preview immediately jumped to line 5 (0-based 4: `beacon_token_alpha`)!
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(4)
+        );
+        // Cancel restores line 0!
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(0)
+        );
+        // Re-open `Alt-/`, filter, commit with `Enter`!
+        app.handle_key(KeyStroke::parse("alt-/").unwrap());
+        for ch in "beacon !skip".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        app.handle_key(KeyStroke::parse("enter").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(4)
+        );
+
+        // 7. `consult-outline` (`M-g o`) jumps to symbols with live preview!
+        app.handle_key(KeyStroke::parse("alt-g").unwrap());
+        app.handle_key(KeyStroke::char('o'));
+        for ch in "finish".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(6)
+        );
+        app.handle_key(KeyStroke::parse("enter").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(6)
+        );
+
+        // 8. `consult-goto-line` (`M-g g`) with relative offset `-3` + manual preview toggle (`M-p` / `M-.`)!
+        app.handle_key(KeyStroke::parse("alt-g").unwrap());
+        app.handle_key(KeyStroke::char('g'));
+        for ch in "-3".chars() {
+            app.handle_key(KeyStroke::char(ch));
+        }
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(3)
+        );
+        // Toggle preview to Manual (`M-p`) -> badge shows `preview:M-.`, moving `C-n` does NOT jump until `M-.`!
+        app.handle_key(KeyStroke::parse("alt-p").unwrap());
+        let manual_screen = render_screen(&app, &mut terminal);
+        assert!(manual_screen.contains("preview:M-."), "expected manual badge:\n{manual_screen}");
+        app.handle_key(KeyStroke::parse("ctrl-n").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(3),
+            "Manual preview must not jump automatically on C-n"
+        );
+        app.handle_key(KeyStroke::parse("alt-.").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(4),
+            "M-. must trigger immediate manual preview"
+        );
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().cursor_line(),
+            Some(6),
+            "C-g must restore original line 6"
+        );
+
+        // 9. `consult-buffer` (`Alt-b` upgrading `buffer.switch`) with multi-source groups & narrowing (`v `, `b `)!
+        let cb_tasks = app.handle_key(KeyStroke::parse("alt-b").unwrap());
+        app.spawn_tasks(cb_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+        let cb_screen = render_screen(&app, &mut terminal);
+        assert!(
+            cb_screen.contains("Consult Buffer") && cb_screen.contains("── Buffers "),
+            "Alt-b must open multi-source Consult Buffer with group headers:\n{cb_screen}"
+        );
+        // Narrow to Virtual (`v `)
+        app.handle_key(KeyStroke::char('v'));
+        app.handle_key(KeyStroke::char(' '));
+        let v_screen = render_screen(&app, &mut terminal);
+        assert!(
+            v_screen.contains("[narrow: Virtual]") && v_screen.contains("Home Hub"),
+            "Narrowing `v ` must show only Virtual source:\n{v_screen}"
+        );
+        // Backspace widens back to all sources; narrow to `b ` and close with `C-g`
+        app.handle_key(KeyStroke::parse("backspace").unwrap());
+        app.handle_key(KeyStroke::parse("backspace").unwrap());
+        app.handle_key(KeyStroke::char('b'));
+        app.handle_key(KeyStroke::char(' '));
+        let b_screen = render_screen(&app, &mut terminal);
+        assert!(b_screen.contains("[narrow: Buffers]"), "got:\n{b_screen}");
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
+
+        // 10. `PagerView` `/` opens `consult-line` directly!
+        // Switch back from `EditorView` (`Ctrl-q`) -> lands on `PagerView` (`src/beta.rs`)
+        app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "pager"
+        );
+        app.handle_key(KeyStroke::char('/'));
+        match &app.render_snapshot(120, 34).minibuffer {
+            MinibufferRenderData::Vertico { title, .. } => {
+                assert!(title.contains("Consult Line"), "Pager `/` must open Consult Line, got {title}");
+            }
+            other => panic!("expected Consult Line in Pager, got {other:?}"),
+        }
+        app.handle_key(KeyStroke::parse("ctrl-g").unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

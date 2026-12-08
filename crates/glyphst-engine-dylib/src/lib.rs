@@ -4,6 +4,7 @@
 
 pub use glyphst_core;
 pub use glyphst_edit;
+pub use glyphst_plugin_consult;
 pub use glyphst_plugin_editor;
 pub use glyphst_plugin_files;
 pub use glyphst_plugin_git;

@@ -5,6 +5,7 @@ pub mod input;
 pub mod job;
 pub mod keymap;
 pub mod menu;
+pub mod picker;
 pub mod plugin;
 pub mod theme;
 pub mod ui;
@@ -24,12 +25,16 @@ pub use input::{KeyChord, KeyCode, KeyModifiers, KeyStroke};
 pub use job::{CancelFlag, JobId, JobRecord, JobStatus};
 pub use keymap::{BindingPriority, KeyBinding, KeyContext, KeymapBuilder};
 pub use menu::{ContextMenuContributor, ContextMenuItem, ContextMenuSpec, MenuContext};
+pub use picker::{
+    LivePickerItem, LivePickerView, PickerDecision, PickerKeyCtx, PickerSession, PreviewMode,
+    PreviewTarget, PICKER_BUFFER_ID,
+};
 pub use plugin::{
-    ActionResult, AppEvent, AppPlugin, BufferId, EditRouteOutcome, EditTarget, GlobalActionCtx,
-    GlobalPluginHook, JobFuture, JobTaskFn, OpenTarget, PaneId, PluginGroup, PluginRegistrar,
-    PluginView, RenderCtx, TabId, TaskOutcome, TaskRequest, VfsTaskFn, VfsTaskFuture, ViewCommand,
-    ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, VirtualSaveFuture, VirtualSaveHandler,
-    VirtualSaveOutcome, WindowId,
+    ActionResult, AppEvent, AppPlugin, BufferId, BufferSummary, EditRouteOutcome, EditTarget,
+    GlobalActionCtx, GlobalPluginHook, JobFuture, JobTaskFn, OpenTarget, PaneId, PluginGroup,
+    PluginRegistrar, PluginView, RenderCtx, TabId, TaskOutcome, TaskRequest, VfsTaskFn,
+    VfsTaskFuture, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
+    VirtualSaveFuture, VirtualSaveHandler, VirtualSaveOutcome, WindowId,
 };
 pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
 pub use ui::{

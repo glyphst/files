@@ -79,6 +79,7 @@ pub struct PagerView {
     cursor_row: usize,
     scroll_row: usize,
     scroll_col: usize,
+    pending_jump_line: Option<usize>,
     soft_wrap: bool,
     last_content_width: Cell<usize>,
     last_visible_rows: Cell<usize>,
@@ -113,6 +114,7 @@ impl PagerView {
             cursor_row: 0,
             scroll_row: 0,
             scroll_col: 0,
+            pending_jump_line: None,
             soft_wrap: true,
             last_content_width: Cell::new(80),
             last_visible_rows: Cell::new(24),
@@ -143,13 +145,18 @@ impl PagerView {
             Vec::new()
         };
         let max_row = self.lines.len().saturating_sub(1);
-        if self.cursor_row > max_row {
-            self.cursor_row = max_row;
+        if let Some(pending) = self.pending_jump_line.take() {
+            self.cursor_row = pending.min(max_row);
+            self.center_cursor();
+        } else {
+            if self.cursor_row > max_row {
+                self.cursor_row = max_row;
+            }
+            if self.scroll_row > max_row {
+                self.scroll_row = max_row;
+            }
+            self.ensure_cursor_visible();
         }
-        if self.scroll_row > max_row {
-            self.scroll_row = max_row;
-        }
-        self.ensure_cursor_visible();
         self.recompute_matches();
     }
 
@@ -616,12 +623,24 @@ impl PluginView for PagerView {
     }
 
     fn cursor_line(&self) -> Option<usize> {
-        Some(self.cursor_row)
+        Some(self.pending_jump_line.unwrap_or(self.cursor_row))
     }
 
     fn jump_to_line(&mut self, line: usize) {
-        self.cursor_row = line.min(self.max_scroll_row());
-        self.center_cursor();
+        if self.loading {
+            self.pending_jump_line = Some(line);
+        } else {
+            self.cursor_row = line.min(self.max_scroll_row());
+            self.center_cursor();
+        }
+    }
+
+    fn export_buffer_text(&self) -> Option<String> {
+        if self.loading || self.binary_size.is_some() {
+            None
+        } else {
+            Some(self.raw_text.clone())
+        }
     }
 
     fn inline_minibuffer_render(&self, focused: bool) -> Option<EditorRenderData> {

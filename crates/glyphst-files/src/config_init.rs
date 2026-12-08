@@ -381,6 +381,7 @@ serde_json = "1.0"
 {git}
 {which_key}
 {orderless}
+{consult}
 
 [profile.dev]
 opt-level = 1
@@ -398,6 +399,7 @@ debug = false
         git = dep_spec("glyphst-plugin-git"),
         which_key = dep_spec("glyphst-plugin-which-key"),
         orderless = dep_spec("glyphst-plugin-orderless"),
+        consult = dep_spec("glyphst-plugin-consult"),
     );
 
     let cargo_config_content = r#"# Fast Linux linking (uncomment if `clang` and `mold` are installed and not set globally):
@@ -440,6 +442,7 @@ debug = false
     let main_rs_content = format!(
         r#"use anyhow::Result;
 use glyphst_core::{{{core_imports}}};
+use glyphst_plugin_consult::ConsultPlugin;
 use glyphst_plugin_editor::EditorPlugin;
 use glyphst_plugin_files::{{formatters, FilesPlugin, SortBy}};
 use glyphst_plugin_git::GitPlugin;
@@ -489,6 +492,8 @@ use std::time::Duration;
                 .delay(Duration::from_millis(250)),
             // Unload OrderlessPlugin by simply commenting out the next line!
             OrderlessPlugin::default(),
+            // Emacs Consult live-preview search (ripgrep, fd, line, outline, multi-source buffer).
+            ConsultPlugin::default(),
         ))
         .keymap(|km| {{
             // Your custom overrides (always beat plugin defaults):

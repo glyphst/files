@@ -14,6 +14,7 @@ dynamic_linking = ["dep:glyphst-engine-dylib"]
 anyhow.workspace = true
 glyphst-core.workspace = true
 glyphst-engine-dylib = { workspace = true, optional = true }
+glyphst-plugin-consult.workspace = true
 glyphst-plugin-editor.workspace = true
 glyphst-plugin-files.workspace = true
 glyphst-plugin-git.workspace = true

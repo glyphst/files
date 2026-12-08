@@ -234,7 +234,7 @@ impl EditorView {
     fn apply_jump_line(&mut self, line: usize) {
         let pos = self.editor.doc.line_col_to_char(line, 0);
         self.editor.doc.selections_mut().set_single(Selection::point(pos));
-        self.editor.scroll_row = line.saturating_sub(3);
+        self.editor.scroll_row = line.saturating_sub(6);
     }
 }
 

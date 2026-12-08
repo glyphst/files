@@ -10,6 +10,7 @@ members = [
     "crates/glyphst-plugin-git",
     "crates/glyphst-plugin-which-key",
     "crates/glyphst-plugin-orderless",
+    "crates/glyphst-plugin-consult",
     "crates/glyphst-engine-dylib",
     "crates/glyphst-files",
 ]
@@ -52,6 +53,7 @@ glyphst-plugin-editor = { path = "crates/glyphst-plugin-editor" }
 glyphst-plugin-git = { path = "crates/glyphst-plugin-git" }
 glyphst-plugin-which-key = { path = "crates/glyphst-plugin-which-key" }
 glyphst-plugin-orderless = { path = "crates/glyphst-plugin-orderless" }
+glyphst-plugin-consult = { path = "crates/glyphst-plugin-consult" }
 glyphst-engine-dylib = { path = "crates/glyphst-engine-dylib" }
 
 # Bevy-inspired fast incremental dev build profile:

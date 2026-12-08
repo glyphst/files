@@ -57,9 +57,19 @@ pub fn render_workspace_with_images(
         match &snap.minibuffer {
             MinibufferRenderData::Echo { .. } | MinibufferRenderData::InlinePrompt(_) => 1,
             MinibufferRenderData::Vertico { rows, .. } => {
-                // 1 divider/header + 1 prompt + up to 9 candidate rows
-                let vis = rows.len().clamp(1, 9) as u16;
-                (vis + 2).min(area.height / 2)
+                // 1 divider/header + 1 prompt + up to 10 visible candidate/group rows
+                let mut distinct_groups = 0usize;
+                let mut last_g: Option<&str> = None;
+                for r in rows.iter().take(10) {
+                    if let Some(ref g) = r.group
+                        && last_g != Some(g.as_str())
+                    {
+                        distinct_groups += 1;
+                        last_g = Some(g.as_str());
+                    }
+                }
+                let vis = (rows.len() + distinct_groups).clamp(1, 10) as u16;
+                (vis + 2).min(area.height / 2).max(3.min(area.height))
             }
         }
     };
@@ -917,6 +927,8 @@ fn render_minibuffer(
         }
         MinibufferRenderData::Vertico {
             title,
+            status_badge,
+            hint,
             editor,
             rows,
             selected,
@@ -924,140 +936,334 @@ fn render_minibuffer(
         } => {
             frame.render_widget(Clear, area);
             let mini_bg = to_color(theme.resolve_core(ThemeToken::BgStatusBar));
+            let accent2 = to_color(theme.resolve_core(ThemeToken::AccentSecondary));
+            let border_fg = to_color(theme.resolve_core(ThemeToken::BorderSubtle));
             frame.render_widget(Block::default().style(Style::default().bg(mini_bg)), area);
 
             let parts = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1), // thin top separator with count
+                    Constraint::Length(1), // thin top separator with count + badge + hint
                     Constraint::Length(1), // prompt input (Vertico style: prompt on top, C-n moves down!)
                     Constraint::Min(1),    // candidate list
                 ])
                 .split(area);
 
             // Top thin Vertico separator
-            let header_left = format!("── {title} ({}/{}) ", if *total_count == 0 { 0 } else { selected + 1 }, total_count);
-            let header_hint = " C-n/C-p select · Ret run · C-g cancel ──";
-            let fill = (parts[0].width as usize)
-                .saturating_sub(header_left.chars().count() + header_hint.chars().count());
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(header_left, Style::default().fg(accent).bg(mini_bg).add_modifier(Modifier::BOLD)),
-                    Span::styled("─".repeat(fill), Style::default().fg(muted).bg(mini_bg)),
-                    Span::styled(header_hint, Style::default().fg(muted).bg(mini_bg)),
-                ])),
-                parts[0],
+            let header_left = format!(
+                "── {title} ({}/{}) ",
+                if *total_count == 0 { 0 } else { selected + 1 },
+                total_count
             );
+            let badge_str = status_badge
+                .as_ref()
+                .map(|b| format!("[{b}] "))
+                .unwrap_or_default();
+            let header_hint = hint
+                .as_deref()
+                .map(|h| format!(" {h} ──"))
+                .unwrap_or_else(|| " C-n/C-p select · Ret run · C-g cancel ──".to_string());
+            let total_w = parts[0].width as usize;
+            let left_w = UnicodeWidthStr::width(header_left.as_str())
+                + UnicodeWidthStr::width(badge_str.as_str());
+            let hint_w = UnicodeWidthStr::width(header_hint.as_str());
+            let mut hdr_spans = vec![Span::styled(
+                header_left,
+                Style::default()
+                    .fg(accent)
+                    .bg(mini_bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !badge_str.is_empty() {
+                hdr_spans.push(Span::styled(
+                    badge_str,
+                    Style::default()
+                        .fg(leader)
+                        .bg(mini_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            if left_w + hint_w <= total_w {
+                let fill = total_w.saturating_sub(left_w + hint_w);
+                hdr_spans.push(Span::styled(
+                    "─".repeat(fill),
+                    Style::default().fg(muted).bg(mini_bg),
+                ));
+                hdr_spans.push(Span::styled(
+                    header_hint,
+                    Style::default().fg(muted).bg(mini_bg),
+                ));
+            } else {
+                let fill = total_w.saturating_sub(left_w);
+                if fill > 0 {
+                    hdr_spans.push(Span::styled(
+                        "─".repeat(fill),
+                        Style::default().fg(muted).bg(mini_bg),
+                    ));
+                }
+            }
+            frame.render_widget(Paragraph::new(Line::from(hdr_spans)), parts[0]);
 
             render_text_editor(frame, parts[1], editor, theme, meta);
 
             let vis_h = parts[2].height as usize;
-            let scroll = if vis_h == 0 || *selected < vis_h {
-                0
-            } else {
-                selected + 1 - vis_h
-            };
+            if vis_h == 0 || rows.is_empty() {
+                return;
+            }
 
-            let has_shortcuts = rows.iter().any(|r| r.shortcut.is_some());
-            let primary_w: usize = if rows.iter().any(|r| r.primary.contains('→')) {
-                38
-            } else {
-                26
-            };
-            let shortcut_w: usize = if has_shortcuts { 13 } else { 0 };
+            // Compute start candidate index in O(vis_h) so `selected` + its group header are always visible.
+            let sel_clamped = (*selected).min(rows.len() - 1);
+            let start_idx = compute_vertico_start_index(rows, sel_clamped, vis_h);
 
-            let lines: Vec<Line> = rows
-                .iter()
-                .enumerate()
-                .skip(scroll)
-                .take(vis_h)
-                .map(|(i, row): (usize, &VerticoRow)| {
-                    let is_sel = i == *selected;
-                    let rbg = if is_sel { sel_bg } else { mini_bg };
-                    let marker = if is_sel {
-                        "▌"
-                    } else if row.active_mark {
-                        "*"
+            // Collect visible slots (group headers + candidate indices) up to `vis_h` lines.
+            enum VerticoSlot<'a> {
+                Group(&'a str),
+                Item(usize),
+            }
+            let mut slots: Vec<VerticoSlot<'_>> = Vec::with_capacity(vis_h);
+            let mut active_group: Option<&str> = None;
+            for (idx, row) in rows.iter().enumerate().skip(start_idx) {
+                if slots.len() >= vis_h {
+                    break;
+                }
+                if let Some(ref g) = row.group
+                    && active_group != Some(g.as_str())
+                {
+                    if slots.len() + 1 >= vis_h && idx <= sel_clamped {
+                        // Reserve last line for `selected` if needed; otherwise emit group header cleanly.
                     } else {
-                        " "
-                    };
-
-                    let mut spans = vec![
-                        Span::styled(
-                            marker,
-                            Style::default()
-                                .fg(if is_sel { accent } else { leader })
-                                .bg(rbg),
-                        ),
-                        Span::styled(" ", Style::default().bg(rbg)),
-                    ];
-
-                    // Render primary label with Orderless match char highlights!
-                    let base_style = Style::default()
-                        .fg(if is_sel { fg } else { accent })
-                        .bg(rbg)
-                        .add_modifier(if is_sel {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        });
-                    let hl_style = Style::default()
-                        .fg(leader)
-                        .bg(rbg)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-
-                    let truncated_primary = truncate_str(&row.primary, primary_w);
-                    let p_len = truncated_primary.chars().count();
-                    push_highlighted_spans(
-                        &mut spans,
-                        &truncated_primary,
-                        &row.primary_highlights,
-                        base_style,
-                        hl_style,
-                    );
-                    if p_len < primary_w {
-                        spans.push(Span::styled(
-                            " ".repeat(primary_w - p_len),
-                            Style::default().bg(rbg),
-                        ));
+                        slots.push(VerticoSlot::Group(g.as_str()));
                     }
+                    active_group = Some(g.as_str());
+                    if slots.len() >= vis_h {
+                        break;
+                    }
+                }
+                slots.push(VerticoSlot::Item(idx));
+            }
 
-                    // Optional keybinding shortcut pill (Emacs Marginalia style)
-                    if has_shortcuts {
-                        if let Some(ref sc) = row.shortcut {
-                            let pill = format!(" {:<11} ", format!("[{}]", truncate_str(sc, 9)));
-                            spans.push(Span::styled(
-                                pill,
+            let visible_rows: Vec<&VerticoRow> = slots
+                .iter()
+                .filter_map(|s| match s {
+                    VerticoSlot::Item(i) => rows.get(*i),
+                    VerticoSlot::Group(_) => None,
+                })
+                .collect();
+
+            let list_w = parts[2].width as usize;
+            let has_shortcuts = visible_rows.iter().any(|r| r.shortcut.is_some());
+            let any_detail = visible_rows.iter().any(|r| !r.detail.is_empty());
+            let any_tag = visible_rows.iter().any(|r| !r.tag.is_empty());
+            let shortcut_w: usize = if has_shortcuts { 13 } else { 0 };
+            let tag_inner_w: usize = if any_tag {
+                visible_rows
+                    .iter()
+                    .map(|r| r.tag.chars().count())
+                    .max()
+                    .unwrap_or(6)
+                    .clamp(3, 8)
+            } else {
+                0
+            };
+            let tag_col_w: usize = if any_tag { tag_inner_w + 4 } else { 0 };
+
+            let primary_w: usize = if !any_detail {
+                list_w.saturating_sub(2 + shortcut_w + tag_col_w).max(12)
+            } else if visible_rows.iter().any(|r| r.primary.contains('→')) {
+                38.min(list_w.saturating_sub(12))
+            } else {
+                let max_p = visible_rows
+                    .iter()
+                    .map(|r| r.primary.chars().count())
+                    .max()
+                    .unwrap_or(26);
+                let max_cap = ((list_w * 42) / 100).clamp(20, 44);
+                max_p.clamp(18, max_cap)
+            };
+
+            let lines: Vec<Line> = slots
+                .into_iter()
+                .map(|slot| match slot {
+                    VerticoSlot::Group(g) => {
+                        let label = format!(" ── {g} ");
+                        let pad = list_w.saturating_sub(UnicodeWidthStr::width(label.as_str()));
+                        Line::from(vec![
+                            Span::styled(
+                                label,
                                 Style::default()
-                                    .fg(leader)
-                                    .bg(rbg)
+                                    .fg(accent2)
+                                    .bg(mini_bg)
                                     .add_modifier(Modifier::BOLD),
-                            ));
+                            ),
+                            Span::styled(
+                                "─".repeat(pad),
+                                Style::default().fg(border_fg).bg(mini_bg),
+                            ),
+                        ])
+                    }
+                    VerticoSlot::Item(i) => {
+                        let row = &rows[i];
+                        let is_sel = i == sel_clamped;
+                        let rbg = if is_sel { sel_bg } else { mini_bg };
+                        let marker = if is_sel {
+                            "▌"
+                        } else if row.active_mark {
+                            "*"
                         } else {
+                            " "
+                        };
+
+                        let mut spans = vec![
+                            Span::styled(
+                                marker,
+                                Style::default()
+                                    .fg(if is_sel { accent } else { leader })
+                                    .bg(rbg),
+                            ),
+                            Span::styled(" ", Style::default().bg(rbg)),
+                        ];
+
+                        // Render primary label with Orderless/Consult match char highlights!
+                        let base_style = Style::default()
+                            .fg(if is_sel {
+                                fg
+                            } else if any_detail {
+                                accent
+                            } else {
+                                fg
+                            })
+                            .bg(rbg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            });
+                        let hl_style = Style::default()
+                            .fg(leader)
+                            .bg(rbg)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+                        let truncated_primary = truncate_str(&row.primary, primary_w);
+                        let p_len = truncated_primary.chars().count();
+                        push_highlighted_spans(
+                            &mut spans,
+                            &truncated_primary,
+                            &row.primary_highlights,
+                            base_style,
+                            hl_style,
+                        );
+                        if p_len < primary_w {
                             spans.push(Span::styled(
-                                " ".repeat(shortcut_w),
+                                " ".repeat(primary_w - p_len),
                                 Style::default().bg(rbg),
                             ));
                         }
-                    }
 
-                    let tag_str = format!(" [{:<6}] ", truncate_str(&row.tag, 6));
-                    let used_w = 2 + primary_w + shortcut_w + tag_str.chars().count();
-                    let avail_detail = (parts[2].width as usize).saturating_sub(used_w);
-                    let detail_str = truncate_str(&row.detail, avail_detail);
-                    let pad = avail_detail.saturating_sub(detail_str.chars().count());
+                        // Optional keybinding shortcut or Marginalia annotation pill
+                        if has_shortcuts {
+                            if let Some(ref sc) = row.shortcut {
+                                let pill =
+                                    format!(" {:<11} ", format!("[{}]", truncate_str(sc, 9)));
+                                spans.push(Span::styled(
+                                    pill,
+                                    Style::default()
+                                        .fg(leader)
+                                        .bg(rbg)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            } else {
+                                spans.push(Span::styled(
+                                    " ".repeat(shortcut_w),
+                                    Style::default().bg(rbg),
+                                ));
+                            }
+                        }
 
-                    spans.push(Span::styled(tag_str, Style::default().fg(muted).bg(rbg)));
-                    spans.push(Span::styled(detail_str, Style::default().fg(fg).bg(rbg)));
-                    if pad > 0 {
-                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(rbg)));
+                        if any_tag {
+                            let tag_str = if row.tag.is_empty() {
+                                " ".repeat(tag_col_w)
+                            } else {
+                                format!(
+                                    " [{:<w$}] ",
+                                    truncate_str(&row.tag, tag_inner_w),
+                                    w = tag_inner_w
+                                )
+                            };
+                            spans.push(Span::styled(tag_str, Style::default().fg(muted).bg(rbg)));
+                        }
+
+                        if any_detail {
+                            let used_w = 2 + primary_w + shortcut_w + tag_col_w;
+                            let avail_detail = list_w.saturating_sub(used_w);
+                            let detail_str = truncate_str(&row.detail, avail_detail);
+                            let d_len = detail_str.chars().count();
+                            let detail_base = Style::default().fg(fg).bg(rbg);
+                            push_highlighted_spans(
+                                &mut spans,
+                                &detail_str,
+                                &row.detail_highlights,
+                                detail_base,
+                                hl_style,
+                            );
+                            let pad = avail_detail.saturating_sub(d_len);
+                            if pad > 0 {
+                                spans.push(Span::styled(
+                                    " ".repeat(pad),
+                                    Style::default().bg(rbg),
+                                ));
+                            }
+                        }
+                        Line::from(spans)
                     }
-                    Line::from(spans)
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), parts[2]);
         }
     }
+}
+
+fn compute_vertico_start_index(rows: &[VerticoRow], selected: usize, vis_h: usize) -> usize {
+    if vis_h == 0 || selected == 0 {
+        return 0;
+    }
+    // Check if `0..=selected` fits inside `vis_h` including group headers.
+    let mut lines_from_zero = 0usize;
+    let mut last_g: Option<&str> = None;
+    for row in rows.iter().take(selected + 1) {
+        if let Some(ref g) = row.group
+            && last_g != Some(g.as_str())
+        {
+            lines_from_zero += 1;
+            last_g = Some(g.as_str());
+        }
+        lines_from_zero += 1;
+        if lines_from_zero > vis_h {
+            break;
+        }
+    }
+    if lines_from_zero <= vis_h {
+        return 0;
+    }
+
+    // Walk backwards from `selected` to find the earliest `start` fitting in `vis_h`.
+    let mut start = selected;
+    let mut used = 1 + usize::from(rows[selected].group.is_some());
+    while start > 0 {
+        let prev = start - 1;
+        let same_group = rows[prev].group == rows[start].group;
+        // Adding `prev` costs 1 row, plus 1 header only if `prev` introduces a different group.
+        let delta = if same_group {
+            1
+        } else {
+            1 + usize::from(rows[prev].group.is_some())
+        };
+        if used + delta > vis_h {
+            break;
+        }
+        used += delta;
+        start = prev;
+    }
+    start
 }
 
 fn push_highlighted_spans(
@@ -1894,8 +2100,12 @@ fn render_text_editor(
     let muted = to_color(theme.resolve_core(ThemeToken::FgMuted));
     let border_subtle = to_color(theme.resolve_core(ThemeToken::BorderSubtle));
     let sel_bg = to_color(theme.resolve_core(ThemeToken::BgSelection));
-    let cur_line_bg = if ed.focused && !ed.single_line {
-        to_color(theme.resolve_core(ThemeToken::BgElevated))
+    let cur_line_bg = if !ed.single_line {
+        to_color(theme.resolve_core(if ed.focused {
+            ThemeToken::BgElevated
+        } else {
+            ThemeToken::BgSelectionInactive
+        }))
     } else {
         bg
     };
@@ -2853,5 +3063,70 @@ mod tests {
         assert!(line.contains("1: proj"), "missing Tab 1: {line:?}");
         assert!(line.contains("Syncing"), "missing Syncing tray badge: {line:?}");
         assert!(line.ends_with("17:45 "), "clock should sit flush right: {line:?}");
+    }
+
+    #[test]
+    fn vertico_renders_consult_groups_status_badge_and_detail_highlights_with_scrolling() {
+        let backend = TestBackend::new(100, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = themes::catppuccin_mocha();
+        let mut meta = RenderFrameMeta { cursor_shape: None };
+
+        let rows: Vec<VerticoRow> = (0..8)
+            .map(|i| VerticoRow {
+                primary: format!("item-{i}"),
+                tag: if i < 4 { "buf".into() } else { "file".into() },
+                detail: format!("detail match-{i} text"),
+                shortcut: None,
+                group: Some(if i < 4 { "Buffers".into() } else { "Project".into() }),
+                primary_highlights: vec![(0, 4)],
+                detail_highlights: vec![(7, 12)],
+                active_mark: i == 0,
+            })
+            .collect();
+
+        let mini = MinibufferRenderData::Vertico {
+            title: "Consult Buffer [orderless]".into(),
+            status_badge: Some("narrow: Project".into()),
+            hint: Some("Ret open · M-o split · C-g cancel".into()),
+            editor: EditorRenderData {
+                lines: vec!["p match".into()],
+                scroll_row: 0,
+                scroll_col: 0,
+                cursor: (0, 7),
+                extra_cursors: vec![],
+                cursor_shape: CursorShape::Bar,
+                selections: vec![],
+                highlights: vec![],
+                gutter_marks: vec![],
+                hints: vec![],
+                mode_label: "MODERN".into(),
+                mode_token: ThemeToken::ModeNormal,
+                single_line: true,
+                show_line_numbers: false,
+                soft_wrap: false,
+                prompt: Some("Switch to: ".into()),
+                placeholder: None,
+                focused: true,
+            },
+            rows,
+            selected: 6,
+            total_count: 8,
+        };
+
+        terminal
+            .draw(|f| render_minibuffer(f, f.area(), &mini, &theme, &mut meta))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("[narrow: Project]"), "missing status badge:\n{screen}");
+        assert!(screen.contains("── Project "), "missing Project group header:\n{screen}");
+        assert!(screen.contains("▌ item-6"), "selected row item-6 must stay visible:\n{screen}");
+        assert!(screen.contains("detail match-6"), "detail text must render:\n{screen}");
     }
 }

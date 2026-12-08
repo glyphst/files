@@ -194,12 +194,17 @@ impl KeymapEngine {
             }
         }
 
+        let mut exact_unbound = false;
         if let Some((_, _, _, b)) = best_exact {
-            self.pending.clear();
-            return match &b.action {
-                Some(act) => KeyDispatch::Matched(act.clone()),
-                None => KeyDispatch::Unbound,
-            };
+            match &b.action {
+                Some(act) => {
+                    self.pending.clear();
+                    return KeyDispatch::Matched(act.clone());
+                }
+                None => {
+                    exact_unbound = true;
+                }
+            }
         }
 
         // Build Which-Key hints from resolved active bindings so overrides, context rules,
@@ -260,7 +265,11 @@ impl KeymapEngine {
         }
 
         self.pending.clear();
-        KeyDispatch::NoMatch
+        if exact_unbound {
+            KeyDispatch::Unbound
+        } else {
+            KeyDispatch::NoMatch
+        }
     }
 }
 
@@ -290,6 +299,9 @@ fn format_group_label(stroke: KeyStroke, namespaces: &[String]) -> String {
         "f" => "+files".into(),
         "m" => "+mode".into(),
         "r" => "+reload".into(),
+        "s" => "+search".into(),
+        "c" => "+consult".into(),
+        "M-g" => "+goto".into(),
         "TAB" => "+tab".into(),
         _ => "+prefix".into(),
     }

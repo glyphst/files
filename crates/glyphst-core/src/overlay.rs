@@ -3,23 +3,162 @@ use crate::workspace::BufferInfo;
 use glyphst_edit::TextEditorState;
 use glyphst_sdk::{
     ActionInvocation, ActionMeta, BufferId, CompletionCandidate, CompletionMatch,
-    CompletionMatcher, ContextMenuSpec, EditorRenderData, JobRecord, PickerItem, PickerSpec,
-    TransientSpec,
+    CompletionMatcher, ContextMenuSpec, EditorRenderData, JobRecord, LivePickerItem,
+    LivePickerView, PickerItem, PickerSession, PickerSpec, PreviewMode, PreviewTarget,
+    TransientSpec, Uri, WindowId,
 };
 use serde_json::json;
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// Shell-owned interactive overlays.
-/// `CommandPalette`, `BufferSwitcher`, `KeyInspector`, and `Picker` all render bottom-anchored as
-/// Emacs Vertico Minibuffers filtered by the active `CompletionMatcher` (e.g. `OrderlessPlugin`);
+/// `CommandPalette`, `BufferSwitcher`, `KeyInspector`, `Picker`, and `LivePicker` all render bottom-anchored
+/// as Emacs Vertico Minibuffers filtered by the active `CompletionMatcher` (e.g. `OrderlessPlugin`);
 /// `Transient` docks cleanly at the bottom above the modeline; `ContextMenu` and `JobManager` render as popups.
 pub enum ActiveOverlay {
     CommandPalette(CommandPaletteState),
     BufferSwitcher(BufferSwitcherState),
     KeyInspector(KeyInspectorState),
     Picker(PickerState),
+    LivePicker(Box<LivePickerState>),
     ContextMenu(ContextMenuState),
     JobManager(JobOverlayState),
     Transient(TransientState),
+}
+
+/// Snapshot & lifecycle manager for Emacs Consult-style live candidate previews in the active window.
+pub struct LivePreviewController {
+    pub orig_tab: usize,
+    pub orig_window: WindowId,
+    pub orig_buffer: BufferId,
+    pub orig_cursor_line: Option<usize>,
+    /// Original cursor lines of pre-existing buffers temporarily scrolled during preview.
+    pub saved_buffer_lines: HashMap<BufferId, Option<usize>>,
+    /// Temporary preview buffers created exclusively for preview (LRU-capped, pruned on cancel/commit).
+    pub temp_buffers: Vec<BufferId>,
+    /// Reuse map `(uri, preferred_view)` -> temporary preview `BufferId`.
+    pub temp_by_uri: HashMap<(Uri, Option<String>), BufferId>,
+    /// Currently displayed preview target (avoids redundant reloads when unchanged).
+    pub applied: Option<PreviewTarget>,
+    /// Debounced preview scheduled to fire at `Instant`.
+    pub pending: Option<(PreviewTarget, Instant)>,
+}
+
+impl LivePreviewController {
+    pub fn new(
+        orig_tab: usize,
+        orig_window: WindowId,
+        orig_buffer: BufferId,
+        orig_cursor_line: Option<usize>,
+    ) -> Self {
+        Self {
+            orig_tab,
+            orig_window,
+            orig_buffer,
+            orig_cursor_line,
+            saved_buffer_lines: HashMap::new(),
+            temp_buffers: Vec::new(),
+            temp_by_uri: HashMap::new(),
+            applied: None,
+            pending: None,
+        }
+    }
+
+    pub fn is_temp(&self, bid: BufferId) -> bool {
+        self.temp_buffers.contains(&bid)
+    }
+}
+
+/// Active plugin-driven interactive Vertico / Consult minibuffer session.
+pub struct LivePickerState {
+    pub session: Box<dyn PickerSession>,
+    pub input: TextEditorState,
+    pub selected: usize,
+    pub preview_mode: PreviewMode,
+    pub preview: Option<LivePreviewController>,
+    pub cached_view: LivePickerView,
+}
+
+impl LivePickerState {
+    pub fn new(
+        session: Box<dyn PickerSession>,
+        scheme_id: &str,
+        preview: Option<LivePreviewController>,
+        matcher: &dyn CompletionMatcher,
+    ) -> Self {
+        let initial = session.initial_input();
+        let preview_mode = session.preview_mode();
+        let input = TextEditorState::single_line(&initial, scheme_id)
+            .with_prompt(session.prompt())
+            .with_placeholder(session.placeholder());
+        let cached_view = session.view(&initial, matcher);
+        let initial_sel = cached_view
+            .initial_selected
+            .unwrap_or(0)
+            .min(cached_view.items.len().saturating_sub(1));
+        Self {
+            session,
+            input,
+            selected: initial_sel,
+            preview_mode,
+            preview,
+            cached_view,
+        }
+    }
+
+    pub fn query(&self) -> String {
+        self.input.doc.text()
+    }
+
+    pub fn cursor_at_end(&self) -> bool {
+        self.input.doc.selections().primary().head >= self.input.doc.len_chars()
+    }
+
+    pub fn refresh_view(&mut self, matcher: &dyn CompletionMatcher, reset_selection: bool) {
+        let q = self.input.doc.text();
+        self.cached_view = self.session.view(&q, matcher);
+        let len = self.cached_view.items.len();
+        if len == 0 {
+            self.selected = 0;
+        } else if reset_selection {
+            self.selected = self
+                .cached_view
+                .initial_selected
+                .unwrap_or(0)
+                .min(len.saturating_sub(1));
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.cached_view.items.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    pub fn selected_item(&self) -> Option<&LivePickerItem> {
+        self.cached_view.items.get(self.selected)
+    }
+
+    pub fn selected_preview(&self) -> Option<PreviewTarget> {
+        self.selected_item().and_then(|item| item.preview.clone())
+    }
+
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        let session_wake = self.session.next_wakeup();
+        let preview_wake = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.pending.as_ref().map(|(_, at)| *at));
+        match (session_wake, preview_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 pub struct TransientState {
@@ -335,10 +474,14 @@ pub struct VerticoRow {
     pub primary: String,
     pub tag: String,
     pub detail: String,
-    /// Optional active keybinding shortcut pill rendered in Vertico (Emacs Marginalia style).
+    /// Optional active keybinding shortcut or Marginalia annotation pill rendered in Vertico.
     pub shortcut: Option<String>,
+    /// Optional Consult source/section group header (e.g. `"Buffers"`, `"Recent"`, `"Project"`).
+    pub group: Option<String>,
     /// Matched char ranges `(start, end)` inside `primary` for Orderless match highlighting.
     pub primary_highlights: Vec<(usize, usize)>,
+    /// Matched char ranges `(start, end)` inside `detail` for search/Orderless match highlighting.
+    pub detail_highlights: Vec<(usize, usize)>,
     pub active_mark: bool,
 }
 
@@ -352,6 +495,8 @@ pub enum MinibufferRenderData {
     InlinePrompt(EditorRenderData),
     Vertico {
         title: String,
+        status_badge: Option<String>,
+        hint: Option<String>,
         editor: EditorRenderData,
         rows: Vec<VerticoRow>,
         selected: usize,

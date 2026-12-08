@@ -430,6 +430,55 @@ impl Workspace {
         self.touch_mru(id);
     }
 
+    /// Insert a temporary preview buffer without polluting `mru_buffers` (Emacs Consult preview).
+    pub fn insert_preview_buffer(&mut self, id: BufferId, view: Box<dyn PluginView>) {
+        self.buffers.insert(id, view);
+    }
+
+    /// Remove a temporary preview buffer from `buffers` and `mru_buffers`.
+    pub fn remove_preview_buffer(&mut self, id: BufferId) {
+        self.buffers.remove(&id);
+        self.mru_buffers.retain(|b| *b != id);
+    }
+
+    /// Swap a window's active buffer directly without mutating `back_stack`, `forward_stack`, or MRU.
+    pub fn set_window_buffer_raw(
+        &mut self,
+        tab_idx: usize,
+        win_id: WindowId,
+        buf_id: BufferId,
+    ) -> bool {
+        if !self.buffers.contains_key(&buf_id) {
+            return false;
+        }
+        if let Some(tab) = self.tabs.get_mut(tab_idx)
+            && let Some(win) = tab.windows.get_mut(&win_id)
+        {
+            win.active_buffer = buf_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Locate a live (non-temporary) buffer for `uri`, optionally matching `preferred_view`.
+    pub fn find_real_buffer_by_uri(
+        &self,
+        uri: &Uri,
+        preferred_view: Option<&str>,
+        exclude: &[BufferId],
+    ) -> Option<BufferId> {
+        self.mru_buffers.iter().copied().find(|bid| {
+            !exclude.contains(bid)
+                && self.buffers.get(bid).is_some_and(|v| {
+                    v.uri() == *uri
+                        && preferred_view
+                            .map(|pv| v.view_type() == pv)
+                            .unwrap_or(true)
+                })
+        })
+    }
+
     pub fn touch_mru(&mut self, id: BufferId) {
         self.mru_buffers.retain(|b| *b != id);
         self.mru_buffers.insert(0, id);

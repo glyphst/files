@@ -10,6 +10,7 @@ crate-type = ["dylib"]
 [dependencies]
 glyphst-core.workspace = true
 glyphst-edit.workspace = true
+glyphst-plugin-consult.workspace = true
 glyphst-plugin-editor.workspace = true
 glyphst-plugin-files.workspace = true
 glyphst-plugin-git.workspace = true

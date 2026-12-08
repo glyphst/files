@@ -1,0 +1,13 @@
+[package]
+name = "glyphst-plugin-consult"
+version.workspace = true
+edition.workspace = true
+description = "Emacs Consult-inspired live-preview search, async ripgrep/fd, multi-source buffer switcher, outline & export plugin for glyphst-files"
+
+[dependencies]
+glyphst-sdk.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+glyphst-plugin-orderless.workspace = true

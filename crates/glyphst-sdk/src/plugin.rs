@@ -5,6 +5,7 @@ use crate::input::KeyStroke;
 use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
+use crate::picker::PickerSession;
 use crate::theme::ThemeToken;
 use crate::ui::{
     AppEntry, DockOverlay, EditorRenderData, FocusId, GutterMarkKind, ShellChromeConfig, UiNode,
@@ -286,6 +287,8 @@ pub enum ViewCommand {
     OpenTransient(TransientSpec),
     /// Open a bottom Vertico / Orderless fuzzy picker overlay.
     OpenPicker(PickerSpec),
+    /// Open a plugin-driven live interactive Vertico / Consult picker session with async search & live preview.
+    OpenLivePicker(Box<dyn PickerSession>),
     /// Request the Shell to assemble & open a context menu (combining view items + global contributors!).
     OpenContextMenu {
         base: ContextMenuSpec,
@@ -401,6 +404,10 @@ impl ViewCtx {
 
     pub fn open_picker(&mut self, spec: PickerSpec) {
         self.commands.push(ViewCommand::OpenPicker(spec));
+    }
+
+    pub fn open_live_picker(&mut self, session: Box<dyn PickerSession>) {
+        self.commands.push(ViewCommand::OpenLivePicker(session));
     }
 
     pub fn emit_event(&mut self, event: AppEvent) {
@@ -651,14 +658,27 @@ pub trait ViewFactory: Send + Sync {
     ) -> Box<dyn PluginView>;
 }
 
+/// Lightweight descriptor of a live workspace buffer exposed to decoupled plugins (e.g. `ConsultPlugin`).
+#[derive(Debug, Clone)]
+pub struct BufferSummary {
+    pub id: BufferId,
+    pub view_type: String,
+    pub title: String,
+    pub uri: Uri,
+    pub dirty: bool,
+    pub active_in_focused_window: bool,
+}
+
 /// Context passed to `GlobalPluginHook::handle_action` so decoupled plugins can act on the active view.
 pub struct GlobalActionCtx<'a> {
+    pub active_buffer_id: Option<BufferId>,
     pub active_view_type: Option<&'a str>,
     pub active_uri: Option<&'a Uri>,
     pub active_hovered_uri: Option<&'a Uri>,
     pub active_selected_uris: &'a [Uri],
     pub active_cursor_line: Option<usize>,
     pub active_buffer_text: Option<&'a str>,
+    pub open_buffers: &'a [BufferSummary],
     pub ctx: &'a mut ViewCtx,
 }
 
@@ -761,3 +781,5 @@ impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6);
 impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7);
+impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8);
+impl_plugin_group_tuple!(P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9);

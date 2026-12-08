@@ -1034,6 +1034,7 @@ version = "0.1.0"
 dependencies = [
  "glyphst-core",
  "glyphst-edit",
+ "glyphst-plugin-consult",
  "glyphst-plugin-editor",
  "glyphst-plugin-files",
  "glyphst-plugin-git",
@@ -1050,6 +1051,7 @@ dependencies = [
  "anyhow",
  "glyphst-core",
  "glyphst-engine-dylib",
+ "glyphst-plugin-consult",
  "glyphst-plugin-editor",
  "glyphst-plugin-files",
  "glyphst-plugin-git",
@@ -1058,6 +1060,16 @@ dependencies = [
  "glyphst-sdk",
  "glyphst-ui-tui",
  "ratatui",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyphst-plugin-consult"
+version = "0.1.0"
+dependencies = [
+ "glyphst-plugin-orderless",
+ "glyphst-sdk",
  "serde_json",
  "tokio",
 ]
