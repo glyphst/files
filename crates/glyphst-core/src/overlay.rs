@@ -4,8 +4,8 @@ use glyphst_edit::TextEditorState;
 use glyphst_sdk::{
     ActionInvocation, ActionMeta, BufferId, CompletionCandidate, CompletionMatch,
     CompletionMatcher, ContextMenuSpec, EditorRenderData, JobRecord, LivePickerItem,
-    LivePickerView, PickerItem, PickerSession, PickerSpec, PreviewMode, PreviewTarget,
-    TransientSpec, Uri, WindowId,
+    LivePickerView, PickerItem, PickerLayout, PickerSession, PickerSpec, PreviewMode,
+    PreviewTarget, TransientSpec, Uri, WindowId,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -501,6 +501,7 @@ pub enum MinibufferRenderData {
         rows: Vec<VerticoRow>,
         selected: usize,
         total_count: usize,
+        layout: PickerLayout,
     },
 }
 

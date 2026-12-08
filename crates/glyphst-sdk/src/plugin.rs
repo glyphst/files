@@ -5,7 +5,7 @@ use crate::input::KeyStroke;
 use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
-use crate::picker::PickerSession;
+use crate::picker::{PickerLayoutResolver, PickerSession};
 use crate::theme::ThemeToken;
 use crate::ui::{
     AppEntry, DockOverlay, EditorRenderData, FocusId, GutterMarkKind, ShellChromeConfig, UiNode,
@@ -850,6 +850,7 @@ pub trait PluginRegistrar {
     fn register_hook(&mut self, hook: Box<dyn GlobalPluginHook>);
     fn register_context_menu_contributor(&mut self, contributor: ContextMenuContributor);
     fn register_completion_matcher(&mut self, matcher: Arc<dyn CompletionMatcher>);
+    fn register_picker_layout_resolver(&mut self, resolver: Arc<dyn PickerLayoutResolver>);
 }
 
 /// Top-level modular plugin trait (Bevy-inspired).

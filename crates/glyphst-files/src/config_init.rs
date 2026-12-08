@@ -381,6 +381,7 @@ serde_json = "1.0"
 {git}
 {which_key}
 {orderless}
+{vertico_multiform}
 {consult}
 {zoxide}
 {diskusage}
@@ -402,6 +403,7 @@ debug = false
         git = dep_spec("glyphst-plugin-git"),
         which_key = dep_spec("glyphst-plugin-which-key"),
         orderless = dep_spec("glyphst-plugin-orderless"),
+        vertico_multiform = dep_spec("glyphst-plugin-vertico-multiform"),
         consult = dep_spec("glyphst-plugin-consult"),
         zoxide = dep_spec("glyphst-plugin-zoxide"),
         diskusage = dep_spec("glyphst-plugin-diskusage"),
@@ -455,6 +457,7 @@ use glyphst_plugin_files::{{formatters, FilesPlugin, SortBy}};
 use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_terminal::TerminalPlugin;
+use glyphst_plugin_vertico_multiform::VerticoMultiformPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{{
@@ -501,6 +504,8 @@ use std::time::Duration;
                 .delay(Duration::from_millis(250)),
             // Unload OrderlessPlugin by simply commenting out the next line!
             OrderlessPlugin::default(),
+            // Emacs vertico-multiform layout rules (try `VerticoMultiformPlugin::adaptive_consult()`!).
+            VerticoMultiformPlugin::default(),
             // Emacs Consult live-preview search (ripgrep, fd, line, outline, multi-source buffer).
             ConsultPlugin::default(),
             // Pure-Rust Zoxide frecency jump (Auto prioritizes managed DB if present, else reuses system db.zo).

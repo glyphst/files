@@ -1,4 +1,5 @@
 use crate::completion::CompletionMatcher;
+use crate::icons::TerminalCaps;
 use crate::input::KeyStroke;
 use crate::plugin::{BufferId, OpenTarget, TaskRequest, ViewCommand, ViewMessage};
 use crate::uri::Uri;
@@ -17,6 +18,105 @@ pub enum PreviewMode {
     Manual,
     /// Disable live candidate preview completely.
     Disabled,
+}
+
+/// Placement / multiform layout strategy for a Vertico / Consult picker (Emacs `vertico-multiform` style).
+///
+/// Frontend-agnostic: TUI resolves aspect ratio from `TerminalCaps::is_landscape` (real cell pixel
+/// dimensions or 1:2 fallback), while a future GUI frontend can resolve directly from logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerLayout {
+    /// Standard compact bottom-docked Vertico minibuffer (prompt + up to 10 candidate rows).
+    #[default]
+    Bottom,
+    /// Dedicated left side-pane beside the live preview workspace.
+    Left {
+        /// Percentage of workspace width (`20..=80`, default `50`).
+        width_percent: u16,
+    },
+    /// Dedicated right side-pane beside the live preview workspace.
+    Right {
+        /// Percentage of workspace width (`20..=80`, default `50`).
+        width_percent: u16,
+    },
+    /// Emacs `vertico-multiform` adaptive split:
+    /// - Landscape (`visual_width > visual_height`) -> left-right split (picker on Left, preview on Right)
+    /// - Portrait / square (`visual_width <= visual_height`) -> top-down split (preview on Top, picker on Bottom)
+    Adaptive {
+        /// Side-pane width percentage in landscape mode (`20..=80`, default `50`).
+        side_width_percent: u16,
+        /// Bottom-pane height percentage in portrait mode (`20..=75`, default `45`).
+        bottom_height_percent: u16,
+    },
+}
+
+impl PickerLayout {
+    /// Left-right split with picker on the left (50% width) and preview on the right.
+    pub const fn left() -> Self {
+        Self::Left { width_percent: 50 }
+    }
+
+    /// Left-right split with preview on the left and picker on the right (50% width).
+    pub const fn right() -> Self {
+        Self::Right { width_percent: 50 }
+    }
+
+    /// Adaptive Vertico multiform layout: 50/50 left-right when width > height, else 55/45 top-down.
+    pub const fn adaptive() -> Self {
+        Self::Adaptive {
+            side_width_percent: 50,
+            bottom_height_percent: 45,
+        }
+    }
+
+    /// Adaptive Vertico multiform layout with explicit side-pane width % and portrait bottom height %.
+    pub const fn adaptive_with(side_width_percent: u16, bottom_height_percent: u16) -> Self {
+        Self::Adaptive {
+            side_width_percent,
+            bottom_height_percent,
+        }
+    }
+}
+
+/// Context passed to a [`PickerLayoutResolver`] (Emacs `vertico-multiform` style) to decide
+/// how an active Vertico minibuffer or picker should be laid out for the current viewport.
+#[derive(Debug, Clone, Copy)]
+pub struct PickerLayoutContext<'a> {
+    /// Stable picker identifier:
+    /// - Core overlays: `"cmd.palette"`, `"buffer.switch"`, `"help.which_key"`, `"picker"`
+    /// - Plugin `LivePicker` sessions: `PickerSession::id()` (e.g. `"consult.ripgrep"`,
+    ///   `"consult.line"`, `"consult.line_multi"`, `"consult.outline"`, `"consult.fd"`,
+    ///   `"consult.buffer"`, `"consult.recent"`, `"consult.goto_line"`, `"zoxide.jump"`).
+    pub picker_id: &'a str,
+    /// Layout requested by the picker session itself (`PickerSession::layout()`).
+    pub default_layout: PickerLayout,
+    /// Current viewport width in columns (or logical units).
+    pub viewport_width: u16,
+    /// Current viewport height in rows (or logical units).
+    pub viewport_height: u16,
+    /// Active terminal capabilities (including `cell_size_px` and `is_landscape(...)`).
+    pub terminal_caps: &'a TerminalCaps,
+}
+
+/// Pluggable Vertico layout resolver registered by plugins such as `VerticoMultiformPlugin`.
+pub trait PickerLayoutResolver: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn resolve(&self, ctx: &PickerLayoutContext<'_>) -> PickerLayout;
+}
+
+/// Default kernel resolver used when no multiform layout plugin is registered:
+/// honors each picker session's `default_layout` (`PickerLayout::Bottom` by default).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultPickerLayoutResolver;
+
+impl PickerLayoutResolver for DefaultPickerLayoutResolver {
+    fn id(&self) -> &'static str {
+        "default"
+    }
+
+    fn resolve(&self, ctx: &PickerLayoutContext<'_>) -> PickerLayout {
+        ctx.default_layout
+    }
 }
 
 /// Live candidate preview target applied temporarily to the active window and unwound on cancel (`C-g`).
@@ -200,6 +300,11 @@ pub trait PickerSession: Send {
     /// Debounce delay before applying automatic preview on candidate movement (`Duration::ZERO` = instant).
     fn preview_debounce(&self) -> Duration {
         Duration::ZERO
+    }
+
+    /// Preferred Vertico multiform layout for this picker session (defaults to compact `Bottom`).
+    fn layout(&self) -> PickerLayout {
+        PickerLayout::Bottom
     }
 
     /// Invoked once right after the picker opens to start any initial async enumeration.

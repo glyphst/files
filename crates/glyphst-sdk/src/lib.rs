@@ -26,7 +26,8 @@ pub use job::{CancelFlag, JobId, JobRecord, JobStatus};
 pub use keymap::{BindingPriority, KeyBinding, KeyContext, KeymapBuilder};
 pub use menu::{ContextMenuContributor, ContextMenuItem, ContextMenuSpec, MenuContext};
 pub use picker::{
-    LivePickerItem, LivePickerView, PickerDecision, PickerKeyCtx, PickerSession, PreviewMode,
+    DefaultPickerLayoutResolver, LivePickerItem, LivePickerView, PickerDecision, PickerKeyCtx,
+    PickerLayout, PickerLayoutContext, PickerLayoutResolver, PickerSession, PreviewMode,
     PreviewTarget, PICKER_BUFFER_ID,
 };
 pub use plugin::{

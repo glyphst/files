@@ -10,6 +10,7 @@ members = [
     "crates/glyphst-plugin-git",
     "crates/glyphst-plugin-which-key",
     "crates/glyphst-plugin-orderless",
+    "crates/glyphst-plugin-vertico-multiform",
     "crates/glyphst-plugin-consult",
     "crates/glyphst-plugin-zoxide",
     "crates/glyphst-plugin-diskusage",
@@ -59,6 +60,7 @@ glyphst-plugin-editor = { path = "crates/glyphst-plugin-editor" }
 glyphst-plugin-git = { path = "crates/glyphst-plugin-git" }
 glyphst-plugin-which-key = { path = "crates/glyphst-plugin-which-key" }
 glyphst-plugin-orderless = { path = "crates/glyphst-plugin-orderless" }
+glyphst-plugin-vertico-multiform = { path = "crates/glyphst-plugin-vertico-multiform" }
 glyphst-plugin-consult = { path = "crates/glyphst-plugin-consult" }
 glyphst-plugin-zoxide = { path = "crates/glyphst-plugin-zoxide" }
 glyphst-plugin-diskusage = { path = "crates/glyphst-plugin-diskusage" }

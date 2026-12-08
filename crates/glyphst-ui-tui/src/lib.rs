@@ -6,7 +6,9 @@ pub mod runner;
 pub mod terminal;
 
 pub use image_cache::ImageManager;
-pub use renderer::{render_workspace, render_workspace_with_images};
+pub use renderer::{
+    render_workspace, render_workspace_with_images, resolve_vertico_dock, ResolvedVerticoDock,
+};
 pub use runner::{run_tui, TuiExit};
 pub use terminal::detect_terminal_caps;
 

@@ -12,6 +12,10 @@ pub struct TerminalCaps {
     pub kitty_graphics: bool,
     pub hyperlinks_osc8: bool,
     pub nerd_icons: bool,
+    /// Optional queried pixel size `(width_px, height_px)` of a single terminal character cell.
+    /// Used by adaptive layouts (e.g. `PickerLayout::Adaptive`) to compare true visual width vs height.
+    #[serde(default)]
+    pub cell_size_px: Option<(u16, u16)>,
 }
 
 impl Default for TerminalCaps {
@@ -24,7 +28,21 @@ impl Default for TerminalCaps {
             kitty_graphics: false,
             hyperlinks_osc8: true,
             nerd_icons: true,
+            cell_size_px: None,
         }
+    }
+}
+
+impl TerminalCaps {
+    /// Returns `true` when the viewport's visual width strictly exceeds its visual height
+    /// (matching Emacs `(> (frame-pixel-width) (frame-pixel-height))`).
+    /// Uses queried terminal font cell dimensions when available, else standard `1:2` monospace ratio.
+    pub fn is_landscape(&self, cols: u16, rows: u16) -> bool {
+        let (cw, ch) = match self.cell_size_px {
+            Some((w, h)) if w > 0 && h > 0 => (u32::from(w), u32::from(h)),
+            _ => (1, 2),
+        };
+        u32::from(cols) * cw > u32::from(rows) * ch
     }
 }
 

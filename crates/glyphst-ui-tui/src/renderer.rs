@@ -5,8 +5,8 @@ use glyphst_core::{
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, GutterMarkKind, JobStatus,
-    LayoutSize, ListRow, ModelineStyle, RowElement, RowMarkStyle, TerminalCaps, TerminalRenderData,
-    Theme, ThemeToken, TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
+    LayoutSize, ListRow, ModelineStyle, PickerLayout, RowElement, RowMarkStyle, TerminalCaps,
+    TerminalRenderData, Theme, ThemeToken, TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -34,6 +34,63 @@ pub fn render_workspace(frame: &mut Frame, snap: &WorkspaceRenderSnapshot) -> Re
     render_workspace_with_images(frame, snap, None)
 }
 
+/// Concrete Vertico docking placement resolved from [`PickerLayout`] + viewport aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedVerticoDock {
+    /// Standard compact bottom minibuffer (prompt + up to 10 candidate rows).
+    BottomCompact,
+    /// Top-down split pane (live preview workspace on top, Vertico on bottom).
+    BottomSplit { height_percent: u16 },
+    /// Left-right split pane (Vertico on left, live preview workspace on right).
+    Left { width_percent: u16 },
+    /// Right-left split pane (live preview workspace on left, Vertico on right).
+    Right { width_percent: u16 },
+}
+
+/// Resolve a frontend-agnostic [`PickerLayout`] for `area` and `caps`.
+pub fn resolve_vertico_dock(
+    layout: PickerLayout,
+    area: Rect,
+    caps: &TerminalCaps,
+) -> ResolvedVerticoDock {
+    let can_side_split = area.width >= 44 && area.height >= 6;
+    match layout {
+        PickerLayout::Bottom => ResolvedVerticoDock::BottomCompact,
+        PickerLayout::Left { width_percent } => {
+            if can_side_split {
+                ResolvedVerticoDock::Left {
+                    width_percent: width_percent.clamp(20, 80),
+                }
+            } else {
+                ResolvedVerticoDock::BottomCompact
+            }
+        }
+        PickerLayout::Right { width_percent } => {
+            if can_side_split {
+                ResolvedVerticoDock::Right {
+                    width_percent: width_percent.clamp(20, 80),
+                }
+            } else {
+                ResolvedVerticoDock::BottomCompact
+            }
+        }
+        PickerLayout::Adaptive {
+            side_width_percent,
+            bottom_height_percent,
+        } => {
+            if can_side_split && caps.is_landscape(area.width, area.height) {
+                ResolvedVerticoDock::Left {
+                    width_percent: side_width_percent.clamp(20, 80),
+                }
+            } else {
+                ResolvedVerticoDock::BottomSplit {
+                    height_percent: bottom_height_percent.clamp(20, 75),
+                }
+            }
+        }
+    }
+}
+
 /// Render workspace with live `ratatui-image` (`ImageManager`) support for `UiNode::Image`.
 pub fn render_workspace_with_images(
     frame: &mut Frame,
@@ -48,28 +105,43 @@ pub fn render_workspace_with_images(
     frame.render_widget(Block::default().style(Style::default().bg(canvas_bg)), area);
 
     // Bottom stack (bottom-up):
-    //   1. Minibuffer / Echo Area (1 row when idle/prompt, expands up to 12 rows for Vertico)
+    //   1. Minibuffer / Echo Area (1 row when idle/prompt; Vertico uses BottomCompact, BottomSplit, or Left/Right side-pane!)
     //   2. Optional Global Modeline (when ModelineStyle::Global | Both)
     //   3. Optional Plugin DockOverlays (e.g., full-width Emacs WhichKeyPlugin!)
-    let mini_h: u16 = if !snap.chrome.show_minibuffer {
-        0
+    let (side_dock, mini_h): (Option<ResolvedVerticoDock>, u16) = if !snap.chrome.show_minibuffer {
+        (None, 0)
     } else {
         match &snap.minibuffer {
-            MinibufferRenderData::Echo { .. } | MinibufferRenderData::InlinePrompt(_) => 1,
-            MinibufferRenderData::Vertico { rows, .. } => {
-                // 1 divider/header + 1 prompt + up to 10 visible candidate/group rows
-                let mut distinct_groups = 0usize;
-                let mut last_g: Option<&str> = None;
-                for r in rows.iter().take(10) {
-                    if let Some(ref g) = r.group
-                        && last_g != Some(g.as_str())
-                    {
-                        distinct_groups += 1;
-                        last_g = Some(g.as_str());
+            MinibufferRenderData::Echo { .. } | MinibufferRenderData::InlinePrompt(_) => (None, 1),
+            MinibufferRenderData::Vertico { rows, layout, .. } => {
+                match resolve_vertico_dock(*layout, area, caps) {
+                    dock @ (ResolvedVerticoDock::Left { .. } | ResolvedVerticoDock::Right { .. }) => {
+                        (Some(dock), 0)
+                    }
+                    ResolvedVerticoDock::BottomSplit { height_percent } => {
+                        let target =
+                            ((u32::from(area.height) * u32::from(height_percent)) / 100) as u16;
+                        let max_h = area.height.saturating_sub(4).max(3).min(area.height);
+                        let min_h = 4.min(max_h);
+                        (None, target.clamp(min_h, max_h))
+                    }
+                    ResolvedVerticoDock::BottomCompact => {
+                        // 1 divider/header + 1 prompt + up to 10 visible candidate/group rows
+                        let mut distinct_groups = 0usize;
+                        let mut last_g: Option<&str> = None;
+                        for r in rows.iter().take(10) {
+                            if let Some(ref g) = r.group
+                                && last_g != Some(g.as_str())
+                            {
+                                distinct_groups += 1;
+                                last_g = Some(g.as_str());
+                            }
+                        }
+                        let vis = (rows.len() + distinct_groups).clamp(1, 10) as u16;
+                        let h = (vis + 2).min(area.height / 2).max(3.min(area.height));
+                        (None, h)
                     }
                 }
-                let vis = (rows.len() + distinct_groups).clamp(1, 10) as u16;
-                (vis + 2).min(area.height / 2).max(3.min(area.height))
             }
         }
     };
@@ -139,7 +211,43 @@ pub fn render_workspace_with_images(
         image_mgr,
         suppress_protocol_images: is_modal_overlay,
     };
-    render_split_node(frame, main_area, &snap.layout, snap, &mut rstate);
+    match side_dock {
+        Some(ResolvedVerticoDock::Left { width_percent }) => {
+            let max_side = main_area.width.saturating_sub(19).max(18);
+            let picker_w = (((u32::from(main_area.width) * u32::from(width_percent)) / 100) as u16)
+                .clamp(18.min(max_side), max_side);
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(picker_w),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ])
+                .split(main_area);
+            render_split_node(frame, panes[2], &snap.layout, snap, &mut rstate);
+            render_vertico_side_divider(frame, panes[1], theme);
+            render_minibuffer(frame, panes[0], &snap.minibuffer, theme, &mut rstate.meta);
+        }
+        Some(ResolvedVerticoDock::Right { width_percent }) => {
+            let max_side = main_area.width.saturating_sub(19).max(18);
+            let picker_w = (((u32::from(main_area.width) * u32::from(width_percent)) / 100) as u16)
+                .clamp(18.min(max_side), max_side);
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(picker_w),
+                ])
+                .split(main_area);
+            render_split_node(frame, panes[0], &snap.layout, snap, &mut rstate);
+            render_vertico_side_divider(frame, panes[1], theme);
+            render_minibuffer(frame, panes[2], &snap.minibuffer, theme, &mut rstate.meta);
+        }
+        _ => {
+            render_split_node(frame, main_area, &snap.layout, snap, &mut rstate);
+        }
+    }
 
     if transient_dock_h > 0 {
         let t_area = chunks[idx];
@@ -881,6 +989,16 @@ fn render_global_modeline(
 }
 
 /// Dedicated bottom Emacs Echo Area / Vertico Minibuffer (C-n/C-p completion, inline prompts, messages).
+fn render_vertico_side_divider(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let div_fg = to_color(theme.resolve_core(ThemeToken::BorderFocusActive));
+    let div_bg = to_color(theme.resolve_core(ThemeToken::BgCanvas));
+    let style = Style::default().fg(div_fg).bg(div_bg);
+    let lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", style)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn render_minibuffer(
     frame: &mut Frame,
     area: Rect,
@@ -933,6 +1051,7 @@ fn render_minibuffer(
             rows,
             selected,
             total_count,
+            ..
         } => {
             frame.render_widget(Clear, area);
             let mini_bg = to_color(theme.resolve_core(ThemeToken::BgStatusBar));
@@ -3286,6 +3405,7 @@ mod tests {
             rows,
             selected: 6,
             total_count: 8,
+            layout: PickerLayout::Bottom,
         };
 
         terminal
@@ -3394,5 +3514,171 @@ mod tests {
         let c3 = &buf[(gutter + 10, 2)];
         assert_eq!(c3.symbol(), "3");
         assert_eq!(c3.bg, leader_bg);
+    }
+
+    #[test]
+    fn vertico_adaptive_renders_left_right_when_landscape_and_top_down_when_portrait() {
+        use glyphst_core::HeaderBarRenderData;
+        use glyphst_sdk::{BufferId, ShellChromeConfig, StyledSpan, WindowId};
+        use std::collections::HashMap;
+
+        let make_snap = |layout: PickerLayout, caps: TerminalCaps| -> WorkspaceRenderSnapshot {
+            let mut windows = HashMap::new();
+            windows.insert(
+                WindowId(1),
+                WindowRenderSnapshot {
+                    window_id: WindowId(1),
+                    buffer_id: BufferId(1),
+                    title: "PreviewBuffer".into(),
+                    uri: "file:///demo.rs".into(),
+                    focused: false,
+                    dirty: false,
+                    history_depth: 0,
+                    mode_label: "EDIT".into(),
+                    mode_token: ThemeToken::ModeNormal,
+                    status_right: None,
+                    plugin_badges: vec![],
+                    ui: UiNode::RichText {
+                        lines: vec![vec![StyledSpan::plain("PREVIEW_CONTENT_RIGHT_OR_TOP")]],
+                        scroll_offset: 0,
+                        wrap: false,
+                        bg: None,
+                        border: None,
+                        title: None,
+                    },
+                },
+            );
+            WorkspaceRenderSnapshot {
+                header_bar: HeaderBarRenderData::default(),
+                tabs: vec![],
+                layout: SplitNode::Leaf(WindowId(1)),
+                active_window: WindowId(1),
+                zoomed: false,
+                windows,
+                status_bar: StatusBarRenderData {
+                    mode_label: "EDIT".into(),
+                    mode_token: ThemeToken::ModeNormal,
+                    edit_scheme: "meow".into(),
+                    theme_name: "catppuccin-mocha".into(),
+                    active_uri: "file:///demo.rs".into(),
+                    active_title: "PreviewBuffer".into(),
+                    active_dirty: false,
+                    active_history_depth: 0,
+                    status_right: None,
+                    plugin_badges: vec![],
+                    clipboard_summary: None,
+                    buffer_count: 1,
+                    active_jobs: 0,
+                    zoomed: false,
+                    conflict_count: 0,
+                },
+                minibuffer: MinibufferRenderData::Vertico {
+                    title: "Consult Line [orderless]".into(),
+                    status_badge: None,
+                    hint: None,
+                    editor: EditorRenderData {
+                        lines: vec!["needle".into()],
+                        scroll_row: 0,
+                        scroll_col: 0,
+                        cursor: (0, 6),
+                        extra_cursors: vec![],
+                        cursor_shape: CursorShape::Bar,
+                        selections: vec![],
+                        secondary_selection: None,
+                        highlights: vec![],
+                        gutter_marks: vec![],
+                        hints: vec![],
+                        mode_label: "MEOW:INS".into(),
+                        mode_token: ThemeToken::ModeInsert,
+                        single_line: true,
+                        show_line_numbers: false,
+                        soft_wrap: false,
+                        prompt: Some("Line: ".into()),
+                        placeholder: None,
+                        focused: true,
+                    },
+                    rows: vec![VerticoRow {
+                        primary: "VERTICO_CANDIDATE_ROW".into(),
+                        tag: "L1".into(),
+                        detail: String::new(),
+                        shortcut: None,
+                        group: None,
+                        primary_highlights: vec![],
+                        detail_highlights: vec![],
+                        active_mark: false,
+                    }],
+                    selected: 0,
+                    total_count: 1,
+                    layout,
+                },
+                dock_overlays: vec![],
+                overlay: None,
+                chrome: ShellChromeConfig {
+                    top_bar: TopBarStyle::Hidden,
+                    ..Default::default()
+                },
+                terminal_caps: caps,
+                theme: themes::catppuccin_mocha(),
+            }
+        };
+
+        // 1. Landscape (`120x30`, default 1:2 cell ratio => 120 > 60): Left Vertico + divider + Right Preview!
+        let caps = TerminalCaps::default();
+        assert_eq!(
+            resolve_vertico_dock(PickerLayout::adaptive(), Rect::new(0, 0, 120, 30), &caps),
+            ResolvedVerticoDock::Left { width_percent: 50 }
+        );
+        let snap_land = make_snap(PickerLayout::adaptive(), caps.clone());
+        let mut term_land = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term_land
+            .draw(|f| {
+                render_workspace(f, &snap_land);
+            })
+            .unwrap();
+        let buf_land = term_land.backend().buffer();
+        let row_text = |buf: &ratatui::buffer::Buffer, y: u16, x0: u16, x1: u16| -> String {
+            (x0..x1).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        // Candidate appears in left half (cols 0..60) at top rows; preview appears in right half (cols 61..120)!
+        let left_top: String = (0..6).map(|y| row_text(buf_land, y, 0, 60)).collect();
+        let right_top: String = (0..6).map(|y| row_text(buf_land, y, 61, 120)).collect();
+        assert!(left_top.contains("VERTICO_CANDIDATE_ROW"), "left_top={left_top}");
+        assert!(right_top.contains("PREVIEW_CONTENT_RIGHT_OR_TOP"), "right_top={right_top}");
+        assert_eq!(buf_land[(60, 0)].symbol(), "│");
+
+        // 2. Portrait (`60x40`, default 1:2 cell ratio => 60 <= 80): Top Preview + Bottom Vertico!
+        assert_eq!(
+            resolve_vertico_dock(PickerLayout::adaptive(), Rect::new(0, 0, 60, 40), &caps),
+            ResolvedVerticoDock::BottomSplit { height_percent: 45 }
+        );
+        let snap_port = make_snap(PickerLayout::adaptive(), caps);
+        let mut term_port = Terminal::new(TestBackend::new(60, 40)).unwrap();
+        term_port
+            .draw(|f| {
+                render_workspace(f, &snap_port);
+            })
+            .unwrap();
+        let buf_port = term_port.backend().buffer();
+        let top_half: String = (0..20).map(|y| row_text(buf_port, y, 0, 60)).collect();
+        let bottom_half: String = (20..40).map(|y| row_text(buf_port, y, 0, 60)).collect();
+        assert!(top_half.contains("PREVIEW_CONTENT_RIGHT_OR_TOP"), "top_half={top_half}");
+        assert!(!top_half.contains("VERTICO_CANDIDATE_ROW"));
+        assert!(bottom_half.contains("VERTICO_CANDIDATE_ROW"), "bottom_half={bottom_half}");
+
+        // 3. Explicit terminal pixel cell size `(10, 22)` flips accurately at true pixel width vs height
+        let real_px_caps = TerminalCaps {
+            cell_size_px: Some((10, 22)),
+            ..Default::default()
+        };
+        // 70 cols * 10px = 700px <= 40 rows * 22px = 880px -> portrait (BottomSplit)
+        assert_eq!(
+            resolve_vertico_dock(PickerLayout::adaptive(), Rect::new(0, 0, 70, 40), &real_px_caps),
+            ResolvedVerticoDock::BottomSplit { height_percent: 45 }
+        );
+        // 100 cols * 10px = 1000px > 40 rows * 22px = 880px -> landscape (Left 50%)
+        assert_eq!(
+            resolve_vertico_dock(PickerLayout::adaptive(), Rect::new(0, 0, 100, 40), &real_px_caps),
+            ResolvedVerticoDock::Left { width_percent: 50 }
+        );
     }
 }

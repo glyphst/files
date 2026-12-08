@@ -17,6 +17,7 @@ glyphst-plugin-files.workspace = true
 glyphst-plugin-git.workspace = true
 glyphst-plugin-orderless.workspace = true
 glyphst-plugin-terminal.workspace = true
+glyphst-plugin-vertico-multiform.workspace = true
 glyphst-plugin-which-key.workspace = true
 glyphst-plugin-zoxide.workspace = true
 glyphst-sdk.workspace = true

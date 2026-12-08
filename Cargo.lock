@@ -1209,6 +1209,7 @@ dependencies = [
  "glyphst-plugin-git",
  "glyphst-plugin-orderless",
  "glyphst-plugin-terminal",
+ "glyphst-plugin-vertico-multiform",
  "glyphst-plugin-which-key",
  "glyphst-plugin-zoxide",
  "glyphst-sdk",
@@ -1229,6 +1230,7 @@ dependencies = [
  "glyphst-plugin-git",
  "glyphst-plugin-orderless",
  "glyphst-plugin-terminal",
+ "glyphst-plugin-vertico-multiform",
  "glyphst-plugin-which-key",
  "glyphst-plugin-zoxide",
  "glyphst-sdk",
@@ -1313,6 +1315,13 @@ dependencies = [
  "libc",
  "portable-pty",
  "serde_json",
+]
+
+[[package]]
+name = "glyphst-plugin-vertico-multiform"
+version = "0.1.0"
+dependencies = [
+ "glyphst-sdk",
 ]
 
 [[package]]

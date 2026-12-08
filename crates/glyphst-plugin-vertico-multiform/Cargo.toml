@@ -1,0 +1,9 @@
+[package]
+name = "glyphst-plugin-vertico-multiform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Emacs vertico-multiform inspired adaptive split & per-command Vertico layout plugin for glyphst-files"
+
+[dependencies]
+glyphst-sdk.workspace = true

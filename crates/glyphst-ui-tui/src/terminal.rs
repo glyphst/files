@@ -161,6 +161,7 @@ pub fn detect_terminal_caps(kitty_keyboard: bool) -> TerminalCaps {
         kitty_graphics,
         hyperlinks_osc8: is_modern_gpu || true_color,
         nerd_icons: true,
+        cell_size_px: None,
     }
 }
 
@@ -193,9 +194,29 @@ impl TuiTerminal {
         }
 
         // Query terminal image graphics protocol & font cell size BEFORE spawning the input thread!
-        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+        let (picker, queried_font) = match Picker::from_query_stdio() {
+            Ok(p) => {
+                let fs = p.font_size();
+                let px = (fs.width > 0 && fs.height > 0).then_some((fs.width, fs.height));
+                (p, px)
+            }
+            Err(_) => (Picker::halfblocks(), None),
+        };
+        let cell_size_px = queried_font.or_else(|| {
+            crossterm::terminal::window_size().ok().and_then(|ws| {
+                if ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0 {
+                    Some((
+                        (ws.width / ws.columns).max(1),
+                        (ws.height / ws.rows).max(1),
+                    ))
+                } else {
+                    None
+                }
+            })
+        });
 
-        let caps = detect_terminal_caps(kitty_keyboard);
+        let mut caps = detect_terminal_caps(kitty_keyboard);
+        caps.cell_size_px = cell_size_px;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self {

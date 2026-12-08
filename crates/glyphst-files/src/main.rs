@@ -10,6 +10,7 @@ use glyphst_plugin_files::{formatters, FilesPlugin, SortBy};
 use glyphst_plugin_git::GitPlugin;
 use glyphst_plugin_orderless::OrderlessPlugin;
 use glyphst_plugin_terminal::TerminalPlugin;
+use glyphst_plugin_vertico_multiform::VerticoMultiformPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{
@@ -102,6 +103,8 @@ fn build_app() -> GlyphstApp {
                 .max_columns(4),
             // Emacs-style Orderless completion plugin (loaded by default; omit to use basic substring match).
             OrderlessPlugin::default(),
+            // Emacs-style Vertico Multiform plugin (defaults to compact bottom; configure `.prefix("consult.", PickerLayout::adaptive())`).
+            VerticoMultiformPlugin::default(),
             // Emacs-style Consult live-preview search & multi-source buffer switcher plugin.
             ConsultPlugin::default(),
             // Pure-Rust Zoxide frecency directory tracking & live-preview quick jump plugin.
@@ -469,12 +472,14 @@ mod tests {
         assert!(cargo.contains("glyphst-plugin-files"));
         assert!(cargo.contains("glyphst-plugin-git"));
         assert!(cargo.contains("glyphst-plugin-orderless"));
+        assert!(cargo.contains("glyphst-plugin-vertico-multiform"));
         assert!(cargo.contains("glyphst-plugin-consult"));
         assert!(cargo.contains("glyphst-plugin-zoxide"));
         assert!(cargo.contains("glyphst-plugin-diskusage"));
         assert!(cargo.contains("glyphst-plugin-terminal"));
         assert!(main.contains("GitPlugin::default()"));
         assert!(main.contains("OrderlessPlugin::default()"));
+        assert!(main.contains("VerticoMultiformPlugin::default()"));
         assert!(main.contains("ConsultPlugin::default()"));
         assert!(main.contains("ZoxidePlugin::default()"));
         assert!(main.contains("DiskUsagePlugin::default()"));

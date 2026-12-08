@@ -20,13 +20,14 @@ use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, themes, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEntry, AppEvent, Axis,
     Badge, BindingPriority, BufferId, BufferSummary, ClipboardOp, CompletionMatcher,
-    ContextMenuContributor, DockOverlay, EditRouteOutcome, EditTarget, FileClipboardState, FocusId,
-    GlobalActionCtx, GlobalPluginHook, IconGlyph, JobStatus, KeyCode, KeyContext, KeyStroke,
-    KeymapBuilder, OpenTarget, PickerDecision, PickerKeyCtx, PickerSession, PluginGroup,
-    PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx,
-    ShellChromeConfig, StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest,
-    TerminalCaps, Theme, ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage,
-    VirtualBufferSpec, WindowId, PICKER_BUFFER_ID,
+    ContextMenuContributor, DefaultPickerLayoutResolver, DockOverlay, EditRouteOutcome, EditTarget,
+    FileClipboardState, FocusId, GlobalActionCtx, GlobalPluginHook, IconGlyph, JobStatus, KeyCode,
+    KeyContext, KeyStroke, KeymapBuilder, OpenTarget, PickerDecision, PickerKeyCtx, PickerLayout,
+    PickerLayoutContext, PickerLayoutResolver, PickerSession, PluginGroup, PluginRegistrar,
+    PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx, ShellChromeConfig,
+    StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme,
+    ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
+    WindowId, PICKER_BUFFER_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -129,6 +130,7 @@ pub struct GlyphstApp {
     jobs: JobManager,
     clipboard: FileClipboardState,
     completion_matcher: Arc<dyn CompletionMatcher>,
+    picker_layout_resolver: Arc<dyn PickerLayoutResolver>,
     view_factories: Vec<Arc<dyn ViewFactory>>,
     hooks: Vec<Box<dyn GlobalPluginHook>>,
     context_menu_contributors: Vec<ContextMenuContributor>,
@@ -179,6 +181,7 @@ impl GlyphstApp {
             jobs: JobManager::new(),
             clipboard: FileClipboardState::default(),
             completion_matcher: Arc::new(SubstringMatcher),
+            picker_layout_resolver: Arc::new(DefaultPickerLayoutResolver),
             view_factories: vec![Arc::new(HomeHubFactory::new(home_hub))],
             hooks: Vec::new(),
             context_menu_contributors: Vec::new(),
@@ -333,6 +336,41 @@ impl GlyphstApp {
 
     pub fn completion_matcher_id(&self) -> &'static str {
         self.completion_matcher.id()
+    }
+
+    pub fn picker_layout_resolver_id(&self) -> &'static str {
+        self.picker_layout_resolver.id()
+    }
+
+    fn resolve_picker_layout(
+        &self,
+        picker_id: &str,
+        default_layout: PickerLayout,
+        viewport_width: u16,
+        viewport_height: u16,
+    ) -> PickerLayout {
+        let ctx = PickerLayoutContext {
+            picker_id,
+            default_layout,
+            viewport_width,
+            viewport_height,
+            terminal_caps: &self.terminal_caps,
+        };
+        self.picker_layout_resolver.resolve(&ctx)
+    }
+
+    fn active_vertico_layout(&self, width: u16, height: u16) -> Option<PickerLayout> {
+        let (id, default_layout) = match self.overlay.as_ref()? {
+            ActiveOverlay::CommandPalette(_) => ("cmd.palette", PickerLayout::Bottom),
+            ActiveOverlay::BufferSwitcher(_) => ("buffer.switch", PickerLayout::Bottom),
+            ActiveOverlay::KeyInspector(_) => ("help.which_key", PickerLayout::Bottom),
+            ActiveOverlay::Picker(_) => ("picker", PickerLayout::Bottom),
+            ActiveOverlay::LivePicker(lp) => (lp.session.id(), lp.session.layout()),
+            ActiveOverlay::ContextMenu(_)
+            | ActiveOverlay::JobManager(_)
+            | ActiveOverlay::Transient(_) => return None,
+        };
+        Some(self.resolve_picker_layout(id, default_layout, width, height))
     }
 
     fn make_view_ctx(&self, buffer_id: BufferId) -> ViewCtx {
@@ -1224,6 +1262,34 @@ impl GlyphstApp {
         }
 
         let mut window_renders = HashMap::new();
+        let resolved_vertico_layout = self.active_vertico_layout(width, height);
+        let (eff_width, eff_height) = match resolved_vertico_layout {
+            Some(PickerLayout::Left { width_percent }) | Some(PickerLayout::Right { width_percent })
+                if width >= 44 && height >= 6 =>
+            {
+                let side_w = ((u32::from(width) * u32::from(width_percent.clamp(20, 80))) / 100)
+                    as u16;
+                (width.saturating_sub(side_w.saturating_add(1)).max(10), height)
+            }
+            Some(PickerLayout::Adaptive {
+                side_width_percent,
+                bottom_height_percent,
+            }) => {
+                if width >= 44 && height >= 6 && self.terminal_caps.is_landscape(width, height) {
+                    let side_w =
+                        ((u32::from(width) * u32::from(side_width_percent.clamp(20, 80))) / 100)
+                            as u16;
+                    (width.saturating_sub(side_w.saturating_add(1)).max(10), height)
+                } else {
+                    let bot_h =
+                        ((u32::from(height) * u32::from(bottom_height_percent.clamp(20, 75)))
+                            / 100) as u16;
+                    (width, height.saturating_sub(bot_h).max(4))
+                }
+            }
+            _ => (width, height),
+        };
+
         let (
             tabs,
             layout,
@@ -1253,8 +1319,8 @@ impl GlyphstApp {
                         window_id: wid,
                         buffer_id: win.active_buffer,
                         focused,
-                        viewport_width: width,
-                        viewport_height: height,
+                        viewport_width: eff_width,
+                        viewport_height: eff_height,
                         terminal_caps: self.terminal_caps.clone(),
                         chrome: self.chrome.clone(),
                         clipboard: self.clipboard.clone(),
@@ -1394,6 +1460,7 @@ impl GlyphstApp {
                     rows,
                     selected: cp.selected,
                     total_count: total,
+                    layout: resolved_vertico_layout.unwrap_or(PickerLayout::Bottom),
                 }
             }
             Some(ActiveOverlay::BufferSwitcher(bs)) => {
@@ -1423,6 +1490,7 @@ impl GlyphstApp {
                     rows,
                     selected: bs.selected,
                     total_count: total,
+                    layout: resolved_vertico_layout.unwrap_or(PickerLayout::Bottom),
                 }
             }
             Some(ActiveOverlay::KeyInspector(ki)) => {
@@ -1449,6 +1517,7 @@ impl GlyphstApp {
                     rows,
                     selected: ki.selected,
                     total_count: total,
+                    layout: resolved_vertico_layout.unwrap_or(PickerLayout::Bottom),
                 }
             }
             Some(ActiveOverlay::Picker(pk)) => {
@@ -1475,6 +1544,7 @@ impl GlyphstApp {
                     rows,
                     selected: pk.selected,
                     total_count: total,
+                    layout: resolved_vertico_layout.unwrap_or(PickerLayout::Bottom),
                 }
             }
             Some(ActiveOverlay::LivePicker(lp)) => {
@@ -1513,6 +1583,7 @@ impl GlyphstApp {
                     rows,
                     selected: lp.selected,
                     total_count: total,
+                    layout: resolved_vertico_layout.unwrap_or(PickerLayout::Bottom),
                 }
             }
             other => {
@@ -4097,10 +4168,11 @@ impl GlyphstApp {
             .join("\n");
         guard.plugins = self.plugin_ids.join("\n");
         guard.theme = format!(
-            "active_theme = {}\nedit_scheme = {}\ncompletion_matcher = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
+            "active_theme = {}\nedit_scheme = {}\ncompletion_matcher = {}\npicker_layout = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
             self.active_theme().name,
             self.edit_scheme_id,
             self.completion_matcher.id(),
+            self.picker_layout_resolver.id(),
             self.chrome.modeline,
             self.chrome.borders,
             self.terminal_caps.nerd_icons,
@@ -4494,6 +4566,13 @@ impl PluginRegistrar for GlyphstApp {
             self.plugin_ids.push(matcher.id().to_string());
         }
         self.completion_matcher = matcher;
+    }
+
+    fn register_picker_layout_resolver(&mut self, resolver: Arc<dyn PickerLayoutResolver>) {
+        if !self.plugin_ids.iter().any(|p| p == resolver.id()) {
+            self.plugin_ids.push(resolver.id().to_string());
+        }
+        self.picker_layout_resolver = resolver;
     }
 }
 

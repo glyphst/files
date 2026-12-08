@@ -11,6 +11,7 @@ pub use glyphst_plugin_files;
 pub use glyphst_plugin_git;
 pub use glyphst_plugin_orderless;
 pub use glyphst_plugin_terminal;
+pub use glyphst_plugin_vertico_multiform;
 pub use glyphst_plugin_which_key;
 pub use glyphst_plugin_zoxide;
 pub use glyphst_sdk;
