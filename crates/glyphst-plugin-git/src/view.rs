@@ -3156,6 +3156,12 @@ impl PluginView for GitView {
         }
     }
 
+    fn active_editor(&self) -> Option<&dyn EditTarget> {
+        self.prompt
+            .as_ref()
+            .map(|p| &p.editor as &dyn EditTarget)
+    }
+
     fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
         self.prompt
             .as_mut()

@@ -2027,18 +2027,46 @@ fn push_editor_char_range(
     chars: &[char],
     start_col: usize,
     end_col: usize,
+    max_width: usize,
     ed: &EditorRenderData,
     theme: &Theme,
     fg: Color,
     bg: Color,
     sel_bg: Color,
     accent: Color,
-) {
+) -> usize {
     let line_highlights = ed.highlights.get(line_idx);
+    let on_accent = to_color(theme.resolve_core(ThemeToken::FgOnAccent));
+    let hint_bg = to_color(theme.resolve_core(ThemeToken::ModeLeader));
+    let grab_bg = to_color(theme.resolve_core(ThemeToken::BgSelectionInactive));
+    let hint_style = Style::default()
+        .fg(on_accent)
+        .bg(hint_bg)
+        .add_modifier(Modifier::BOLD);
+
     let mut run_text = String::new();
     let mut run_style: Option<Style> = None;
+    let mut used_width = 0usize;
 
     for (col, &ch) in chars.iter().enumerate().take(end_col).skip(start_col) {
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0).max(usize::from(ch == '\t'));
+        if let Some(hint) = ed
+            .hints
+            .iter()
+            .find(|h| h.line == line_idx && h.col == col)
+        {
+            if let Some(prev) = run_style.take() {
+                spans.push(Span::styled(std::mem::take(&mut run_text), prev));
+            }
+            let mut label_str = hint.label.to_string();
+            if ch_w > 1 {
+                label_str.push_str(&" ".repeat(ch_w - 1));
+            }
+            spans.push(Span::styled(label_str, hint_style));
+            used_width += ch_w.max(1);
+            continue;
+        }
+
         let mut ch_fg = fg;
         if let Some(hls) = line_highlights {
             for &(hs, he, tok) in hls {
@@ -2049,21 +2077,26 @@ fn push_editor_char_range(
             }
         }
         let in_sel = is_in_selections(line_idx, col, &ed.selections);
+        let in_grab = !in_sel
+            && ed
+                .secondary_selection
+                .is_some_and(|g| is_in_selections(line_idx, col, std::slice::from_ref(&g)));
         let is_extra_cursor = ed.extra_cursors.contains(&(line_idx, col));
         let ch_bg = if is_extra_cursor {
             accent
         } else if in_sel {
             sel_bg
+        } else if in_grab {
+            grab_bg
         } else {
             bg
         };
-        let st = Style::default()
-            .fg(if is_extra_cursor {
-                to_color(theme.resolve_core(ThemeToken::FgOnAccent))
-            } else {
-                ch_fg
-            })
+        let mut st = Style::default()
+            .fg(if is_extra_cursor { on_accent } else { ch_fg })
             .bg(ch_bg);
+        if in_grab && !is_extra_cursor {
+            st = st.add_modifier(Modifier::UNDERLINED);
+        }
 
         if run_style == Some(st) {
             run_text.push(ch);
@@ -2074,10 +2107,25 @@ fn push_editor_char_range(
             run_text.push(ch);
             run_style = Some(st);
         }
+        used_width += ch_w;
     }
     if let Some(prev) = run_style {
         spans.push(Span::styled(run_text, prev));
     }
+
+    // Render hints targeting empty lines or end-of-line positions (`col >= chars.len()`).
+    if end_col == chars.len()
+        && start_col <= chars.len()
+        && used_width < max_width
+        && let Some(hint) = ed
+            .hints
+            .iter()
+            .find(|h| h.line == line_idx && h.col >= chars.len())
+    {
+        spans.push(Span::styled(hint.label.to_string(), hint_style));
+        return 1;
+    }
+    0
 }
 
 fn render_text_editor(
@@ -2236,12 +2284,13 @@ fn render_text_editor(
                 }
             }
             let chars: Vec<char> = ed.lines[vrow.line_idx].chars().collect();
-            push_editor_char_range(
+            let extra_hint_w = push_editor_char_range(
                 &mut spans,
                 vrow.line_idx,
                 &chars,
                 vrow.seg_start,
                 vrow.seg_end,
+                text_width,
                 ed,
                 theme,
                 fg,
@@ -2254,7 +2303,7 @@ fn render_text_editor(
                     .iter()
                     .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0).max(usize::from(*c == '\t')))
                     .sum();
-                let pad = text_width.saturating_sub(seg_w);
+                let pad = text_width.saturating_sub(seg_w + extra_hint_w);
                 if pad > 0 {
                     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
                 }
@@ -2342,15 +2391,26 @@ fn render_text_editor(
         let chars: Vec<char> = line_text.chars().collect();
         let start_col = ed.scroll_col.min(chars.len());
         let end_col = (start_col + text_width).min(chars.len());
-        push_editor_char_range(
-            &mut spans, line_idx, &chars, start_col, end_col, ed, theme, fg, row_bg, sel_bg, accent,
+        let extra_hint_w = push_editor_char_range(
+            &mut spans,
+            line_idx,
+            &chars,
+            start_col,
+            end_col,
+            text_width,
+            ed,
+            theme,
+            fg,
+            row_bg,
+            sel_bg,
+            accent,
         );
         if is_cur_line {
             let seg_w: usize = chars[start_col..end_col]
                 .iter()
                 .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0).max(usize::from(*c == '\t')))
                 .sum();
-            let pad = text_width.saturating_sub(seg_w);
+            let pad = text_width.saturating_sub(seg_w + extra_hint_w);
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
             }
@@ -3097,6 +3157,7 @@ mod tests {
                 extra_cursors: vec![],
                 cursor_shape: CursorShape::Bar,
                 selections: vec![],
+                secondary_selection: None,
                 highlights: vec![],
                 gutter_marks: vec![],
                 hints: vec![],
@@ -3128,5 +3189,97 @@ mod tests {
         assert!(screen.contains("── Project "), "missing Project group header:\n{screen}");
         assert!(screen.contains("▌ item-6"), "selected row item-6 must stay visible:\n{screen}");
         assert!(screen.contains("detail match-6"), "detail text must render:\n{screen}");
+    }
+
+    #[test]
+    fn text_editor_renders_meow_expand_hints_empty_line_and_grab_selection() {
+        use glyphst_sdk::{ExpandHint, TextSelectionRange};
+
+        let backend = TestBackend::new(40, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = themes::catppuccin_mocha();
+        let mut meta = RenderFrameMeta { cursor_shape: None };
+
+        let ed = EditorRenderData {
+            lines: vec![
+                "alpha beta".into(),
+                String::new(), // empty line with EOL/col-0 hint!
+                "gamma delta".into(),
+            ],
+            scroll_row: 0,
+            scroll_col: 0,
+            cursor: (0, 5),
+            extra_cursors: vec![],
+            cursor_shape: CursorShape::Block,
+            selections: vec![TextSelectionRange {
+                start_line: 0,
+                start_col: 0,
+                end_line: 0,
+                end_col: 5,
+            }],
+            secondary_selection: Some(TextSelectionRange {
+                start_line: 2,
+                start_col: 0,
+                end_line: 2,
+                end_col: 5,
+            }),
+            highlights: vec![],
+            gutter_marks: vec![],
+            hints: vec![
+                ExpandHint {
+                    line: 0,
+                    col: 9,
+                    label: '1',
+                },
+                ExpandHint {
+                    line: 1,
+                    col: 0,
+                    label: '2',
+                },
+                ExpandHint {
+                    line: 2,
+                    col: 10,
+                    label: '3',
+                },
+            ],
+            mode_label: "MEOW:NOR[G]".into(),
+            mode_token: ThemeToken::ModeSelect,
+            single_line: false,
+            show_line_numbers: true,
+            soft_wrap: true,
+            prompt: None,
+            placeholder: None,
+            focused: true,
+        };
+
+        terminal
+            .draw(|f| render_text_editor(f, f.area(), &ed, &theme, &mut meta))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let gutter = glyphst_sdk::line_gutter_width(3) as u16;
+        let leader_bg = to_color(theme.resolve_core(ThemeToken::ModeLeader));
+        let grab_bg = to_color(theme.resolve_core(ThemeToken::BgSelectionInactive));
+
+        // Hint '1' overlays col 9 of line 0 ("alpha bet1") with ModeLeader bg + BOLD
+        let c1 = &buf[(gutter + 9, 0)];
+        assert_eq!(c1.symbol(), "1");
+        assert_eq!(c1.bg, leader_bg);
+        assert!(c1.modifier.contains(Modifier::BOLD));
+
+        // Hint '2' renders visibly on empty line 1 at col 0!
+        let c2 = &buf[(gutter, 1)];
+        assert_eq!(c2.symbol(), "2");
+        assert_eq!(c2.bg, leader_bg);
+
+        // Secondary Grab selection ("gamma") on line 2 uses BgSelectionInactive + UNDERLINED
+        let cg = &buf[(gutter, 2)];
+        assert_eq!(cg.symbol(), "g");
+        assert_eq!(cg.bg, grab_bg);
+        assert!(cg.modifier.contains(Modifier::UNDERLINED));
+
+        // Hint '3' overlays col 10 of line 2
+        let c3 = &buf[(gutter + 10, 2)];
+        assert_eq!(c3.symbol(), "3");
+        assert_eq!(c3.bg, leader_bg);
     }
 }

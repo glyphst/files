@@ -402,6 +402,7 @@ mod tests {
                     extra_cursors: Vec::new(),
                     cursor_shape: CursorShape::Bar,
                     selections: Vec::new(),
+                    secondary_selection: None,
                     highlights: Vec::new(),
                     hints: Vec::new(),
                     gutter_marks: Vec::new(),

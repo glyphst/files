@@ -13,6 +13,9 @@ use crate::reload::{ReloadBuildOutcome, ReloadConfig, ReloadExecRequest};
 use crate::vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 use crate::workspace::{SessionSnapshot, SplitNode, TabState, TabSummary, WindowState, Workspace};
 use chrono::Local;
+use glyphst_edit::{
+    is_valid_scheme, register_meow_scheme, register_scheme, EditScheme, MeowConfig,
+};
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     glyphs, themes, ActionId, ActionInvocation, ActionMeta, ActionResult, AppEntry, AppEvent, Axis,
@@ -214,6 +217,34 @@ impl GlyphstApp {
         self
     }
 
+    /// Pure XMonad-Rust hook to customize the built-in `"meow"` Emacs-Meow scheme
+    /// (remap Normal-state keys, register custom `thing` objects, or tune expand hints).
+    pub fn meow_config(self, config: MeowConfig) -> Self {
+        register_meow_scheme("meow", config);
+        self
+    }
+
+    /// Pure XMonad-Rust hook to register a custom [`EditScheme`] factory (such as a Colemak/Dvorak
+    /// Meow preset or custom modal scheme) and expose `edit.switch_scheme:<id>` in Command Palette.
+    pub fn register_edit_scheme(
+        mut self,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        factory: impl Fn(bool) -> Box<dyn EditScheme> + Send + Sync + 'static,
+    ) -> Self {
+        let id_str = id.into();
+        register_scheme(id_str.clone(), factory);
+        let action_id = format!("edit.switch_scheme:{id_str}");
+        if !self.actions.iter().any(|a| a.id.0 == action_id) {
+            self.actions.push(ActionMeta {
+                id: ActionId::new(action_id),
+                description: description.into(),
+                category: "edit".to_string(),
+            });
+        }
+        self
+    }
+
     pub fn chrome(mut self, chrome: ShellChromeConfig) -> Self {
         self.chrome = chrome;
         self
@@ -393,7 +424,7 @@ impl GlyphstApp {
         if let Some(idx) = self.themes.iter().position(|t| t.name == snap.theme_name) {
             self.active_theme_idx = idx;
         }
-        if matches!(snap.edit_scheme.as_str(), "modern" | "helix" | "emacs") {
+        if is_valid_scheme(&snap.edit_scheme) {
             self.edit_scheme_id = snap.edit_scheme.clone();
         }
 
@@ -1292,7 +1323,11 @@ impl GlyphstApp {
                 .collect();
             Some(format!("{}-", s.join(" ")))
         } else {
-            None
+            self.workspace
+                .as_ref()
+                .and_then(|ws| ws.active_view())
+                .and_then(|v| v.active_editor())
+                .and_then(|ed| ed.pending_hud())
         };
 
         let matcher = self.completion_matcher.as_ref();
@@ -3476,7 +3511,7 @@ impl GlyphstApp {
     }
 
     fn switch_edit_scheme(&mut self, scheme_id: String) -> Vec<TaskRequest> {
-        if !matches!(scheme_id.as_str(), "modern" | "helix" | "emacs") {
+        if !is_valid_scheme(&scheme_id) {
             self.status_message = Some((format!("Unknown edit scheme: {scheme_id}"), true));
             return Vec::new();
         }
@@ -4002,6 +4037,7 @@ impl GlyphstApp {
             ("edit.switch_scheme:modern", "Switch shared editor scheme to Modern (CUA/micro)", "edit"),
             ("edit.switch_scheme:helix", "Switch shared editor scheme to Helix (selection-first)", "edit"),
             ("edit.switch_scheme:emacs", "Switch shared editor scheme to Emacs (chorded)", "edit"),
+            ("edit.switch_scheme:meow", "Switch shared editor scheme to Emacs-Meow (modal)", "edit"),
             (universal::APP_HOME, "Open Home Bento Grid (Files, Git & Places)", "shell"),
             (ACTION_HOME_LAUNCH_SLOT, "Launch Home Bento card by slot number (1-9)", "shell"),
             (ACTION_HOME_CYCLE_PLACE, "Cycle highlighted place or card inside Home Bento Grid", "shell"),
@@ -4240,6 +4276,13 @@ impl GlyphstApp {
                 "edit.switch_scheme:emacs",
                 Value::Null,
                 Some("Edit scheme: Emacs".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space e w",
+                "edit.switch_scheme:meow",
+                Value::Null,
+                Some("Edit scheme: Meow (modal)".into()),
             )
             .bind_labeled(
                 "mode == 'normal'",

@@ -77,7 +77,7 @@ fn build_app() -> GlyphstApp {
             show_minibuffer: true,
         })
         .nerd_icons(true)
-        .edit_scheme_id("modern") // Built-in: "modern" (CUA/micro), "helix", "emacs"
+        .edit_scheme_id("modern") // Built-in: "modern" (CUA/micro), "helix", "emacs", "meow"
         .reload_config(ReloadConfig::new(
             workspace_root,
             vec![

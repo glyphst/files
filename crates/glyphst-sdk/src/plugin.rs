@@ -632,6 +632,10 @@ pub trait PluginView: Send {
     fn on_message(&mut self, _msg: ViewMessage, _ctx: &mut ViewCtx) {}
     fn on_event(&mut self, _event: &AppEvent, _ctx: &mut ViewCtx) {}
 
+    fn active_editor(&self) -> Option<&dyn EditTarget> {
+        None
+    }
+
     fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
         None
     }

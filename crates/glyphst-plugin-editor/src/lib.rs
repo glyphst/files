@@ -599,6 +599,14 @@ impl PluginView for EditorView {
         }
     }
 
+    fn active_editor(&self) -> Option<&dyn EditTarget> {
+        if self.markdown_reader_mode {
+            None
+        } else {
+            Some(&self.editor)
+        }
+    }
+
     fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
         if self.markdown_reader_mode {
             None

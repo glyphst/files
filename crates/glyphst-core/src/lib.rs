@@ -12,6 +12,7 @@ pub use app::{
     GlyphstApp, HeaderAppPill, HeaderBarRenderData, StatusBarRenderData, WindowRenderSnapshot,
     WorkspaceRenderSnapshot,
 };
+pub use glyphst_edit::{EditScheme, MeowCommand, MeowConfig, MeowScheme, ThingSpec};
 pub use ipc::{default_runtime_dir, discover_instance_dir, IpcRequest, IpcServerHandle};
 pub use jobs::JobManager;
 pub use keymap::{KeyDispatch, KeymapConflict, KeymapEngine, ResolvedBinding};
@@ -128,7 +129,7 @@ mod tests {
 
     #[test]
     fn minibuffer_vertico_ctrl_n_p_navigation_across_all_schemes() {
-        for scheme in ["modern", "helix", "emacs"] {
+        for scheme in ["modern", "helix", "emacs", "meow"] {
             let mut app = GlyphstApp::new()
                 .edit_scheme_id(scheme)
                 .add_plugins(DummyPlugin);
@@ -509,5 +510,131 @@ mod tests {
         );
         let home_snap = app.render_snapshot(120, 32);
         assert!(home_snap.header_bar.home_active);
+    }
+
+    #[test]
+    fn meow_scheme_switching_space_leader_pending_hud_and_resume_snapshot() {
+        use glyphst_edit::TextEditorState;
+        use glyphst_sdk::EditTarget;
+
+        struct EdDummyView {
+            uri: Uri,
+            focus: FocusId,
+            editor: TextEditorState,
+        }
+        impl PluginView for EdDummyView {
+            fn view_type(&self) -> &'static str {
+                "ed_dummy"
+            }
+            fn title(&self) -> String {
+                "ed_dummy".into()
+            }
+            fn uri(&self) -> Uri {
+                self.uri.clone()
+            }
+            fn focus_id(&self) -> FocusId {
+                self.focus
+            }
+            fn key_context(&self) -> KeyContext {
+                KeyContext::new()
+                    .with("view", "ed_dummy")
+                    .with("mode", if self.editor.is_insert_like() { "insert" } else { "normal" })
+            }
+            fn mode_badge(&self) -> (String, ThemeToken) {
+                (self.editor.mode_name().to_string(), self.editor.mode_token())
+            }
+            fn render(&self, ctx: &RenderCtx) -> UiNode {
+                UiNode::TextEditor(self.editor.to_render_data(ctx.focused, Vec::new()))
+            }
+            fn handle_action(&mut self, _: &ActionInvocation, _: &mut ViewCtx) -> ActionResult {
+                ActionResult::Ignored
+            }
+            fn on_event(&mut self, event: &glyphst_sdk::AppEvent, _: &mut ViewCtx) {
+                if let glyphst_sdk::AppEvent::EditSchemeChanged { scheme_id } = event {
+                    self.editor.switch_scheme_by_id(scheme_id);
+                }
+            }
+            fn active_editor(&self) -> Option<&dyn EditTarget> {
+                Some(&self.editor)
+            }
+            fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
+                Some(&mut self.editor)
+            }
+        }
+        struct EdDummyFactory;
+        impl ViewFactory for EdDummyFactory {
+            fn view_type(&self) -> &'static str {
+                "ed_dummy"
+            }
+            fn supports_uri(&self, _: &Uri, _: Option<bool>) -> Option<u32> {
+                Some(50)
+            }
+            fn create(
+                &self,
+                uri: Uri,
+                focus_id: FocusId,
+                edit_scheme: &str,
+                _: &mut ViewCtx,
+            ) -> Box<dyn PluginView> {
+                Box::new(EdDummyView {
+                    uri,
+                    focus: focus_id,
+                    editor: TextEditorState::multi_line("alpha beta gamma", edit_scheme),
+                })
+            }
+        }
+        struct EdDummyPlugin;
+        impl AppPlugin for EdDummyPlugin {
+            fn id(&self) -> &'static str {
+                "ed_dummy"
+            }
+            fn build(&self, reg: &mut dyn PluginRegistrar) {
+                reg.register_view_factory(Arc::new(EdDummyFactory));
+            }
+        }
+
+        let mut app = GlyphstApp::new()
+            .edit_scheme_id("meow")
+            .add_plugins(EdDummyPlugin);
+        app.bootstrap(Uri::file("/tmp/demo.rs"));
+        assert_eq!(app.active_edit_scheme_id(), "meow");
+
+        // 1. Pressing `f` in Meow Normal state surfaces `pending_hud()` in Echo Area!
+        app.handle_key(KeyStroke::parse("f").unwrap());
+        match app.render_snapshot(100, 30).minibuffer {
+            MinibufferRenderData::Echo {
+                pending_chord: Some(hud),
+                ..
+            } => assert!(hud.contains("meow: find char"), "unexpected HUD: {hud}"),
+            other => panic!("expected Echo pending HUD, got {other:?}"),
+        }
+        // Cancel pending `f` with Esc
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // 2. Pressing `Space` in Meow Normal state bubbles cleanly to Shell Leader (`SPC-`)!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        match app.render_snapshot(100, 30).minibuffer {
+            MinibufferRenderData::Echo {
+                pending_chord: Some(chord),
+                ..
+            } => assert_eq!(chord, "SPC-"),
+            other => panic!("expected SPC- pending chord, got {other:?}"),
+        }
+        // Switch scheme live via `space e h` then back via `space e w`!
+        app.handle_key(KeyStroke::parse("e").unwrap());
+        app.handle_key(KeyStroke::parse("h").unwrap());
+        assert_eq!(app.active_edit_scheme_id(), "helix");
+
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::parse("e").unwrap());
+        app.handle_key(KeyStroke::parse("w").unwrap());
+        assert_eq!(app.active_edit_scheme_id(), "meow");
+
+        // 3. XMonad `--resume` snapshot preserves `"meow"`!
+        let snap = app.snapshot().unwrap();
+        assert_eq!(snap.edit_scheme, "meow");
+        let mut resumed = GlyphstApp::new().add_plugins(EdDummyPlugin);
+        resumed.restore_snapshot(snap);
+        assert_eq!(resumed.active_edit_scheme_id(), "meow");
     }
 }

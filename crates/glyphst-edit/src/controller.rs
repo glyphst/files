@@ -44,6 +44,20 @@ impl TextEditorState {
         }
     }
 
+    pub fn with_scheme(doc: TextDocument, scheme: Box<dyn EditScheme>) -> Self {
+        let single = doc.constraint() == EditConstraint::SingleLine;
+        Self {
+            doc,
+            scheme,
+            scroll_row: 0,
+            scroll_col: 0,
+            show_line_numbers: !single,
+            soft_wrap: !single,
+            prompt: None,
+            placeholder: None,
+        }
+    }
+
     pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.prompt = Some(prompt.into());
         self
@@ -103,6 +117,7 @@ impl TextEditorState {
             extra_cursors,
             cursor_shape: self.scheme.cursor_shape(),
             selections: self.doc.selection_ranges_for_render(),
+            secondary_selection: self.doc.secondary_selection_for_render(),
             highlights,
             gutter_marks: Vec::new(),
             hints: self.scheme.active_hints(&self.doc),

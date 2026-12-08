@@ -253,6 +253,8 @@ pub struct EditorRenderData {
     pub extra_cursors: Vec<(usize, usize)>,
     pub cursor_shape: CursorShape,
     pub selections: Vec<TextSelectionRange>,
+    /// Optional secondary selection range (e.g., Emacs-Meow Grab region).
+    pub secondary_selection: Option<TextSelectionRange>,
     /// Per-line highlight spans: `(start_char_col, end_char_col, ThemeToken)`.
     pub highlights: Vec<Vec<(usize, usize, ThemeToken)>>,
     /// Per-line semantic gutter decorations (e.g. Git diff hunks, future LSP diagnostics).

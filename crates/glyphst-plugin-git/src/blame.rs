@@ -836,6 +836,12 @@ impl PluginView for GitBlameView {
         }
     }
 
+    fn active_editor(&self) -> Option<&dyn EditTarget> {
+        self.search_prompt
+            .as_ref()
+            .map(|p| p as &dyn EditTarget)
+    }
+
     fn active_editor_mut(&mut self) -> Option<&mut dyn EditTarget> {
         self.search_prompt
             .as_mut()

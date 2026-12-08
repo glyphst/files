@@ -479,7 +479,7 @@ use std::time::Duration;
             show_minibuffer: true,
         }})
         .nerd_icons(true)
-        .edit_scheme_id("modern") // "modern", "helix", or "emacs"
+        .edit_scheme_id("modern") // "modern", "helix", "emacs", or "meow" (customize via `.meow_config(...)`)
         .reload_config(
             {reload_expr},
         )

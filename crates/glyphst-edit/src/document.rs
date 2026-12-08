@@ -161,6 +161,7 @@ impl SelectionSet {
 struct UndoSnapshot {
     rope: Rope,
     selections: SelectionSet,
+    secondary_selection: Option<Selection>,
 }
 
 /// Emacs-compatible Kill-Ring & clipboard store shared across editing schemes.
@@ -211,6 +212,7 @@ pub struct TextDocument {
     rope: Rope,
     constraint: EditConstraint,
     selections: SelectionSet,
+    secondary_selection: Option<Selection>,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
     kill_ring: KillRing,
@@ -227,6 +229,7 @@ impl TextDocument {
             rope: Rope::from_str(&normalized),
             constraint,
             selections: SelectionSet::point(0),
+            secondary_selection: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             kill_ring: KillRing::default(),
@@ -338,10 +341,83 @@ impl TextDocument {
             .collect()
     }
 
+    pub fn secondary_selection(&self) -> Option<Selection> {
+        self.secondary_selection
+    }
+
+    pub fn set_secondary_selection(&mut self, sel: Option<Selection>) {
+        let max = self.len_chars();
+        self.secondary_selection = sel.and_then(|s| {
+            let clamped = Selection::new(s.anchor.min(max), s.head.min(max));
+            if clamped.is_empty() {
+                None
+            } else {
+                Some(clamped)
+            }
+        });
+    }
+
+    pub fn secondary_selection_for_render(&self) -> Option<TextSelectionRange> {
+        let sel = self.secondary_selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (sl, sc) = self.char_to_line_col(sel.start());
+        let (el, ec) = self.char_to_line_col(sel.end());
+        Some(TextSelectionRange {
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+        })
+    }
+
+    fn adjust_secondary_for_edit(&mut self, edit_start: usize, edit_end: usize, inserted: usize) {
+        let Some(sec) = self.secondary_selection else {
+            return;
+        };
+        let s = sec.start();
+        let e = sec.end();
+        let forward = sec.head >= sec.anchor;
+        let (new_s, new_e) = if edit_start == edit_end {
+            // Pure insertion
+            if edit_start <= s {
+                (s + inserted, e + inserted)
+            } else if edit_start < e {
+                (s, e + inserted)
+            } else {
+                (s, e)
+            }
+        } else {
+            // Removal / replacement of [edit_start, edit_end) with `inserted` chars
+            let adjust = |pos: usize| -> usize {
+                if pos <= edit_start {
+                    pos
+                } else if pos >= edit_end {
+                    pos - (edit_end - edit_start) + inserted
+                } else {
+                    edit_start + inserted
+                }
+            };
+            (adjust(s), adjust(e))
+        };
+        let max = self.len_chars();
+        let ns = new_s.min(max);
+        let ne = new_e.min(max);
+        if ns >= ne {
+            self.secondary_selection = None;
+        } else if forward {
+            self.secondary_selection = Some(Selection::new(ns, ne));
+        } else {
+            self.secondary_selection = Some(Selection::new(ne, ns));
+        }
+    }
+
     fn push_undo(&mut self) {
         self.undo_stack.push(UndoSnapshot {
             rope: self.rope.clone(),
             selections: self.selections.clone(),
+            secondary_selection: self.secondary_selection,
         });
         if self.undo_stack.len() > 256 {
             self.undo_stack.remove(0);
@@ -355,9 +431,11 @@ impl TextDocument {
             self.redo_stack.push(UndoSnapshot {
                 rope: self.rope.clone(),
                 selections: self.selections.clone(),
+                secondary_selection: self.secondary_selection,
             });
             self.rope = prev.rope;
             self.selections = prev.selections;
+            self.secondary_selection = prev.secondary_selection;
             self.dirty = true;
             self.kill_ring.clear_yank_tracking();
             true
@@ -371,9 +449,11 @@ impl TextDocument {
             self.undo_stack.push(UndoSnapshot {
                 rope: self.rope.clone(),
                 selections: self.selections.clone(),
+                secondary_selection: self.secondary_selection,
             });
             self.rope = next.rope;
             self.selections = next.selections;
+            self.secondary_selection = next.secondary_selection;
             self.dirty = true;
             self.kill_ring.clear_yank_tracking();
             true
@@ -796,6 +876,7 @@ impl TextDocument {
                 self.rope.remove(s..e);
             }
             self.rope.insert(s, &filtered);
+            self.adjust_secondary_for_edit(s, e, inserted_len);
             let net = inserted_len as isize - (e - s) as isize;
             delta_after.push((idx, net));
             new_ranges[idx] = Selection::point(s + inserted_len);
@@ -842,6 +923,7 @@ impl TextDocument {
             };
             if s < e {
                 self.rope.remove(s..e);
+                self.adjust_secondary_for_edit(s, e, 0);
                 deleted_any = true;
                 deltas.push((idx, -((e - s) as isize)));
             } else {
@@ -886,6 +968,7 @@ impl TextDocument {
             };
             if s < e {
                 self.rope.remove(s..e);
+                self.adjust_secondary_for_edit(s, e, 0);
                 deleted_any = true;
                 deltas.push((idx, -((e - s) as isize)));
             } else {
@@ -922,6 +1005,16 @@ impl TextDocument {
         let _ = self.delete_selections_to_kill_ring(true);
     }
 
+    /// Return the text inside the primary selection (or empty string if collapsed).
+    pub fn primary_selected_text(&self) -> String {
+        let p = self.selections.primary();
+        if p.is_empty() {
+            String::new()
+        } else {
+            self.rope.slice(p.start()..p.end()).to_string()
+        }
+    }
+
     /// Yank selected text into KillRing (without modifying document).
     pub fn yank_selections(&mut self) -> String {
         let mut parts = Vec::new();
@@ -939,8 +1032,27 @@ impl TextDocument {
         joined
     }
 
-    /// Delete active selections (or char under cursor if `delete_char_if_empty`).
+    /// Delete active selections (or char under cursor if `delete_char_if_empty`), pushing to KillRing.
     pub fn delete_selections_to_kill_ring(&mut self, delete_char_if_empty: bool) -> String {
+        self.delete_selections_inner(delete_char_if_empty, true)
+    }
+
+    /// Delete active selections (or char under cursor if `delete_char_if_empty`) WITHOUT modifying KillRing.
+    /// Used by Emacs-Meow `d` (`meow-delete`) so saved kill-ring entries remain intact.
+    pub fn delete_selections_no_kill(&mut self, delete_char_if_empty: bool) -> String {
+        self.delete_selections_inner(delete_char_if_empty, false)
+    }
+
+    /// Delete active selection or one char backward WITHOUT modifying KillRing (Emacs-Meow `D`).
+    pub fn delete_backward_no_kill(&mut self) {
+        self.backspace();
+    }
+
+    fn delete_selections_inner(
+        &mut self,
+        delete_char_if_empty: bool,
+        push_to_kill_ring: bool,
+    ) -> String {
         let mut deleted_parts = Vec::new();
         self.push_undo();
         let ranges = self.selections.ranges().to_vec();
@@ -961,6 +1073,7 @@ impl TextDocument {
                 let text = self.rope.slice(s..e).to_string();
                 deleted_parts.push(text);
                 self.rope.remove(s..e);
+                self.adjust_secondary_for_edit(s, e, 0);
                 any = true;
                 deltas.push((idx, -((e - s) as isize)));
             } else {
@@ -976,7 +1089,9 @@ impl TextDocument {
 
         deleted_parts.reverse();
         let joined = deleted_parts.join("\n");
-        self.kill_ring.push(joined.clone());
+        if push_to_kill_ring {
+            self.kill_ring.push(joined.clone());
+        }
 
         new_ranges.sort_by_key(|(idx, _)| *idx);
         deltas.sort_by_key(|(idx, _)| *idx);
@@ -1009,6 +1124,27 @@ impl TextDocument {
         } else {
             String::new()
         }
+    }
+
+    /// Replace active selection (or char under cursor if collapsed) with the top Kill-Ring entry,
+    /// keeping the Kill-Ring top unchanged so `r` (`meow-replace`) can be used repeatedly.
+    pub fn replace_selections_with_kill_ring(&mut self) -> bool {
+        let Some(text) = self.kill_ring.latest().map(str::to_string) else {
+            return false;
+        };
+        let max = self.len_chars();
+        self.selections.transform(|s| {
+            if s.is_empty() && s.head < max {
+                Selection::new(s.head, s.head + 1)
+            } else {
+                s
+            }
+        });
+        let start_before = self.selections.primary().start();
+        self.insert_str(&text);
+        let end_after = self.selections.primary().head;
+        self.kill_ring.last_yank_range = Some((start_before, end_after));
+        true
     }
 
     pub fn paste(&mut self, mode: PasteMode) -> bool {
@@ -1048,7 +1184,7 @@ impl TextDocument {
         true
     }
 
-    /// Emacs `M-y`: replace the just-yanked range with the previous Kill-Ring entry.
+    /// Emacs `M-y` / Meow `P`: replace the just-yanked range with the previous Kill-Ring entry.
     pub fn yank_pop(&mut self) -> bool {
         let Some((s, e)) = self.kill_ring.last_yank_range else {
             return false;
@@ -1060,7 +1196,9 @@ impl TextDocument {
             self.push_undo();
             self.rope.remove(s..e);
             self.rope.insert(s, &prev);
-            let new_end = s + prev.chars().count();
+            let inserted_len = prev.chars().count();
+            self.adjust_secondary_for_edit(s, e, inserted_len);
+            let new_end = s + inserted_len;
             self.selections.set_single(Selection::point(new_end));
             self.kill_ring.last_yank_range = Some((s, new_end));
             self.dirty = true;
@@ -1068,6 +1206,123 @@ impl TextDocument {
         } else {
             false
         }
+    }
+
+    /// Emacs-Meow `Y` (`meow-sync-grab`): replace the Grab (secondary selection) text
+    /// with the current primary selection's text in a single undoable edit.
+    pub fn sync_secondary_from_primary(&mut self) -> bool {
+        let Some(sec) = self.secondary_selection else {
+            return false;
+        };
+        let pri = self.selections.primary();
+        if sec.is_empty() || pri.is_empty() {
+            return false;
+        }
+        if pri.start() < sec.end() && sec.start() < pri.end() {
+            return false;
+        }
+        let pri_text = self.rope.slice(pri.start()..pri.end()).to_string();
+        let new_sec_len = pri_text.chars().count();
+        let sec_s = sec.start();
+        let sec_e = sec.end();
+        let sec_fwd = sec.head >= sec.anchor;
+        let delta = new_sec_len as isize - (sec_e - sec_s) as isize;
+
+        self.push_undo();
+        self.rope.remove(sec_s..sec_e);
+        self.rope.insert(sec_s, &pri_text);
+
+        let new_sec = if sec_fwd {
+            Selection::new(sec_s, sec_s + new_sec_len)
+        } else {
+            Selection::new(sec_s + new_sec_len, sec_s)
+        };
+        self.secondary_selection = Some(new_sec);
+
+        if sec_e <= pri.start() {
+            let new_a = (pri.anchor as isize + delta).max(0) as usize;
+            let new_h = (pri.head as isize + delta).max(0) as usize;
+            self.selections.set_single(Selection::new(new_a, new_h));
+        }
+        self.selections.clamp(self.len_chars());
+        self.dirty = true;
+        true
+    }
+
+    /// Emacs-Meow `R` (`meow-swap-grab`): atomically swap the text of the primary selection
+    /// and the Grab (secondary selection) in a single undoable edit.
+    pub fn swap_primary_and_secondary(&mut self) -> bool {
+        let Some(sec) = self.secondary_selection else {
+            return false;
+        };
+        let pri = self.selections.primary();
+        if sec.is_empty() || pri.is_empty() {
+            return false;
+        }
+        if pri.start() < sec.end() && sec.start() < pri.end() {
+            return false;
+        }
+
+        let pri_s = pri.start();
+        let pri_e = pri.end();
+        let pri_fwd = pri.head >= pri.anchor;
+        let sec_s = sec.start();
+        let sec_e = sec.end();
+        let sec_fwd = sec.head >= sec.anchor;
+
+        let pri_text = self.rope.slice(pri_s..pri_e).to_string();
+        let sec_text = self.rope.slice(sec_s..sec_e).to_string();
+        let pri_len = pri_text.chars().count();
+        let sec_len = sec_text.chars().count();
+
+        self.push_undo();
+        let (new_pri, new_sec) = if pri_e <= sec_s {
+            // Primary precedes Secondary: apply Secondary first so Primary offsets stay valid.
+            self.rope.remove(sec_s..sec_e);
+            self.rope.insert(sec_s, &pri_text);
+            self.rope.remove(pri_s..pri_e);
+            self.rope.insert(pri_s, &sec_text);
+
+            let delta = sec_len as isize - pri_len as isize;
+            let ns = (sec_s as isize + delta).max(0) as usize;
+            let np = if pri_fwd {
+                Selection::new(pri_s, pri_s + sec_len)
+            } else {
+                Selection::new(pri_s + sec_len, pri_s)
+            };
+            let nsec = if sec_fwd {
+                Selection::new(ns, ns + pri_len)
+            } else {
+                Selection::new(ns + pri_len, ns)
+            };
+            (np, nsec)
+        } else {
+            // Secondary precedes Primary: apply Primary first so Secondary offsets stay valid.
+            self.rope.remove(pri_s..pri_e);
+            self.rope.insert(pri_s, &sec_text);
+            self.rope.remove(sec_s..sec_e);
+            self.rope.insert(sec_s, &pri_text);
+
+            let delta = pri_len as isize - sec_len as isize;
+            let np_s = (pri_s as isize + delta).max(0) as usize;
+            let np = if pri_fwd {
+                Selection::new(np_s, np_s + sec_len)
+            } else {
+                Selection::new(np_s + sec_len, np_s)
+            };
+            let nsec = if sec_fwd {
+                Selection::new(sec_s, sec_s + pri_len)
+            } else {
+                Selection::new(sec_s + pri_len, sec_s)
+            };
+            (np, nsec)
+        };
+
+        self.selections.set_single(new_pri);
+        self.selections.clamp(self.len_chars());
+        self.secondary_selection = Some(new_sec);
+        self.dirty = true;
+        true
     }
 
     pub fn open_line(&mut self, above: bool) {
@@ -1081,6 +1336,35 @@ impl TextDocument {
         } else {
             self.move_line_end(false);
             self.insert_str("\n");
+        }
+    }
+
+    /// Open a new line above or below preserving leading indentation of the current line
+    /// (used by Emacs-Meow `A` `meow-open-below` / `I` `meow-open-above`).
+    pub fn open_line_indented(&mut self, above: bool) {
+        if self.constraint == EditConstraint::SingleLine {
+            return;
+        }
+        let head = self.selections.primary().head;
+        let (line, _) = self.char_to_line_col(head);
+        let line_text = self.line_text_no_newline(line);
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        if above {
+            let line_start = self.rope.line_to_char(line);
+            self.selections.set_single(Selection::point(line_start));
+            let payload = format!("{indent}\n");
+            self.insert_str(&payload);
+            // Place caret right after the newly inserted indentation on the new line above
+            self.selections
+                .set_single(Selection::point(line_start + indent.chars().count()));
+        } else {
+            let line_end = self.rope.line_to_char(line) + self.line_len_chars_no_nl(line);
+            self.selections.set_single(Selection::point(line_end));
+            let payload = format!("\n{indent}");
+            self.insert_str(&payload);
         }
     }
 
