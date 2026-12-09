@@ -2,7 +2,7 @@ use ghostty_vt::key::{Action as VtKeyAction, Encoder, Event as VtKeyEvent, Key a
 use ghostty_vt::render::{CellIterator, CursorVisualStyle, RowIterator};
 use ghostty_vt::screen::{CellWide, Screen};
 use ghostty_vt::style::Underline;
-use ghostty_vt::terminal::{Event as VtEvent, ScrollViewport};
+use ghostty_vt::terminal::{Event as VtEvent, Mode as VtMode, ScrollViewport};
 use ghostty_vt::{RenderState, Terminal, TerminalOptions};
 use glyphst_sdk::{
     ColorSpec, CursorShape, KeyCode, KeyStroke, StreamSender, TerminalRenderData, TerminalSpan,
@@ -97,8 +97,8 @@ pub fn spawn_vt_session(opts: SpawnTermOpts, stream_tx: StreamSender) -> Result<
         .openpty(PtySize {
             rows,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: cols.saturating_mul(8),
+            pixel_height: rows.saturating_mul(16),
         })
         .map_err(|e| format!("failed to allocate PTY: {e}"))?;
 
@@ -115,6 +115,8 @@ pub fn spawn_vt_session(opts: SpawnTermOpts, stream_tx: StreamSender) -> Result<
     if opts.cwd.is_dir() {
         cmd.cwd(&opts.cwd);
     }
+    cmd.env_remove("COLUMNS");
+    cmd.env_remove("LINES");
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("GLYPHST_TERMINAL", "1");
@@ -210,7 +212,19 @@ fn run_vt_actor(
         rows: initial_rows,
         max_scrollback: opts.scrollback_bytes,
     }) {
-        Ok(t) => t,
+        Ok(mut t) => {
+            // Enable VT100 auto-wraparound (DECAWM, mode 7) and soft-wrap reverse wraparound
+            // (mode 45) so long input lines soft-wrap, reflow on pane resize, and Backspace
+            // (`\x08`) deletes cleanly across soft-wrapped continuation rows in every shell/TTY.
+            let _ = t.set_mode_default(VtMode::WRAPAROUND, true);
+            let _ = t.set_mode(VtMode::WRAPAROUND, true);
+            let _ = t.set_mode_default(VtMode::REVERSE_WRAP, true);
+            let _ = t.set_mode(VtMode::REVERSE_WRAP, true);
+            // Populate ghostty-vt's cached `SizeReportSize` immediately so CSI 14/16/18 t queries
+            // return exact pane dimensions even before the first subsequent resize.
+            let _ = t.resize(initial_cols, initial_rows, 8, 16);
+            t
+        }
         Err(e) => {
             let _ = stream_tx.send(ViewMessage::Custom(Box::new(TermActorMsg::Error {
                 generation: gen_id,
@@ -362,10 +376,18 @@ fn run_vt_actor(
                         let _ = master.resize(PtySize {
                             rows,
                             cols,
-                            pixel_width: 0,
-                            pixel_height: 0,
+                            pixel_width: cols.saturating_mul(8),
+                            pixel_height: rows.saturating_mul(16),
                         });
                         let _ = terminal.resize(cols, rows, 8, 16);
+                        // Flush any Mode 2048 in-band size report queued by `terminal.resize`.
+                        for ev in terminal.events() {
+                            if let VtEvent::PtyWrite(reply) = ev {
+                                let _ = writer.write_all(&reply);
+                                let _ = writer.flush();
+                            }
+                        }
+                        render_held_since = None;
                         dirty = true;
                     }
                 }

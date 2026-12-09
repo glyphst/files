@@ -2514,4 +2514,115 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn e2e_side_by_side_terminal_soft_wraps_long_input_without_clipping() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_term_wrap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = GlyphstApp::new().add_plugins((
+            FilesPlugin::default(),
+            TerminalPlugin::default()
+                .shell("/bin/sh")
+                .shell_args(vec!["-i".into()])
+                .default_open_target(OpenTarget::SplitHorizontal),
+        ));
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 8).await;
+
+        // Render initial 90x24 frame so `last_main_area` is populated BEFORE opening the split terminal!
+        let _ = app.render_snapshot(90, 24);
+
+        // Open side-by-side terminal split inside a 90x24 screen:
+        // Left FilesView = 44 cols, divider = 1 col, Right Terminal = 45 cols (height = 21).
+        // Because `predict_target_pane_size` passes `viewport_hint(45, 21)`, the PTY opens directly at 45x21!
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        let open_tasks = app.handle_key(KeyStroke::char('\''));
+        app.spawn_tasks(open_tasks, &tx);
+        let snap_initial = app.render_snapshot(90, 24);
+        let active_wid = snap_initial.active_window;
+        if let glyphst_sdk::UiNode::Terminal(ref td) = snap_initial.windows[&active_wid].ui {
+            assert_eq!(td.cols, 45, "new side-by-side terminal must start at exact 45-col pane width");
+            assert_eq!(td.rows, 21, "new side-by-side terminal must start at exact 21-row pane height");
+        } else {
+            panic!("expected Terminal UiNode in active right split");
+        }
+        drain_tasks(&mut app, &tx, &mut rx, 10).await;
+
+        // Type a 56-char command (> 45 cols!) straight into the terminal
+        let cmd_text = "echo 1111111111222222222233333333334444444444_WRAP_END_OK";
+        for ch in cmd_text.chars() {
+            let kt = app.handle_key(KeyStroke::char(ch));
+            app.spawn_tasks(kt, &tx);
+        }
+
+        let backend = TestBackend::new(90, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut found_wrapped_tail = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_millis(60), rx.recv()).await
+            {
+                let more = app.deliver_message(bid, msg);
+                app.spawn_tasks(more, &tx);
+            }
+            let snap = app.render_snapshot(90, 24);
+            terminal.draw(|f| { render_workspace(f, &snap); }).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            if rendered.contains("WRAP_END_OK") {
+                found_wrapped_tail = true;
+                break;
+            }
+        }
+        assert!(
+            found_wrapped_tail,
+            "input exceeding the 45-col side-by-side terminal pane must soft-wrap and remain visible"
+        );
+
+        // Press Backspace 35 times -> must cross back from wrapped line 2 onto line 1!
+        for _ in 0..35 {
+            let kt = app.handle_key(KeyStroke::parse("backspace").unwrap());
+            app.spawn_tasks(kt, &tx);
+        }
+        let mut deleted_onto_line1 = false;
+        let bs_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < bs_deadline {
+            if let Ok(Some((bid, msg))) =
+                tokio::time::timeout(Duration::from_millis(60), rx.recv()).await
+            {
+                let more = app.deliver_message(bid, msg);
+                app.spawn_tasks(more, &tx);
+            }
+            let snap = app.render_snapshot(90, 24);
+            terminal.draw(|f| { render_workspace(f, &snap); }).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            if !rendered.contains("3333333333") && rendered.contains("1111111111") {
+                deleted_onto_line1 = true;
+                break;
+            }
+        }
+        assert!(
+            deleted_onto_line1,
+            "backward delete across soft-wrap must delete cleanly back onto the first line"
+        );
+
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

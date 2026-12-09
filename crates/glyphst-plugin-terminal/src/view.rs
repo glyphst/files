@@ -85,9 +85,14 @@ impl TerminalView {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cwd.to_string_lossy().to_string());
 
+        let (init_cols, init_rows) = ctx
+            .viewport_hint
+            .map(|(w, h)| (w.max(8), h.max(3)))
+            .unwrap_or((80, 24));
+
         let blank = Arc::new(TerminalRenderData {
-            cols: 80,
-            rows: 24,
+            cols: init_cols,
+            rows: init_rows,
             lines: Vec::new(),
             cursor: Some((0, 0)),
             cursor_shape: CursorShape::Block,
@@ -116,8 +121,8 @@ impl TerminalView {
             generation: 0,
             handle: None,
             last_render: blank,
-            last_size_cols: AtomicU16::new(80),
-            last_size_rows: AtomicU16::new(24),
+            last_size_cols: AtomicU16::new(init_cols),
+            last_size_rows: AtomicU16::new(init_rows),
             escape_key,
             toggle_key,
             pending_escape_double: false,

@@ -350,6 +350,9 @@ pub struct ViewCtx {
     pub active_edit_scheme: String,
     pub terminal_caps: TerminalCaps,
     pub clipboard: FileClipboardState,
+    /// Optional inner `(width, height)` hint for the target pane when instantiating a new view
+    /// (lets PTY/terminal views open directly at the exact split pane dimensions on frame 0).
+    pub viewport_hint: Option<(u16, u16)>,
     commands: Vec<ViewCommand>,
 }
 
@@ -360,12 +363,18 @@ impl ViewCtx {
             active_edit_scheme,
             terminal_caps,
             clipboard: FileClipboardState::default(),
+            viewport_hint: None,
             commands: Vec::new(),
         }
     }
 
     pub fn with_clipboard(mut self, clipboard: FileClipboardState) -> Self {
         self.clipboard = clipboard;
+        self
+    }
+
+    pub fn with_viewport_hint(mut self, width: u16, height: u16) -> Self {
+        self.viewport_hint = Some((width, height));
         self
     }
 

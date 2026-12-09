@@ -24,8 +24,8 @@ pub use reload::{
 };
 pub use vfs::{AppIntrospection, AppStateProvider, LocalFsProvider, ScratchFsProvider, VfsRouter};
 pub use workspace::{
-    AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode, TabSnapshot,
-    TabState, TabSummary, WindowState, Workspace,
+    split_two_lengths, AxisSerializable, BufferInfo, BufferSnapshot, SessionSnapshot, SplitNode,
+    TabSnapshot, TabState, TabSummary, WindowState, Workspace,
 };
 
 #[cfg(test)]
@@ -636,5 +636,106 @@ mod tests {
         let mut resumed = GlyphstApp::new().add_plugins(EdDummyPlugin);
         resumed.restore_snapshot(snap);
         assert_eq!(resumed.active_edit_scheme_id(), "meow");
+    }
+
+    #[test]
+    fn render_snapshot_passes_exact_split_pane_dimensions_to_render_ctx() {
+        use std::sync::Mutex;
+
+        struct SizeProbeView {
+            uri: Uri,
+            focus: FocusId,
+            seen: Arc<Mutex<Vec<(u16, u16)>>>,
+        }
+        impl PluginView for SizeProbeView {
+            fn view_type(&self) -> &'static str {
+                "size_probe"
+            }
+            fn title(&self) -> String {
+                "Probe".into()
+            }
+            fn uri(&self) -> Uri {
+                self.uri.clone()
+            }
+            fn focus_id(&self) -> FocusId {
+                self.focus
+            }
+            fn key_context(&self) -> KeyContext {
+                KeyContext::new()
+                    .with("view", "size_probe")
+                    .with("mode", "normal")
+            }
+            fn mode_badge(&self) -> (String, ThemeToken) {
+                ("PROBE".into(), ThemeToken::ModeNormal)
+            }
+            fn render(&self, ctx: &RenderCtx) -> UiNode {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((ctx.viewport_width, ctx.viewport_height));
+                UiNode::Empty
+            }
+            fn handle_action(&mut self, _: &ActionInvocation, _: &mut ViewCtx) -> ActionResult {
+                ActionResult::Ignored
+            }
+        }
+        struct SizeProbeFactory(Arc<Mutex<Vec<(u16, u16)>>>);
+        impl ViewFactory for SizeProbeFactory {
+            fn view_type(&self) -> &'static str {
+                "size_probe"
+            }
+            fn supports_uri(&self, _: &Uri, _: Option<bool>) -> Option<u32> {
+                Some(100)
+            }
+            fn create(
+                &self,
+                uri: Uri,
+                focus_id: FocusId,
+                _: &str,
+                _: &mut ViewCtx,
+            ) -> Box<dyn PluginView> {
+                Box::new(SizeProbeView {
+                    uri,
+                    focus: focus_id,
+                    seen: self.0.clone(),
+                })
+            }
+        }
+        struct SizeProbePlugin(Arc<Mutex<Vec<(u16, u16)>>>);
+        impl AppPlugin for SizeProbePlugin {
+            fn id(&self) -> &'static str {
+                "size_probe"
+            }
+            fn build(&self, reg: &mut dyn PluginRegistrar) {
+                reg.register_view_factory(Arc::new(SizeProbeFactory(self.0.clone())));
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut app = GlyphstApp::new().add_plugins(SizeProbePlugin(seen.clone()));
+        app.bootstrap(Uri::state("/"));
+
+        // 1. Single pane in 100x30 (default chrome: TopBar=1, Minibuffer=1, PerWindow modeline=1 -> inner 100x27)
+        let _ = app.render_snapshot(100, 30);
+        assert_eq!(*seen.lock().unwrap(), vec![(100, 27)]);
+
+        // 2. Side-by-side split (`alt-v` -> Horizontal with 1-col divider: 49 | 1 | 50, height 27)
+        seen.lock().unwrap().clear();
+        app.handle_key(KeyStroke::parse("alt-v").unwrap());
+        let _ = app.render_snapshot(100, 30);
+        let mut h_sizes = seen.lock().unwrap().clone();
+        h_sizes.sort();
+        assert_eq!(h_sizes, vec![(49, 27), (50, 27)]);
+
+        // 3. Close split, then stacked vertical split (`alt-s` -> 28 main height split 14 / 14, minus 1 modeline each -> 13 / 13)
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::char('w'));
+        app.handle_key(KeyStroke::char('q'));
+        seen.lock().unwrap().clear();
+        app.handle_key(KeyStroke::parse("alt-s").unwrap());
+        let _ = app.render_snapshot(100, 30);
+        let mut v_sizes = seen.lock().unwrap().clone();
+        v_sizes.sort();
+        assert_eq!(v_sizes, vec![(100, 13), (100, 13)]);
     }
 }

@@ -1025,4 +1025,281 @@ mod tests {
             .all(|c| !matches!(c, ViewCommand::KillBuffer(_))));
         assert_eq!(v_keep.mode_badge().0, "TERM EXITED(0)");
     }
+
+    #[test]
+    fn libghostty_vt_soft_wraps_long_input_and_reflows_on_resize() {
+        let (tx, rx) = mpsc::channel::<ViewMessage>();
+        let sender = StreamSender::new(move |msg| tx.send(msg).is_ok());
+
+        // Start a PTY at 80x24, immediately resize it down to 28x10, then echo a 52-char line
+        // and verify `libghostty-vt` soft-wraps it across multiple rows with cursor in-bounds!
+        let opts = SpawnTermOpts {
+            generation: 1,
+            cwd: std::env::temp_dir(),
+            shell: Some("/bin/sh".into()),
+            args: vec!["-i".into()],
+            cols: 80,
+            rows: 24,
+            scrollback_bytes: 1024 * 1024,
+            allow_clipboard_write: false,
+        };
+        let handle = vt_actor::spawn_vt_session(opts, sender).expect("spawn sh PTY");
+        handle.send(VtCommand::Resize { cols: 28, rows: 10 });
+
+        // Wait for `sh` prompt to appear before typing so cooked-mode echo doesn't precede readline
+        let prompt_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < prompt_deadline {
+            if let Ok(ViewMessage::Custom(p)) = rx.recv_timeout(Duration::from_millis(80))
+                && let Some(TermActorMsg::Frame { render, .. }) = p.downcast_ref::<TermActorMsg>()
+                && vt_actor::extract_plain_text(render).contains('$')
+            {
+                break;
+            }
+        }
+
+        // Type a 46-char line (> 28 cols) directly as keystrokes
+        let payload = "echo AAAABBBBCCCCDDDDEEEEFFFFGGGG_TAIL_OK";
+        for ch in payload.chars() {
+            handle.send(VtCommand::KeyInput(KeyStroke::char(ch)));
+        }
+
+        let mut last_render: Option<Arc<glyphst_sdk::TerminalRenderData>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(ViewMessage::Custom(p)) => {
+                    if let Some(TermActorMsg::Frame { render, .. }) =
+                        p.downcast_ref::<TermActorMsg>()
+                    {
+                        last_render = Some(render.clone());
+                        if render.cols == 28 && vt_actor::extract_plain_text(render).contains("TAIL_OK")
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+
+        let render = last_render.expect("expected rendered frame");
+        let plain = vt_actor::extract_plain_text(&render);
+        assert_eq!(render.cols, 28);
+        assert_eq!(render.rows, 10);
+        assert!(
+            plain.contains("TAIL_OK"),
+            "expected wrapped tail text to stay visible inside 28-col grid, got:\n{plain}"
+        );
+        assert!(
+            plain.lines().count() >= 2,
+            "expected long input to soft-wrap across >=2 rows at 28 cols, got:\n{plain}"
+        );
+        if let Some((cy, cx)) = render.cursor {
+            assert!(cx < 28 && cy < 10, "cursor ({cy}, {cx}) must stay within 28x10 pane");
+        }
+
+        // Test Backspace crossing back from wrapped line 2 onto line 1 in `/bin/sh -i`!
+        for _ in 0..30 {
+            handle.send(VtCommand::KeyInput(KeyStroke::parse("backspace").unwrap()));
+        }
+        let mut sh_after_bs = render.clone();
+        let sh_bs_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < sh_bs_deadline {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(ViewMessage::Custom(p)) => {
+                    if let Some(TermActorMsg::Frame { render: r, .. }) =
+                        p.downcast_ref::<TermActorMsg>()
+                    {
+                        sh_after_bs = r.clone();
+                        if !vt_actor::extract_plain_text(r).contains("CCCC") {
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        let sh_plain_bs = vt_actor::extract_plain_text(&sh_after_bs);
+        assert!(
+            !sh_plain_bs.contains("CCCC"),
+            "sh backspace across soft-wrap must delete back onto line 1! got:\n{sh_plain_bs}"
+        );
+        handle.kill();
+
+        // Test cooked-mode TTY (`cat` using kernel ECHOE `\x08 \x08`) reverse-wrap across line 2 -> line 1!
+        {
+            let (ctx_tx, ctx_rx) = mpsc::channel::<ViewMessage>();
+            let csender = StreamSender::new(move |msg| ctx_tx.send(msg).is_ok());
+            let copts = SpawnTermOpts {
+                generation: 3,
+                cwd: std::env::temp_dir(),
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "exec cat".into()],
+                cols: 20,
+                rows: 6,
+                scrollback_bytes: 64 * 1024,
+                allow_clipboard_write: false,
+            };
+            let chandle = vt_actor::spawn_vt_session(copts, csender).expect("spawn cooked-mode cat PTY");
+            for ch in "11111111112222222222333333".chars() {
+                chandle.send(VtCommand::KeyInput(KeyStroke::char(ch)));
+            }
+            let c_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < c_deadline {
+                if let Ok(ViewMessage::Custom(p)) = ctx_rx.recv_timeout(Duration::from_millis(60))
+                    && let Some(TermActorMsg::Frame { render: r, .. }) = p.downcast_ref::<TermActorMsg>()
+                    && vt_actor::extract_plain_text(r).contains("333333")
+                {
+                    break;
+                }
+            }
+            // Send 14 Backspaces: 6 on line 2 + 8 back onto line 1 (requires DECSET 45 REVERSE_WRAP!)
+            for _ in 0..14 {
+                chandle.send(VtCommand::KeyInput(KeyStroke::parse("backspace").unwrap()));
+            }
+            let mut cat_plain = String::new();
+            let c_bs_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < c_bs_deadline {
+                if let Ok(ViewMessage::Custom(p)) = ctx_rx.recv_timeout(Duration::from_millis(60))
+                    && let Some(TermActorMsg::Frame { render: r, .. }) = p.downcast_ref::<TermActorMsg>()
+                {
+                    cat_plain = vt_actor::extract_plain_text(r);
+                    if !cat_plain.contains("2222") {
+                        break;
+                    }
+                }
+            }
+            chandle.kill();
+            assert!(
+                !cat_plain.contains("2222") && cat_plain.contains("1111111111"),
+                "cooked-mode TTY Backspace across soft-wrap must reverse-wrap onto line 1! got:\n{cat_plain}"
+            );
+        }
+
+        // Also test interactive `fish` when installed on the host (verifies real shell prompt + wrap!).
+        if let Ok(fish_path) = std::process::Command::new("sh")
+            .args(["-c", "command -v fish"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            && !fish_path.is_empty()
+        {
+            let (ftx, frx) = mpsc::channel::<ViewMessage>();
+            let fsender = StreamSender::new(move |msg| ftx.send(msg).is_ok());
+            let fopts = SpawnTermOpts {
+                generation: 2,
+                cwd: std::env::temp_dir(),
+                shell: Some(fish_path),
+                args: vec!["--no-config".into(), "-i".into()],
+                cols: 80,
+                rows: 24,
+                scrollback_bytes: 1024 * 1024,
+                allow_clipboard_write: false,
+            };
+            let fhandle = vt_actor::spawn_vt_session(fopts, fsender).expect("spawn fish PTY");
+            fhandle.send(VtCommand::Resize { cols: 32, rows: 10 });
+            std::thread::sleep(Duration::from_millis(120));
+            for ch in "echo 111111111122222222223333333333_FISH_WRAP_OK".chars() {
+                fhandle.send(VtCommand::KeyInput(KeyStroke::char(ch)));
+            }
+
+            let mut flast: Option<Arc<glyphst_sdk::TerminalRenderData>> = None;
+            let fdeadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < fdeadline {
+                match frx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(ViewMessage::Custom(p)) => {
+                        if let Some(TermActorMsg::Frame { render, .. }) =
+                            p.downcast_ref::<TermActorMsg>()
+                        {
+                            flast = Some(render.clone());
+                            if render.cols == 32
+                                && vt_actor::extract_plain_text(render).contains("FISH_WRAP_OK")
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            let frender = flast.expect("expected fish frame");
+            let fplain = vt_actor::extract_plain_text(&frender);
+            assert_eq!(frender.cols, 32);
+            assert!(
+                fplain.contains("FISH_WRAP_OK"),
+                "expected fish wrapped tail inside 32-col pane, got:\n{fplain}"
+            );
+            assert!(
+                fplain.lines().count() >= 2,
+                "expected fish input to wrap across >=2 rows at 32 cols, got:\n{fplain}"
+            );
+
+            // Press Backspace 35 times -> must cross back from row 2 onto row 1!
+            for _ in 0..35 {
+                fhandle.send(VtCommand::KeyInput(KeyStroke::parse("backspace").unwrap()));
+            }
+            let mut flast_bs: Option<Arc<glyphst_sdk::TerminalRenderData>> = None;
+            let bs_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < bs_deadline {
+                match frx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(ViewMessage::Custom(p)) => {
+                        if let Some(TermActorMsg::Frame { render, .. }) =
+                            p.downcast_ref::<TermActorMsg>()
+                        {
+                            flast_bs = Some(render.clone());
+                            let txt = vt_actor::extract_plain_text(render);
+                            if !txt.contains("2222222222") {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            let frender_bs = flast_bs.unwrap_or(frender);
+            let fplain_bs = vt_actor::extract_plain_text(&frender_bs);
+
+            // Verify `echo COLS=$COLUMNS` matches the 32-col pane width
+            fhandle.send(VtCommand::KeyInput(KeyStroke::ctrl('u')));
+            for ch in "echo COLS=$COLUMNS".chars() {
+                fhandle.send(VtCommand::KeyInput(KeyStroke::char(ch)));
+            }
+            fhandle.send(VtCommand::KeyInput(KeyStroke::parse("enter").unwrap()));
+            let mut flast_cols: Option<Arc<glyphst_sdk::TerminalRenderData>> = None;
+            let c_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < c_deadline {
+                match frx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(ViewMessage::Custom(p)) => {
+                        if let Some(TermActorMsg::Frame { render, .. }) =
+                            p.downcast_ref::<TermActorMsg>()
+                        {
+                            flast_cols = Some(render.clone());
+                            if vt_actor::extract_plain_text(render).contains("COLS=32") {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            let fplain_cols = flast_cols
+                .as_ref()
+                .map(|r| vt_actor::extract_plain_text(r))
+                .unwrap_or_default();
+
+            fhandle.kill();
+            assert!(
+                !fplain_bs.contains("2222222222"),
+                "backspace across soft-wrap must delete back onto line 1! got:\n{fplain_bs}"
+            );
+            assert!(
+                fplain_cols.contains("COLS=32"),
+                "fish $COLUMNS must match resized 32-col pane! got:\n{fplain_cols}"
+            );
+        }
+    }
 }

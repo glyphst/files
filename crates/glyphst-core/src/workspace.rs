@@ -1,4 +1,7 @@
-use glyphst_sdk::{Axis, BufferId, PluginView, TabId, Uri, WindowId};
+use glyphst_sdk::{
+    Axis, BufferId, ModelineStyle, PluginView, ShellChromeConfig, TabId, Uri, WindowBorderStyle,
+    WindowId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -44,6 +47,25 @@ pub struct NormalizedRect {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+}
+
+/// Exact split cell division shared between `glyphst-core` (`RenderCtx`) and `glyphst-ui-tui`
+/// (`render_split_node`) so every window's `RenderCtx` matches its rendered inner `Rect` to the
+/// exact column and row. Returns `(first_len, divider_len, second_len)`.
+pub fn split_two_lengths(total: u16, ratio: u16, has_divider: bool) -> (u16, u16, u16) {
+    let r1 = ratio.clamp(10, 90);
+    if has_divider && total >= 5 {
+        let avail = total.saturating_sub(1);
+        let first = ((u32::from(avail) * u32::from(r1)) / 100).max(1) as u16;
+        let second = avail.saturating_sub(first);
+        (first, 1, second)
+    } else {
+        let first = ((u32::from(total) * u32::from(r1)) / 100)
+            .max(u32::from(total > 0))
+            .min(u32::from(total)) as u16;
+        let second = total.saturating_sub(first);
+        (first, 0, second)
+    }
 }
 
 impl SplitNode {
@@ -103,6 +125,58 @@ impl SplitNode {
                 first.collect_leaves(out);
                 second.collect_leaves(out);
             }
+        }
+    }
+
+    /// Compute the exact inner content `(width, height)` for every visible leaf window, matching
+    /// `glyphst-ui-tui`'s `render_split_node` + `render_window_frame` cell-for-cell.
+    pub fn collect_inner_sizes(
+        &self,
+        width: u16,
+        height: u16,
+        chrome: &ShellChromeConfig,
+        out: &mut HashMap<WindowId, (u16, u16)>,
+    ) {
+        match self {
+            SplitNode::Leaf(id) => {
+                let show_per_win_modeline = matches!(
+                    chrome.modeline,
+                    ModelineStyle::PerWindow | ModelineStyle::Both
+                );
+                let (inner_w, inner_h) = match chrome.borders {
+                    WindowBorderStyle::MinimalDividers => {
+                        let h = if show_per_win_modeline && height > 1 {
+                            height.saturating_sub(1)
+                        } else {
+                            height
+                        };
+                        (width.max(1), h.max(1))
+                    }
+                    WindowBorderStyle::RoundedBorders => (
+                        width.saturating_sub(2).max(1),
+                        height.saturating_sub(2).max(1),
+                    ),
+                };
+                out.insert(*id, (inner_w, inner_h));
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match axis {
+                AxisSerializable::Horizontal => {
+                    let has_div = chrome.borders == WindowBorderStyle::MinimalDividers;
+                    let (w1, _, w2) = split_two_lengths(width, *ratio, has_div);
+                    first.collect_inner_sizes(w1, height, chrome, out);
+                    second.collect_inner_sizes(w2, height, chrome, out);
+                }
+                AxisSerializable::Vertical => {
+                    let (h1, _, h2) = split_two_lengths(height, *ratio, false);
+                    first.collect_inner_sizes(width, h1, chrome, out);
+                    second.collect_inner_sizes(width, h2, chrome, out);
+                }
+            },
         }
     }
 

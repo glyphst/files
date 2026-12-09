@@ -22,12 +22,12 @@ use glyphst_sdk::{
     Badge, BindingPriority, BufferId, BufferSummary, ClipboardOp, CompletionMatcher,
     ContextMenuContributor, DefaultPickerLayoutResolver, DockOverlay, EditRouteOutcome, EditTarget,
     FileClipboardState, FocusId, GlobalActionCtx, GlobalPluginHook, IconGlyph, JobStatus, KeyCode,
-    KeyContext, KeyStroke, KeymapBuilder, OpenTarget, PickerDecision, PickerKeyCtx, PickerLayout,
-    PickerLayoutContext, PickerLayoutResolver, PickerSession, PluginGroup, PluginRegistrar,
-    PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx, ShellChromeConfig,
-    StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest, TerminalCaps, Theme,
-    ThemeToken, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec,
-    WindowId, PICKER_BUFFER_ID,
+    KeyContext, KeyStroke, KeymapBuilder, ModelineStyle, OpenTarget, PickerDecision, PickerKeyCtx,
+    PickerLayout, PickerLayoutContext, PickerLayoutResolver, PickerSession, PluginGroup,
+    PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx,
+    ShellChromeConfig, StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest,
+    TerminalCaps, Theme, ThemeToken, TopBarStyle, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory,
+    ViewMessage, VirtualBufferSpec, WindowId, PICKER_BUFFER_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -142,6 +142,7 @@ pub struct GlyphstApp {
     last_system_clipboard: Option<String>,
     overlay: Option<ActiveOverlay>,
     status_message: Option<(String, bool)>,
+    last_main_area: std::cell::Cell<Option<(u16, u16)>>,
     next_focus_id: u64,
     pub should_quit: bool,
 }
@@ -193,6 +194,7 @@ impl GlyphstApp {
             last_system_clipboard: None,
             overlay: None,
             status_message: None,
+            last_main_area: std::cell::Cell::new(None),
             next_focus_id: 1,
             should_quit: false,
         };
@@ -380,6 +382,40 @@ impl GlyphstApp {
             self.terminal_caps.clone(),
         )
         .with_clipboard(self.clipboard.clone())
+    }
+
+    /// Predict the exact inner `(width, height)` of the pane that will receive a newly opened view
+    /// for `target`, using the most recently rendered `main_area` and current `SplitNode` layout.
+    fn predict_target_pane_size(&self, target: OpenTarget) -> Option<(u16, u16)> {
+        let (main_w, main_h) = self.last_main_area.get()?;
+        let ws = self.workspace.as_ref()?;
+        let tab = ws.active_tab_state();
+        let active_win = tab.active_window;
+        let mut sim_layout = tab.layout.clone();
+        let probe_win = match target {
+            OpenTarget::SameWindow => active_win,
+            OpenTarget::SplitHorizontal => {
+                let id = WindowId(u64::MAX);
+                sim_layout.split_leaf(active_win, Axis::Horizontal, id);
+                id
+            }
+            OpenTarget::SplitVertical => {
+                let id = WindowId(u64::MAX);
+                sim_layout.split_leaf(active_win, Axis::Vertical, id);
+                id
+            }
+        };
+        let mut sizes = HashMap::new();
+        sim_layout.collect_inner_sizes(main_w, main_h, &self.chrome, &mut sizes);
+        sizes.get(&probe_win).copied()
+    }
+
+    fn predict_new_tab_pane_size(&self) -> Option<(u16, u16)> {
+        let (main_w, main_h) = self.last_main_area.get()?;
+        let mut sizes = HashMap::new();
+        let probe = WindowId(u64::MAX);
+        SplitNode::Leaf(probe).collect_inner_sizes(main_w, main_h, &self.chrome, &mut sizes);
+        sizes.get(&probe).copied()
     }
 
     pub fn snapshot(&self) -> Option<SessionSnapshot> {
@@ -1263,157 +1299,11 @@ impl GlyphstApp {
 
         let mut window_renders = HashMap::new();
         let resolved_vertico_layout = self.active_vertico_layout(width, height);
-        let (eff_width, eff_height) = match resolved_vertico_layout {
-            Some(PickerLayout::Left { width_percent }) | Some(PickerLayout::Right { width_percent })
-                if width >= 44 && height >= 6 =>
-            {
-                let side_w = ((u32::from(width) * u32::from(width_percent.clamp(20, 80))) / 100)
-                    as u16;
-                (width.saturating_sub(side_w.saturating_add(1)).max(10), height)
-            }
-            Some(PickerLayout::Adaptive {
-                side_width_percent,
-                bottom_height_percent,
-            }) => {
-                if width >= 44 && height >= 6 && self.terminal_caps.is_landscape(width, height) {
-                    let side_w =
-                        ((u32::from(width) * u32::from(side_width_percent.clamp(20, 80))) / 100)
-                            as u16;
-                    (width.saturating_sub(side_w.saturating_add(1)).max(10), height)
-                } else {
-                    let bot_h =
-                        ((u32::from(height) * u32::from(bottom_height_percent.clamp(20, 75)))
-                            / 100) as u16;
-                    (width, height.saturating_sub(bot_h).max(4))
-                }
-            }
-            _ => (width, height),
-        };
-
-        let (
-            tabs,
-            layout,
-            active_window,
-            zoomed,
-            mode_label,
-            mode_token,
-            active_uri,
-            active_title,
-            active_dirty,
-            active_history_depth,
-            status_right,
-            buffer_count,
-            inline_prompt,
-        ) = if let Some(ws) = &self.workspace {
-            let tab = ws.active_tab_state();
-            let eff_layout = tab.effective_layout();
-            let mut visible_wins = Vec::new();
-            eff_layout.collect_leaves(&mut visible_wins);
-
-            for wid in visible_wins {
-                if let Some(win) = tab.windows.get(&wid)
-                    && let Some(view) = ws.buffers.get(&win.active_buffer)
-                {
-                    let focused = wid == tab.active_window && self.overlay.is_none();
-                    let rctx = RenderCtx {
-                        window_id: wid,
-                        buffer_id: win.active_buffer,
-                        focused,
-                        viewport_width: eff_width,
-                        viewport_height: eff_height,
-                        terminal_caps: self.terminal_caps.clone(),
-                        chrome: self.chrome.clone(),
-                        clipboard: self.clipboard.clone(),
-                    };
-                    let (ml, mt) = view.mode_badge();
-                    let view_uri = view.uri();
-                    let plugin_badges: Vec<Badge> = self
-                        .hooks
-                        .iter()
-                        .filter_map(|h| h.modeline_segment(Some(&view_uri)))
-                        .collect();
-                    window_renders.insert(
-                        wid,
-                        WindowRenderSnapshot {
-                            window_id: wid,
-                            buffer_id: win.active_buffer,
-                            title: view.title(),
-                            uri: view_uri.to_string(),
-                            focused: wid == tab.active_window,
-                            dirty: view.is_dirty(),
-                            history_depth: win.back_stack.len(),
-                            mode_label: ml,
-                            mode_token: mt,
-                            status_right: view.pane_status_right(),
-                            plugin_badges,
-                            ui: view.render(&rctx),
-                        },
-                    );
-                }
-            }
-            let hist_depth = tab
-                .windows
-                .get(&tab.active_window)
-                .map(|w| w.back_stack.len())
-                .unwrap_or(0);
-            let inline = ws
-                .active_view()
-                .and_then(|v| v.inline_minibuffer_render(self.overlay.is_none()));
-            let (ml, mt, uri, title, dirty, right) = ws
-                .active_view()
-                .map(|v| {
-                    let (m, t) = v.mode_badge();
-                    (
-                        m,
-                        t,
-                        v.uri().to_string(),
-                        v.title(),
-                        v.is_dirty(),
-                        v.pane_status_right(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        "IDLE".into(),
-                        ThemeToken::ModeNormal,
-                        String::new(),
-                        String::new(),
-                        false,
-                        None,
-                    )
-                });
-            (
-                ws.tab_summaries(),
-                eff_layout,
-                tab.active_window,
-                tab.zoomed_window.is_some(),
-                ml,
-                mt,
-                uri,
-                title,
-                dirty,
-                hist_depth,
-                right,
-                ws.buffers.len(),
-                inline,
-            )
-        } else {
-            (
-                Vec::new(),
-                SplitNode::Leaf(WindowId(0)),
-                WindowId(0),
-                false,
-                "BOOT".into(),
-                ThemeToken::ModeNormal,
-                String::new(),
-                String::new(),
-                false,
-                0,
-                None,
-                0,
-                None,
-            )
-        };
+        let inline_prompt = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.active_view())
+            .and_then(|v| v.inline_minibuffer_render(self.overlay.is_none()));
 
         let pending_chord = if !self.keymap.pending_prefix().is_empty() {
             let s: Vec<String> = self
@@ -1626,6 +1516,224 @@ impl GlyphstApp {
             .iter()
             .filter_map(|h| h.dock_overlay(width))
             .collect();
+
+        // Compute the exact `main_area` (width, height) matching `glyphst-ui-tui`'s layout stack
+        // so every split pane receives its exact inner `(cols, rows)` in `RenderCtx`.
+        let tab_count = self.workspace.as_ref().map(|ws| ws.tabs.len()).unwrap_or(0);
+        let top_bar_h: u16 = match self.chrome.top_bar {
+            TopBarStyle::Always => 1,
+            TopBarStyle::TabsOnly => u16::from(tab_count > 1),
+            TopBarStyle::Hidden => 0,
+        };
+        let global_modeline_h: u16 = match self.chrome.modeline {
+            ModelineStyle::Global | ModelineStyle::Both => 1,
+            ModelineStyle::PerWindow => 0,
+        };
+        let dock_total_h: u16 = dock_overlays
+            .iter()
+            .map(|d| d.height)
+            .sum::<u16>()
+            .min(height / 2);
+        let transient_dock_h: u16 = match &modal_overlay {
+            Some(OverlayRenderData::Transient { spec, .. }) => {
+                let cols = ((width as usize) / 34).clamp(1, 3);
+                let mut rows = 1usize;
+                if !spec.flags.is_empty() {
+                    rows += 1 + spec.flags.len().div_ceil(cols);
+                }
+                if !spec.actions.is_empty() {
+                    rows += 1 + spec.actions.len().div_ceil(cols);
+                }
+                ((rows as u16) + 1).max(4).min(height / 2)
+            }
+            _ => 0,
+        };
+        let (side_picker_w, mini_h): (u16, u16) = if !self.chrome.show_minibuffer {
+            (0, 0)
+        } else {
+            match &minibuffer {
+                MinibufferRenderData::Echo { .. } | MinibufferRenderData::InlinePrompt(_) => (0, 1),
+                MinibufferRenderData::Vertico { rows, layout, .. } => {
+                    let can_side_split = width >= 44 && height >= 6;
+                    match *layout {
+                        PickerLayout::Left { width_percent }
+                        | PickerLayout::Right { width_percent }
+                            if can_side_split =>
+                        {
+                            let max_side = width.saturating_sub(19).max(18);
+                            let pw = (((u32::from(width) * u32::from(width_percent.clamp(20, 80)))
+                                / 100) as u16)
+                                .clamp(18.min(max_side), max_side);
+                            (pw.saturating_add(1), 0)
+                        }
+                        PickerLayout::Adaptive {
+                            side_width_percent,
+                            bottom_height_percent,
+                        } => {
+                            if can_side_split && self.terminal_caps.is_landscape(width, height) {
+                                let max_side = width.saturating_sub(19).max(18);
+                                let pw = (((u32::from(width)
+                                    * u32::from(side_width_percent.clamp(20, 80)))
+                                    / 100) as u16)
+                                    .clamp(18.min(max_side), max_side);
+                                (pw.saturating_add(1), 0)
+                            } else {
+                                let target = ((u32::from(height)
+                                    * u32::from(bottom_height_percent.clamp(20, 75)))
+                                    / 100) as u16;
+                                let max_h = height.saturating_sub(4).max(3).min(height);
+                                let min_h = 4.min(max_h);
+                                (0, target.clamp(min_h, max_h))
+                            }
+                        }
+                        _ => {
+                            let mut distinct_groups = 0usize;
+                            let mut last_g: Option<&str> = None;
+                            for r in rows.iter().take(10) {
+                                if let Some(ref g) = r.group
+                                    && last_g != Some(g.as_str())
+                                {
+                                    distinct_groups += 1;
+                                    last_g = Some(g.as_str());
+                                }
+                            }
+                            let vis = (rows.len() + distinct_groups).clamp(1, 10) as u16;
+                            (0, (vis + 2).min(height / 2).max(3.min(height)))
+                        }
+                    }
+                }
+            }
+        };
+        let main_w = width.saturating_sub(side_picker_w).max(1);
+        let chrome_h = top_bar_h
+            .saturating_add(transient_dock_h)
+            .saturating_add(dock_total_h)
+            .saturating_add(global_modeline_h)
+            .saturating_add(mini_h);
+        let main_h = height.saturating_sub(chrome_h).max(3.min(height));
+        self.last_main_area.set(Some((main_w, main_h)));
+
+        let (
+            tabs,
+            layout,
+            active_window,
+            zoomed,
+            mode_label,
+            mode_token,
+            active_uri,
+            active_title,
+            active_dirty,
+            active_history_depth,
+            status_right,
+            buffer_count,
+        ) = if let Some(ws) = &self.workspace {
+            let tab = ws.active_tab_state();
+            let eff_layout = tab.effective_layout();
+            let mut visible_wins = Vec::new();
+            eff_layout.collect_leaves(&mut visible_wins);
+            let mut pane_sizes: HashMap<WindowId, (u16, u16)> = HashMap::new();
+            eff_layout.collect_inner_sizes(main_w, main_h, &self.chrome, &mut pane_sizes);
+
+            for wid in visible_wins {
+                if let Some(win) = tab.windows.get(&wid)
+                    && let Some(view) = ws.buffers.get(&win.active_buffer)
+                {
+                    let focused = wid == tab.active_window && self.overlay.is_none();
+                    let (pane_w, pane_h) = pane_sizes.get(&wid).copied().unwrap_or((main_w, main_h));
+                    let rctx = RenderCtx {
+                        window_id: wid,
+                        buffer_id: win.active_buffer,
+                        focused,
+                        viewport_width: pane_w,
+                        viewport_height: pane_h,
+                        terminal_caps: self.terminal_caps.clone(),
+                        chrome: self.chrome.clone(),
+                        clipboard: self.clipboard.clone(),
+                    };
+                    let (ml, mt) = view.mode_badge();
+                    let view_uri = view.uri();
+                    let plugin_badges: Vec<Badge> = self
+                        .hooks
+                        .iter()
+                        .filter_map(|h| h.modeline_segment(Some(&view_uri)))
+                        .collect();
+                    window_renders.insert(
+                        wid,
+                        WindowRenderSnapshot {
+                            window_id: wid,
+                            buffer_id: win.active_buffer,
+                            title: view.title(),
+                            uri: view_uri.to_string(),
+                            focused: wid == tab.active_window,
+                            dirty: view.is_dirty(),
+                            history_depth: win.back_stack.len(),
+                            mode_label: ml,
+                            mode_token: mt,
+                            status_right: view.pane_status_right(),
+                            plugin_badges,
+                            ui: view.render(&rctx),
+                        },
+                    );
+                }
+            }
+            let hist_depth = tab
+                .windows
+                .get(&tab.active_window)
+                .map(|w| w.back_stack.len())
+                .unwrap_or(0);
+            let (ml, mt, uri, title, dirty, right) = ws
+                .active_view()
+                .map(|v| {
+                    let (m, t) = v.mode_badge();
+                    (
+                        m,
+                        t,
+                        v.uri().to_string(),
+                        v.title(),
+                        v.is_dirty(),
+                        v.pane_status_right(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        "IDLE".into(),
+                        ThemeToken::ModeNormal,
+                        String::new(),
+                        String::new(),
+                        false,
+                        None,
+                    )
+                });
+            (
+                ws.tab_summaries(),
+                eff_layout,
+                tab.active_window,
+                tab.zoomed_window.is_some(),
+                ml,
+                mt,
+                uri,
+                title,
+                dirty,
+                hist_depth,
+                right,
+                ws.buffers.len(),
+            )
+        } else {
+            (
+                Vec::new(),
+                SplitNode::Leaf(WindowId(0)),
+                WindowId(0),
+                false,
+                "BOOT".into(),
+                ThemeToken::ModeNormal,
+                String::new(),
+                String::new(),
+                false,
+                0,
+                None,
+                0,
+            )
+        };
 
         let clipboard_summary = if self.clipboard.is_empty() {
             None
@@ -3786,6 +3894,9 @@ impl GlyphstApp {
             return Vec::new();
         };
         let mut ctx = self.make_view_ctx(new_bid);
+        if let Some((pw, ph)) = self.predict_new_tab_pane_size() {
+            ctx = ctx.with_viewport_hint(pw, ph);
+        }
         if let Some(view) =
             self.instantiate_view(initial_uri, Some(true), Some(&vtype), focus_id, &mut ctx)
         {
@@ -3886,6 +3997,9 @@ impl GlyphstApp {
             return Vec::new();
         };
         let mut ctx = self.make_view_ctx(new_bid);
+        if let Some((pw, ph)) = self.predict_target_pane_size(target) {
+            ctx = ctx.with_viewport_hint(pw, ph);
+        }
         if let Some(mut view) =
             self.instantiate_view(uri, is_dir_hint, preferred_view.as_deref(), focus_id, &mut ctx)
         {

@@ -1,7 +1,7 @@
 use crate::image_cache::{ImageLookup, ImageManager};
 use glyphst_core::{
-    AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode, StatusBarRenderData,
-    VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
+    split_two_lengths, AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode,
+    StatusBarRenderData, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, GutterMarkKind, JobStatus,
@@ -528,16 +528,14 @@ fn render_split_node(
             second,
         } => match axis {
             AxisSerializable::Horizontal => {
-                let r1 = (*ratio).clamp(10, 90);
-                if snap.chrome.borders == WindowBorderStyle::MinimalDividers && area.width >= 5 {
-                    let avail = area.width.saturating_sub(1);
-                    let w1 = ((avail as u32 * r1 as u32) / 100).max(1) as u16;
-                    let w2 = avail.saturating_sub(w1);
+                let has_div = snap.chrome.borders == WindowBorderStyle::MinimalDividers;
+                let (w1, div, w2) = split_two_lengths(area.width, *ratio, has_div);
+                if div > 0 {
                     let parts = Layout::default()
                         .direction(Direction::Horizontal)
                         .constraints([
                             Constraint::Length(w1),
-                            Constraint::Length(1),
+                            Constraint::Length(div),
                             Constraint::Length(w2),
                         ])
                         .split(area);
@@ -547,17 +545,17 @@ fn render_split_node(
                 } else {
                     let parts = Layout::default()
                         .direction(Direction::Horizontal)
-                        .constraints([Constraint::Percentage(r1), Constraint::Percentage(100 - r1)])
+                        .constraints([Constraint::Length(w1), Constraint::Length(w2)])
                         .split(area);
                     render_split_node(frame, parts[0], first, snap, rstate);
                     render_split_node(frame, parts[1], second, snap, rstate);
                 }
             }
             AxisSerializable::Vertical => {
-                let r1 = (*ratio).clamp(10, 90);
+                let (h1, _, h2) = split_two_lengths(area.height, *ratio, false);
                 let parts = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Percentage(r1), Constraint::Percentage(100 - r1)])
+                    .constraints([Constraint::Length(h1), Constraint::Length(h2)])
                     .split(area);
                 render_split_node(frame, parts[0], first, snap, rstate);
                 render_split_node(frame, parts[1], second, snap, rstate);
@@ -1731,6 +1729,7 @@ fn render_terminal(
         return;
     }
 
+    let needs_soft_wrap_fallback = term.cols > inner.width;
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
     for row_idx in 0..(inner.height as usize) {
         if let Some(row_spans) = term.lines.get(row_idx) {
@@ -1759,6 +1758,27 @@ fn render_terminal(
                 }
                 spans.push(Span::styled(sp.text.clone(), st));
             }
+            if needs_soft_wrap_fallback {
+                // Trim unstyled trailing padding spaces so transient oversized frames wrap cleanly
+                // without creating artificial blank wrapped rows.
+                while let Some(last) = spans.last_mut() {
+                    let is_plain_bg = last.style.bg == Some(fallback_bg)
+                        && !last.style.add_modifier.contains(Modifier::UNDERLINED)
+                        && !last.style.add_modifier.contains(Modifier::CROSSED_OUT);
+                    if !is_plain_bg {
+                        break;
+                    }
+                    let trimmed = last.content.trim_end_matches(' ');
+                    if trimmed.is_empty() {
+                        spans.pop();
+                    } else {
+                        if trimmed.len() != last.content.len() {
+                            last.content = trimmed.to_string().into();
+                        }
+                        break;
+                    }
+                }
+            }
             lines.push(Line::from(spans));
         } else {
             lines.push(Line::from(Span::styled(
@@ -1767,10 +1787,11 @@ fn render_terminal(
             )));
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().fg(fallback_fg).bg(fallback_bg)),
-        inner,
-    );
+    let mut para = Paragraph::new(lines).style(Style::default().fg(fallback_fg).bg(fallback_bg));
+    if needs_soft_wrap_fallback {
+        para = para.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(para, inner);
 
     if term.scrollback_offset > 0 && inner.width >= 12 {
         let badge = format!(" SCROLL -{} ", term.scrollback_offset);
