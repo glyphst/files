@@ -98,6 +98,13 @@
             "-p"
             "glyphst-files"
           ];
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.aws-lc
+          ];
+          buildInputs = [
+            pkgs.aws-lc
+          ];
           GHOSTTY_VT_LIB_DIR = "${libghosttyVt}/lib";
           GHOSTTY_VT_INCLUDE_DIR = "${libghosttyVt}/include";
           doCheck = false;
