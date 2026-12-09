@@ -738,4 +738,139 @@ mod tests {
         v_sizes.sort();
         assert_eq!(v_sizes, vec![(100, 13), (100, 13)]);
     }
+
+    #[test]
+    fn theme_toggle_transparent_action_and_live_picker_group_navigation() {
+        use glyphst_sdk::{
+            ColorSpec, CompletionMatcher, LivePickerItem, LivePickerView, PickerDecision,
+            PickerSession, ThemeToken,
+        };
+
+        struct GroupedSession;
+        impl PickerSession for GroupedSession {
+            fn id(&self) -> &'static str {
+                "test.grouped"
+            }
+            fn prompt(&self) -> String {
+                "Test: ".into()
+            }
+            fn placeholder(&self) -> String {
+                String::new()
+            }
+            fn view(&self, _query: &str, _matcher: &dyn CompletionMatcher) -> LivePickerView {
+                LivePickerView {
+                    title: "Grouped".into(),
+                    status_badge: None,
+                    hint: None,
+                    total_unfiltered: Some(5),
+                    initial_selected: None,
+                    items: vec![
+                        LivePickerItem::new(0, "1:", "", "a1").with_group("a.rs"),
+                        LivePickerItem::new(1, "2:", "", "a2").with_group("a.rs"),
+                        LivePickerItem::new(2, "10:", "", "b1").with_group("b.rs"),
+                        LivePickerItem::new(3, "20:", "", "b2").with_group("b.rs"),
+                        LivePickerItem::new(4, "5:", "", "c1").with_group("c.rs"),
+                    ],
+                }
+            }
+            fn on_submit(
+                &mut self,
+                _q: &str,
+                _sel: Option<&LivePickerItem>,
+                _items: &[LivePickerItem],
+            ) -> PickerDecision {
+                PickerDecision::Cancel
+            }
+        }
+
+        struct GroupedPlugin;
+        impl AppPlugin for GroupedPlugin {
+            fn id(&self) -> &'static str {
+                "grouped_test"
+            }
+            fn build(&self, reg: &mut dyn PluginRegistrar) {
+                reg.register_hook(Box::new(GroupedHook));
+            }
+        }
+        struct GroupedHook;
+        impl glyphst_sdk::GlobalPluginHook for GroupedHook {
+            fn id(&self) -> &'static str {
+                "grouped_test"
+            }
+            fn handle_action(
+                &mut self,
+                action: &ActionInvocation,
+                gctx: &mut glyphst_sdk::GlobalActionCtx<'_>,
+            ) -> ActionResult {
+                if action.id.as_str() == "test.open_grouped" {
+                    gctx.ctx.open_live_picker(Box::new(GroupedSession));
+                    return ActionResult::Handled;
+                }
+                ActionResult::Ignored
+            }
+        }
+
+        let mut app = GlyphstApp::new().add_plugins((DummyPlugin, GroupedPlugin));
+        app.bootstrap(Uri::state("/"));
+
+        // Built-in theme starts transparent (`BgCanvas == Reset`), toggle flips to opaque RGB and back.
+        assert!(app.active_theme().is_transparent());
+        assert_eq!(
+            app.active_theme().resolve_core(ThemeToken::BgCanvas),
+            ColorSpec::Reset
+        );
+        app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::THEME_TOGGLE_TRANSPARENT),
+            std::time::Instant::now(),
+        );
+        assert!(!app.active_theme().is_transparent());
+        assert!(matches!(
+            app.active_theme().resolve_core(ThemeToken::BgCanvas),
+            ColorSpec::Rgb(_, _, _)
+        ));
+        app.dispatch_action(
+            ActionInvocation::new(glyphst_sdk::action::universal::THEME_TOGGLE_TRANSPARENT),
+            std::time::Instant::now(),
+        );
+        assert!(app.active_theme().is_transparent());
+
+        // Open grouped picker and verify `M-}` / `M-{` & `C-M-n` / `C-M-p` jump across groups!
+        app.dispatch_action(
+            ActionInvocation::new("test.open_grouped"),
+            std::time::Instant::now(),
+        );
+        let sel = |app: &mut GlyphstApp| match app.render_snapshot(80, 24).minibuffer {
+            MinibufferRenderData::Vertico { selected, .. } => selected,
+            other => panic!("expected Vertico, got {other:?}"),
+        };
+        assert_eq!(sel(&mut app), 0);
+        // Step inside group `a.rs` (`selected == 1`), then `M-}` jumps to `b.rs` (`selected == 2`)
+        app.handle_key(KeyStroke::parse("ctrl-n").unwrap());
+        assert_eq!(sel(&mut app), 1);
+        app.handle_key(KeyStroke::new(
+            glyphst_sdk::KeyCode::Char('}'),
+            glyphst_sdk::KeyModifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(sel(&mut app), 2);
+        // `C-M-n` jumps to `c.rs` (`selected == 4`), then wraps back to `a.rs` (`selected == 0`)
+        app.handle_key(KeyStroke::parse("ctrl-alt-n").unwrap());
+        assert_eq!(sel(&mut app), 4);
+        app.handle_key(KeyStroke::parse("ctrl-alt-n").unwrap());
+        assert_eq!(sel(&mut app), 0);
+        // `M-{` wraps backwards to `c.rs` (`selected == 4`), `C-M-p` jumps to `b.rs` (`selected == 2`)
+        app.handle_key(KeyStroke::new(
+            glyphst_sdk::KeyCode::Char('{'),
+            glyphst_sdk::KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(sel(&mut app), 4);
+        app.handle_key(KeyStroke::parse("ctrl-alt-p").unwrap());
+        assert_eq!(sel(&mut app), 2);
+    }
 }

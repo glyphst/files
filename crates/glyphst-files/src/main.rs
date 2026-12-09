@@ -1876,6 +1876,61 @@ mod tests {
         app.spawn_tasks(search_tasks, &tx);
         drain_tasks(&mut app, &tx, &mut rx, 12).await;
 
+        // Multi-file ripgrep groups matches contiguously by filename (Emacs `consult-ripgrep` / Vertico style)
+        // with ONE file header per file and compact `<line>: <snippet>` rows underneath!
+        let rg_screen_all = render_screen(&app, &mut terminal);
+        assert_eq!(
+            rg_screen_all.matches("── src/alpha.rs ").count(),
+            1,
+            "src/alpha.rs must appear once as a grouped header:\n{rg_screen_all}"
+        );
+        assert_eq!(
+            rg_screen_all.matches("── src/beta.rs ").count(),
+            1,
+            "src/beta.rs must appear once as a grouped header:\n{rg_screen_all}"
+        );
+        assert!(
+            !rg_screen_all.contains("src/alpha.rs:") && !rg_screen_all.contains("src/beta.rs:"),
+            "Candidate lines must strip filename prefix when grouped:\n{rg_screen_all}"
+        );
+
+        // Verify `M-}` / `M-{` jumps directly between file groups!
+        let initial_group = match &app.render_snapshot(120, 34).minibuffer {
+            MinibufferRenderData::Vertico { rows, selected, .. } => {
+                rows[*selected].group.clone()
+            }
+            other => panic!("expected Vertico, got {other:?}"),
+        };
+        app.handle_key_at(
+            KeyStroke::new(
+                glyphst_sdk::KeyCode::Char('}'),
+                glyphst_sdk::KeyModifiers {
+                    alt: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            t0 + Duration::from_millis(130),
+        );
+        let jumped_group = match &app.render_snapshot(120, 34).minibuffer {
+            MinibufferRenderData::Vertico { rows, selected, .. } => {
+                rows[*selected].group.clone()
+            }
+            other => panic!("expected Vertico, got {other:?}"),
+        };
+        assert_ne!(initial_group, jumped_group, "M-}} must jump to next file group");
+        app.handle_key_at(
+            KeyStroke::new(
+                glyphst_sdk::KeyCode::Char('{'),
+                glyphst_sdk::KeyModifiers {
+                    alt: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            t0 + Duration::from_millis(140),
+        );
+
         // Refine locally with Orderless `#beta` (zero re-spawn!)
         for ch in "#beta".chars() {
             let t = app.handle_key_at(KeyStroke::char(ch), t0 + Duration::from_millis(150));
@@ -1888,8 +1943,10 @@ mod tests {
 
         let rg_screen = render_screen(&app, &mut terminal);
         assert!(
-            rg_screen.contains("Consult Ripgrep") && rg_screen.contains("src/beta.rs:5"),
-            "Ripgrep Vertico must show matched file:line:\n{rg_screen}"
+            rg_screen.contains("Consult Ripgrep")
+                && rg_screen.contains("── src/beta.rs ")
+                && rg_screen.contains("5: pub fn beacon_token_beta()"),
+            "Ripgrep Vertico must show grouped file header + compact line:snippet:\n{rg_screen}"
         );
         assert_eq!(
             app.workspace().unwrap().active_view().unwrap().view_type(),

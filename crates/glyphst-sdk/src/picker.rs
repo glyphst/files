@@ -151,8 +151,11 @@ pub struct LivePickerItem {
     pub detail: String,
     /// Optional shortcut or right-aligned annotation pill.
     pub annotation: Option<String>,
-    /// Optional group header (e.g. `"Buffers"`, `"Recent"`, `"Project"`, `"Virtual"`).
+    /// Optional group header (e.g. `"Buffers"`, `"Recent"`, `"Project"`, or a file path).
     pub group: Option<String>,
+    /// Matched char ranges `(start, end)` inside `group` for Orderless/Consult group-title highlighting
+    /// (mirrors Emacs `vertico--format-group-title`).
+    pub group_highlights: Vec<(usize, usize)>,
     /// Matched char ranges `(start, end)` inside `primary` for match highlighting.
     pub primary_highlights: Vec<(usize, usize)>,
     /// Matched char ranges `(start, end)` inside `detail` for match highlighting.
@@ -177,6 +180,7 @@ impl LivePickerItem {
             detail: detail.into(),
             annotation: None,
             group: None,
+            group_highlights: Vec::new(),
             primary_highlights: Vec::new(),
             detail_highlights: Vec::new(),
             active_mark: false,
@@ -191,6 +195,11 @@ impl LivePickerItem {
 
     pub fn with_group(mut self, group: impl Into<String>) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    pub fn with_group_highlights(mut self, spans: Vec<(usize, usize)>) -> Self {
+        self.group_highlights = spans;
         self
     }
 

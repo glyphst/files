@@ -1337,6 +1337,7 @@ impl GlyphstApp {
                         detail: entry.meta.description.clone(),
                         shortcut: entry.shortcut.clone(),
                         group: None,
+                        group_highlights: Vec::new(),
                         primary_highlights: m.primary_spans,
                         detail_highlights: Vec::new(),
                         active_mark: false,
@@ -1366,6 +1367,7 @@ impl GlyphstApp {
                             detail: b.uri.to_string(),
                             shortcut: None,
                             group: None,
+                            group_highlights: Vec::new(),
                             primary_highlights: m.primary_spans,
                             detail_highlights: Vec::new(),
                             active_mark: b.active_in_focused_window,
@@ -1394,6 +1396,7 @@ impl GlyphstApp {
                         detail: format!("{}  ({})", entry.description, entry.binding.context),
                         shortcut: None,
                         group: None,
+                        group_highlights: Vec::new(),
                         primary_highlights: m.primary_spans,
                         detail_highlights: Vec::new(),
                         active_mark: false,
@@ -1421,6 +1424,7 @@ impl GlyphstApp {
                         detail: item.detail.clone(),
                         shortcut: None,
                         group: None,
+                        group_highlights: Vec::new(),
                         primary_highlights: m.primary_spans,
                         detail_highlights: Vec::new(),
                         active_mark: item.active_mark,
@@ -1449,6 +1453,7 @@ impl GlyphstApp {
                         detail: item.detail.clone(),
                         shortcut: item.annotation.clone(),
                         group: item.group.clone(),
+                        group_highlights: item.group_highlights.clone(),
                         primary_highlights: item.primary_highlights.clone(),
                         detail_highlights: item.detail_highlights.clone(),
                         active_mark: item.active_mark,
@@ -2915,10 +2920,14 @@ impl GlyphstApp {
     }
 
     fn handle_live_picker_key(&mut self, key: KeyStroke, now: Instant) -> Vec<TaskRequest> {
-        let is_next = (key.mods.ctrl && key.code == KeyCode::Char('n'))
+        let is_next_group = (key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('}'))
+            || (key.mods.ctrl && key.mods.alt && !key.mods.shift && key.code == KeyCode::Char('n'));
+        let is_prev_group = (key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('{'))
+            || (key.mods.ctrl && key.mods.alt && !key.mods.shift && key.code == KeyCode::Char('p'));
+        let is_next = (key.mods.ctrl && !key.mods.alt && key.code == KeyCode::Char('n'))
             || key.code == KeyCode::Down
             || key.code == KeyCode::Tab;
-        let is_prev = (key.mods.ctrl && key.code == KeyCode::Char('p'))
+        let is_prev = (key.mods.ctrl && !key.mods.alt && key.code == KeyCode::Char('p'))
             || key.code == KeyCode::Up
             || key.code == KeyCode::BackTab;
         let is_page_down =
@@ -2931,6 +2940,13 @@ impl GlyphstApp {
             key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('.');
         let is_toggle_preview =
             key.mods.alt && !key.mods.ctrl && key.code == KeyCode::Char('p');
+
+        if is_next_group || is_prev_group {
+            if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                lp.move_group(is_next_group);
+            }
+            return self.schedule_or_apply_live_preview(now, false);
+        }
 
         if is_next || is_prev || is_page_down || is_page_up {
             let delta = if is_next {
@@ -3775,6 +3791,21 @@ impl GlyphstApp {
                 }
                 Vec::new()
             }
+            universal::THEME_TOGGLE_TRANSPARENT => {
+                if let Some(theme) = self.themes.get_mut(self.active_theme_idx) {
+                    let next = !theme.is_transparent();
+                    theme.set_transparent(next);
+                    let name = theme.name.clone();
+                    let mode_lbl = if next { "transparent" } else { "opaque" };
+                    self.status_message =
+                        Some((format!("Theme '{name}': {mode_lbl} background"), false));
+                    self.emit_ipc(
+                        "theme_transparency_changed",
+                        json!({ "theme": name, "transparent": next }),
+                    );
+                }
+                Vec::new()
+            }
             universal::EDIT_SWITCH_SCHEME => {
                 let target = inv
                     .args
@@ -4282,8 +4313,9 @@ impl GlyphstApp {
             .join("\n");
         guard.plugins = self.plugin_ids.join("\n");
         guard.theme = format!(
-            "active_theme = {}\nedit_scheme = {}\ncompletion_matcher = {}\npicker_layout = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
+            "active_theme = {}\ntransparent_bg = {}\nedit_scheme = {}\ncompletion_matcher = {}\npicker_layout = {}\nmodeline = {:?}\nborders = {:?}\nnerd_icons = {}\nterm = {}",
             self.active_theme().name,
+            self.active_theme().is_transparent(),
             self.edit_scheme_id,
             self.completion_matcher.id(),
             self.picker_layout_resolver.id(),
@@ -4356,6 +4388,11 @@ impl GlyphstApp {
             (universal::PANE_FOCUS_DOWN, "Focus window below", "window"),
             (universal::JOBS_OPEN, "Open Background Job Manager", "jobs"),
             (universal::THEME_CYCLE, "Cycle between registered Rust themes", "theme"),
+            (
+                universal::THEME_TOGGLE_TRANSPARENT,
+                "Toggle transparent vs opaque terminal background for active theme",
+                "theme",
+            ),
             ("edit.switch_scheme:modern", "Switch shared editor scheme to Modern (CUA/micro)", "edit"),
             ("edit.switch_scheme:helix", "Switch shared editor scheme to Helix (selection-first)", "edit"),
             ("edit.switch_scheme:emacs", "Switch shared editor scheme to Emacs (chorded)", "edit"),

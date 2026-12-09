@@ -140,6 +140,39 @@ impl LivePickerState {
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
+    /// Jump to the first candidate of the next (`forward == true`) or previous (`forward == false`)
+    /// contiguous group, wrapping around (Emacs `vertico-next-group` / `vertico-previous-group`).
+    pub fn move_group(&mut self, forward: bool) {
+        let items = &self.cached_view.items;
+        if items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let mut group_starts: Vec<usize> = Vec::new();
+        let mut last_group: Option<Option<&str>> = None;
+        for (idx, item) in items.iter().enumerate() {
+            let g = item.group.as_deref();
+            if last_group != Some(g) {
+                group_starts.push(idx);
+                last_group = Some(g);
+            }
+        }
+        if group_starts.len() <= 1 {
+            return;
+        }
+        let cur = self.selected.min(items.len() - 1);
+        let cur_grp = group_starts
+            .iter()
+            .rposition(|&start| start <= cur)
+            .unwrap_or(0);
+        let next_grp = if forward {
+            (cur_grp + 1) % group_starts.len()
+        } else {
+            (cur_grp + group_starts.len() - 1) % group_starts.len()
+        };
+        self.selected = group_starts[next_grp];
+    }
+
     pub fn selected_item(&self) -> Option<&LivePickerItem> {
         self.cached_view.items.get(self.selected)
     }
@@ -476,8 +509,10 @@ pub struct VerticoRow {
     pub detail: String,
     /// Optional active keybinding shortcut or Marginalia annotation pill rendered in Vertico.
     pub shortcut: Option<String>,
-    /// Optional Consult source/section group header (e.g. `"Buffers"`, `"Recent"`, `"Project"`).
+    /// Optional Consult source/section group header (e.g. `"Buffers"`, `"Recent"`, `"src/main.rs"`).
     pub group: Option<String>,
+    /// Matched char ranges `(start, end)` inside `group` for group-title match highlighting.
+    pub group_highlights: Vec<(usize, usize)>,
     /// Matched char ranges `(start, end)` inside `primary` for Orderless match highlighting.
     pub primary_highlights: Vec<(usize, usize)>,
     /// Matched char ranges `(start, end)` inside `detail` for search/Orderless match highlighting.

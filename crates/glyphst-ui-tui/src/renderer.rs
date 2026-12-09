@@ -1066,9 +1066,10 @@ fn render_minibuffer(
                 ])
                 .split(area);
 
-            // Top thin Vertico separator
-            let header_left = format!(
-                "── {title} ({}/{}) ",
+            // Top thin Vertico separator (keep count & status badge visible even in narrow side-panes)
+            let total_w = parts[0].width as usize;
+            let count_str = format!(
+                " ({}/{}) ",
                 if *total_count == 0 { 0 } else { selected + 1 },
                 total_count
             );
@@ -1076,11 +1077,19 @@ fn render_minibuffer(
                 .as_ref()
                 .map(|b| format!("[{b}] "))
                 .unwrap_or_default();
+            let fixed_left_w = 3
+                + UnicodeWidthStr::width(count_str.as_str())
+                + UnicodeWidthStr::width(badge_str.as_str());
+            let disp_title = if fixed_left_w < total_w {
+                truncate_str(title, total_w - fixed_left_w)
+            } else {
+                truncate_str(title, total_w.saturating_sub(3))
+            };
+            let header_left = format!("── {disp_title}{count_str}");
             let header_hint = hint
                 .as_deref()
                 .map(|h| format!(" {h} ──"))
                 .unwrap_or_else(|| " C-n/C-p select · Ret run · C-g cancel ──".to_string());
-            let total_w = parts[0].width as usize;
             let left_w = UnicodeWidthStr::width(header_left.as_str())
                 + UnicodeWidthStr::width(badge_str.as_str());
             let hint_w = UnicodeWidthStr::width(header_hint.as_str());
@@ -1134,7 +1143,10 @@ fn render_minibuffer(
 
             // Collect visible slots (group headers + candidate indices) up to `vis_h` lines.
             enum VerticoSlot<'a> {
-                Group(&'a str),
+                Group {
+                    title: &'a str,
+                    highlights: &'a [(usize, usize)],
+                },
                 Item(usize),
             }
             let mut slots: Vec<VerticoSlot<'_>> = Vec::with_capacity(vis_h);
@@ -1149,7 +1161,10 @@ fn render_minibuffer(
                     if slots.len() + 1 >= vis_h && idx <= sel_clamped {
                         // Reserve last line for `selected` if needed; otherwise emit group header cleanly.
                     } else {
-                        slots.push(VerticoSlot::Group(g.as_str()));
+                        slots.push(VerticoSlot::Group {
+                            title: g.as_str(),
+                            highlights: row.group_highlights.as_slice(),
+                        });
                     }
                     active_group = Some(g.as_str());
                     if slots.len() >= vis_h {
@@ -1163,7 +1178,7 @@ fn render_minibuffer(
                 .iter()
                 .filter_map(|s| match s {
                     VerticoSlot::Item(i) => rows.get(*i),
-                    VerticoSlot::Group(_) => None,
+                    VerticoSlot::Group { .. } => None,
                 })
                 .collect();
 
@@ -1183,6 +1198,7 @@ fn render_minibuffer(
                 0
             };
             let tag_col_w: usize = if any_tag { tag_inner_w + 4 } else { 0 };
+            let detail_gap_w: usize = usize::from(any_detail && !has_shortcuts && !any_tag);
 
             let primary_w: usize = if !any_detail {
                 list_w.saturating_sub(2 + shortcut_w + tag_col_w).max(12)
@@ -1191,32 +1207,53 @@ fn render_minibuffer(
             } else {
                 let max_p = visible_rows
                     .iter()
-                    .map(|r| r.primary.chars().count())
+                    .map(|r| UnicodeWidthStr::width(r.primary.as_str()))
                     .max()
-                    .unwrap_or(26);
-                let max_cap = ((list_w * 42) / 100).clamp(20, 44);
-                max_p.clamp(18, max_cap)
+                    .unwrap_or(1);
+                let max_cap = ((list_w * 42) / 100).clamp(1, 44);
+                max_p.clamp(1, max_cap)
             };
 
             let lines: Vec<Line> = slots
                 .into_iter()
                 .map(|slot| match slot {
-                    VerticoSlot::Group(g) => {
-                        let label = format!(" ── {g} ");
-                        let pad = list_w.saturating_sub(UnicodeWidthStr::width(label.as_str()));
-                        Line::from(vec![
-                            Span::styled(
-                                label,
-                                Style::default()
-                                    .fg(accent2)
-                                    .bg(mini_bg)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                "─".repeat(pad),
-                                Style::default().fg(border_fg).bg(mini_bg),
-                            ),
-                        ])
+                    VerticoSlot::Group { title, highlights } => {
+                        // Emacs `vertico-group-format`: subtle separator rule + bold group title
+                        // (with filename Orderless match highlights copied onto the header).
+                        let sep_style = Style::default().fg(border_fg).bg(mini_bg);
+                        let title_style = Style::default()
+                            .fg(accent2)
+                            .bg(mini_bg)
+                            .add_modifier(Modifier::BOLD);
+                        let group_hl_style = Style::default()
+                            .fg(leader)
+                            .bg(mini_bg)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+                        let lead = " ── ";
+                        let lead_w = UnicodeWidthStr::width(lead);
+                        let max_title_w = list_w.saturating_sub(lead_w + 2);
+                        let (disp_title, disp_hl) =
+                            truncate_group_title_with_highlights(title, highlights, max_title_w);
+                        let title_w = UnicodeWidthStr::width(disp_title.as_str());
+
+                        let mut spans = vec![Span::styled(lead, sep_style)];
+                        push_highlighted_spans(
+                            &mut spans,
+                            &disp_title,
+                            &disp_hl,
+                            title_style,
+                            group_hl_style,
+                        );
+                        let used = lead_w + title_w;
+                        if used < list_w {
+                            spans.push(Span::styled(" ", sep_style));
+                            let pad = list_w.saturating_sub(used + 1);
+                            if pad > 0 {
+                                spans.push(Span::styled("─".repeat(pad), sep_style));
+                            }
+                        }
+                        Line::from(spans)
                     }
                     VerticoSlot::Item(i) => {
                         let row = &rows[i];
@@ -1261,7 +1298,7 @@ fn render_minibuffer(
                             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
 
                         let truncated_primary = truncate_str(&row.primary, primary_w);
-                        let p_len = truncated_primary.chars().count();
+                        let p_w = UnicodeWidthStr::width(truncated_primary.as_str());
                         push_highlighted_spans(
                             &mut spans,
                             &truncated_primary,
@@ -1269,9 +1306,9 @@ fn render_minibuffer(
                             base_style,
                             hl_style,
                         );
-                        if p_len < primary_w {
+                        if p_w < primary_w {
                             spans.push(Span::styled(
-                                " ".repeat(primary_w - p_len),
+                                " ".repeat(primary_w - p_w),
                                 Style::default().bg(rbg),
                             ));
                         }
@@ -1309,11 +1346,15 @@ fn render_minibuffer(
                             spans.push(Span::styled(tag_str, Style::default().fg(muted).bg(rbg)));
                         }
 
+                        if detail_gap_w > 0 {
+                            spans.push(Span::styled(" ", Style::default().bg(rbg)));
+                        }
+
                         if any_detail {
-                            let used_w = 2 + primary_w + shortcut_w + tag_col_w;
+                            let used_w = 2 + primary_w + detail_gap_w + shortcut_w + tag_col_w;
                             let avail_detail = list_w.saturating_sub(used_w);
                             let detail_str = truncate_str(&row.detail, avail_detail);
-                            let d_len = detail_str.chars().count();
+                            let d_w = UnicodeWidthStr::width(detail_str.as_str());
                             let detail_base = Style::default().fg(fg).bg(rbg);
                             push_highlighted_spans(
                                 &mut spans,
@@ -1322,7 +1363,7 @@ fn render_minibuffer(
                                 detail_base,
                                 hl_style,
                             );
-                            let pad = avail_detail.saturating_sub(d_len);
+                            let pad = avail_detail.saturating_sub(d_w);
                             if pad > 0 {
                                 spans.push(Span::styled(
                                     " ".repeat(pad),
@@ -1411,6 +1452,68 @@ fn push_highlighted_spans(
     }
     if let Some(prev) = run_hl {
         out.push(Span::styled(run, if prev { hl_style } else { base_style }));
+    }
+}
+
+/// Truncate a Vertico group header cleanly to `max_cols` display width while preserving highlight spans.
+/// File paths (containing `/`) are left-truncated with `…` so the trailing filename stays visible
+/// inside narrow `vertico-multiform` side-panes.
+fn truncate_group_title_with_highlights(
+    title: &str,
+    highlights: &[(usize, usize)],
+    max_cols: usize,
+) -> (String, Vec<(usize, usize)>) {
+    if max_cols == 0 {
+        return (String::new(), Vec::new());
+    }
+    if UnicodeWidthStr::width(title) <= max_cols {
+        return (title.to_string(), highlights.to_vec());
+    }
+    if max_cols == 1 {
+        return ("…".to_string(), Vec::new());
+    }
+    if title.contains('/') {
+        let chars: Vec<char> = title.chars().collect();
+        let target_w = max_cols - 1;
+        let mut kept_w = 0usize;
+        let mut start_idx = chars.len();
+        while start_idx > 0 {
+            let ch_w = UnicodeWidthChar::width(chars[start_idx - 1]).unwrap_or(0);
+            if kept_w + ch_w > target_w {
+                break;
+            }
+            kept_w += ch_w;
+            start_idx -= 1;
+        }
+        let mut out = String::with_capacity(title.len());
+        out.push('…');
+        for &c in &chars[start_idx..] {
+            out.push(c);
+        }
+        let mut adj = Vec::new();
+        for &(s, e) in highlights {
+            if e > start_idx {
+                let ns = s.saturating_sub(start_idx) + 1;
+                let ne = (e - start_idx) + 1;
+                if ns < ne {
+                    adj.push((ns, ne));
+                }
+            }
+        }
+        (out, adj)
+    } else {
+        let out = truncate_str(title, max_cols);
+        let kept_body_chars = out.chars().count().saturating_sub(1);
+        let mut adj = Vec::new();
+        for &(s, e) in highlights {
+            if s < kept_body_chars {
+                let ne = e.min(kept_body_chars);
+                if s < ne {
+                    adj.push((s, ne));
+                }
+            }
+        }
+        (out, adj)
     }
 }
 
@@ -1737,10 +1840,20 @@ fn render_terminal(
             for sp in row_spans {
                 let mut fg = sp.fg.map(to_color).unwrap_or(fallback_fg);
                 let mut bg = sp.bg.map(to_color).unwrap_or(fallback_bg);
-                if sp.inverse {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                let mut st = Style::default().fg(fg).bg(bg);
+                let mut st = if sp.inverse {
+                    if fg == Color::Reset || bg == Color::Reset {
+                        // Preserve native terminal inversion when background/foreground is Reset (transparent).
+                        Style::default()
+                            .fg(fg)
+                            .bg(bg)
+                            .add_modifier(Modifier::REVERSED)
+                    } else {
+                        std::mem::swap(&mut fg, &mut bg);
+                        Style::default().fg(fg).bg(bg)
+                    }
+                } else {
+                    Style::default().fg(fg).bg(bg)
+                };
                 if sp.bold {
                     st = st.add_modifier(Modifier::BOLD);
                 }
@@ -1763,6 +1876,7 @@ fn render_terminal(
                 // without creating artificial blank wrapped rows.
                 while let Some(last) = spans.last_mut() {
                     let is_plain_bg = last.style.bg == Some(fallback_bg)
+                        && !last.style.add_modifier.contains(Modifier::REVERSED)
                         && !last.style.add_modifier.contains(Modifier::UNDERLINED)
                         && !last.style.add_modifier.contains(Modifier::CROSSED_OUT);
                     if !is_plain_bg {
@@ -3392,6 +3506,7 @@ mod tests {
                 detail: format!("detail match-{i} text"),
                 shortcut: None,
                 group: Some(if i < 4 { "Buffers".into() } else { "Project".into() }),
+                group_highlights: Vec::new(),
                 primary_highlights: vec![(0, 4)],
                 detail_highlights: vec![(7, 12)],
                 active_mark: i == 0,
@@ -3624,6 +3739,7 @@ mod tests {
                         detail: String::new(),
                         shortcut: None,
                         group: None,
+                        group_highlights: vec![],
                         primary_highlights: vec![],
                         detail_highlights: vec![],
                         active_mark: false,
@@ -3700,6 +3816,247 @@ mod tests {
         assert_eq!(
             resolve_vertico_dock(PickerLayout::adaptive(), Rect::new(0, 0, 100, 40), &real_px_caps),
             ResolvedVerticoDock::Left { width_percent: 50 }
+        );
+    }
+
+    #[test]
+    fn vertico_grouped_ripgrep_renders_compact_lines_and_left_truncated_highlighted_path() {
+        let backend = TestBackend::new(42, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = themes::catppuccin_mocha();
+        let mut meta = RenderFrameMeta { cursor_shape: None };
+
+        // Long path (> 42 cols) where `"lib.rs"` is at char indices 44..50
+        let long_path = "crates/glyphst-plugin-vertico-multiform/src/lib.rs";
+        let lib_start = long_path.find("lib.rs").unwrap();
+        let rows = vec![
+            VerticoRow {
+                primary: "57:".into(),
+                tag: String::new(),
+                detail: "pub struct VerticoMultiformPlugin {".into(),
+                shortcut: None,
+                group: Some(long_path.into()),
+                group_highlights: vec![(lib_start, lib_start + 3)],
+                primary_highlights: vec![],
+                detail_highlights: vec![(11, 18)],
+                active_mark: false,
+            },
+            VerticoRow {
+                primary: "139:".into(),
+                tag: String::new(),
+                detail: "impl AppPlugin for VerticoMultiform".into(),
+                shortcut: None,
+                group: Some(long_path.into()),
+                group_highlights: vec![(lib_start, lib_start + 3)],
+                primary_highlights: vec![],
+                detail_highlights: vec![(19, 26)],
+                active_mark: false,
+            },
+            VerticoRow {
+                primary: "13:".into(),
+                tag: String::new(),
+                detail: "use glyphst_plugin_vertico_multiform;".into(),
+                shortcut: None,
+                group: Some("src/main.rs".into()),
+                group_highlights: vec![],
+                primary_highlights: vec![],
+                detail_highlights: vec![],
+                active_mark: false,
+            },
+        ];
+
+        let mini = MinibufferRenderData::Vertico {
+            title: "Consult Ripgrep · files [orderless]".into(),
+            status_badge: None,
+            hint: None,
+            editor: EditorRenderData {
+                lines: vec!["#Vertico#lib".into()],
+                scroll_row: 0,
+                scroll_col: 0,
+                cursor: (0, 12),
+                extra_cursors: vec![],
+                cursor_shape: CursorShape::Bar,
+                selections: vec![],
+                secondary_selection: None,
+                highlights: vec![],
+                gutter_marks: vec![],
+                hints: vec![],
+                mode_label: "MODERN".into(),
+                mode_token: ThemeToken::ModeNormal,
+                single_line: true,
+                show_line_numbers: false,
+                soft_wrap: false,
+                prompt: Some("Ripgrep: ".into()),
+                placeholder: None,
+                focused: true,
+            },
+            rows,
+            selected: 0,
+            total_count: 3,
+            layout: PickerLayout::left(),
+        };
+
+        terminal
+            .draw(|f| render_minibuffer(f, f.area(), &mini, &theme, &mut meta))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row_str = |y: u16| -> String { (0..42).map(|x| buf[(x, y)].symbol()).collect() };
+
+        // Row 0 keeps `(1/3)` count visible even on narrow 42-col pane
+        assert!(row_str(0).contains("(1/3)"), "header={}", row_str(0));
+        // Row 2 is left-truncated path header keeping `src/lib.rs` visible and highlighting `lib`
+        let hdr = row_str(2);
+        assert!(
+            hdr.contains("…") && hdr.contains("src/lib.rs"),
+            "long path header must left-truncate preserving filename:\n{hdr}"
+        );
+        let leader = to_color(theme.resolve_core(ThemeToken::ModeLeader));
+        let lib_col = hdr
+            .chars()
+            .collect::<Vec<_>>()
+            .windows(3)
+            .position(|w| w == ['l', 'i', 'b'])
+            .expect("lib must be present in truncated group header") as u16;
+        assert_eq!(buf[(lib_col, 2)].fg, leader);
+        assert!(buf[(lib_col, 2)].modifier.contains(Modifier::UNDERLINED));
+
+        // Rows 3 & 4 show tight `<line>:  <snippet>` with NO repeated filename and NO 18-col dead padding!
+        let r3 = row_str(3);
+        let r4 = row_str(4);
+        assert!(
+            r3.contains("▌ 57:  pub struct Vertico"),
+            "row 3 must have compact line number + snippet:\n{r3}"
+        );
+        assert!(
+            r4.contains("  139: impl AppPlugin"),
+            "row 4 must align cleanly with compact gap:\n{r4}"
+        );
+        assert!(!r3.contains("lib.rs") && !r4.contains("lib.rs"));
+        // Row 5 is the second file group header
+        assert!(row_str(5).contains("── src/main.rs "), "row 5={}", row_str(5));
+        assert!(row_str(6).contains("  13:  use glyphst_plugin"), "row 6={}", row_str(6));
+    }
+
+    #[test]
+    fn transparent_theme_renders_color_reset_surfaces_and_reversed_terminal_cells() {
+        use glyphst_core::HeaderBarRenderData;
+        use glyphst_sdk::{
+            BufferId, ShellChromeConfig, TerminalSpan, WindowId,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let term_data = Arc::new(TerminalRenderData {
+            cols: 40,
+            rows: 4,
+            lines: vec![vec![
+                TerminalSpan {
+                    text: "normal ".into(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    strikethrough: false,
+                    inverse: false,
+                },
+                TerminalSpan {
+                    text: "INV".into(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    strikethrough: false,
+                    inverse: true,
+                },
+            ]],
+            cursor: Some((0, 0)),
+            cursor_shape: CursorShape::Block,
+            scrollback_offset: 0,
+            is_alt_screen: false,
+            focused: true,
+            default_fg: None,
+            default_bg: None,
+            bg: Some(ThemeToken::BgCanvas.into()),
+            border: None,
+            title: None,
+        });
+
+        let mut windows = HashMap::new();
+        windows.insert(
+            WindowId(1),
+            WindowRenderSnapshot {
+                window_id: WindowId(1),
+                buffer_id: BufferId(1),
+                title: "term".into(),
+                uri: "term:///tmp".into(),
+                focused: true,
+                dirty: false,
+                history_depth: 0,
+                mode_label: "TERMINAL".into(),
+                mode_token: ThemeToken::ModeInsert,
+                status_right: None,
+                plugin_badges: vec![],
+                ui: UiNode::Terminal(term_data),
+            },
+        );
+        let snap = WorkspaceRenderSnapshot {
+            header_bar: HeaderBarRenderData::default(),
+            tabs: vec![],
+            layout: SplitNode::Leaf(WindowId(1)),
+            active_window: WindowId(1),
+            zoomed: false,
+            windows,
+            status_bar: StatusBarRenderData {
+                mode_label: "TERMINAL".into(),
+                mode_token: ThemeToken::ModeInsert,
+                edit_scheme: "modern".into(),
+                theme_name: "catppuccin-mocha".into(),
+                active_uri: "term:///tmp".into(),
+                active_title: "term".into(),
+                active_dirty: false,
+                active_history_depth: 0,
+                status_right: None,
+                plugin_badges: vec![],
+                clipboard_summary: None,
+                buffer_count: 1,
+                active_jobs: 0,
+                zoomed: false,
+                conflict_count: 0,
+            },
+            minibuffer: MinibufferRenderData::Echo {
+                message: None,
+                pending_chord: None,
+            },
+            dock_overlays: vec![],
+            overlay: None,
+            chrome: ShellChromeConfig::default(),
+            terminal_caps: TerminalCaps::default(),
+            theme: themes::catppuccin_mocha(),
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|f| {
+                render_workspace(f, &snap);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+
+        // Top bar (y=0), terminal body (y=1..7), and echo area (y=9) all use `Color::Reset` (transparent!)
+        assert_eq!(buf[(35, 0)].bg, Color::Reset, "top header bar must be transparent");
+        assert_eq!(buf[(0, 1)].bg, Color::Reset, "terminal body must be transparent");
+        assert_eq!(buf[(0, 9)].bg, Color::Reset, "echo area must be transparent");
+
+        // Inverse terminal cell (`INV` at x=7..10, y=1) must use `Modifier::REVERSED` on Reset bg!
+        assert_eq!(buf[(7, 1)].symbol(), "I");
+        assert_eq!(buf[(7, 1)].bg, Color::Reset);
+        assert!(
+            buf[(7, 1)].modifier.contains(Modifier::REVERSED),
+            "inverse cell on transparent bg must set Modifier::REVERSED"
         );
     }
 }

@@ -1,3 +1,4 @@
+use crate::async_query::find_detail_highlights;
 use glyphst_sdk::{
     BufferId, BufferSummary, CompletionCandidate, CompletionMatcher, KeyCode, KeyStroke,
     LivePickerItem, LivePickerView, OpenTarget, PickerDecision, PickerKeyCtx, PickerSession,
@@ -466,19 +467,26 @@ impl PickerSession for ConsultLineMultiSession {
     }
 
     fn view(&self, query: &str, matcher: &dyn CompletionMatcher) -> LivePickerView {
+        let query_empty = query.trim().is_empty();
         let mut items = Vec::new();
         for (idx, rec) in self.records.iter().enumerate() {
-            let tag = format!("L{}", rec.line_idx + 1);
+            let line_label = format!("{}:", rec.line_idx + 1);
             let cand = CompletionCandidate {
                 primary: &rec.text,
                 tag: &rec.buffer_title,
-                detail: &tag,
+                detail: &line_label,
             };
             if let Some(m) = matcher.score(query, &cand) {
+                let group_hl = if query_empty {
+                    Vec::new()
+                } else {
+                    find_detail_highlights(&rec.buffer_title, "", query)
+                };
                 items.push(
-                    LivePickerItem::new(idx, rec.text.clone(), tag, "")
+                    LivePickerItem::new(idx, line_label, "", rec.text.clone())
                         .with_group(rec.buffer_title.clone())
-                        .with_primary_highlights(m.primary_spans)
+                        .with_group_highlights(group_hl)
+                        .with_detail_highlights(m.primary_spans)
                         .with_preview(PreviewTarget::Buffer {
                             buffer_id: rec.buffer_id,
                             line: Some(rec.line_idx),
@@ -492,7 +500,9 @@ impl PickerSession for ConsultLineMultiSession {
         LivePickerView {
             title: "Consult Line Multi".into(),
             status_badge: self.loading.then(|| "loading buffers...".into()),
-            hint: Some("C-n/C-p · Ret jump · M-o split · M-E export · C-g cancel".into()),
+            hint: Some(
+                "C-n/C-p · M-}/M-{ grp · Ret jump · M-o split · M-E export · C-g cancel".into(),
+            ),
             total_unfiltered: Some(self.records.len()),
             initial_selected: None,
             items,

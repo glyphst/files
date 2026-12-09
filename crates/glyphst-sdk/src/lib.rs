@@ -38,7 +38,9 @@ pub use plugin::{
     ViewFactory, ViewMessage, VirtualBufferSpec, VirtualSaveFuture, VirtualSaveHandler,
     VirtualSaveOutcome, WindowId,
 };
-pub use theme::{rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef};
+pub use theme::{
+    rgb, themes, ColorSpec, PluginToken, Theme, ThemeToken, TokenRef, TRANSPARENT_SURFACE_TOKENS,
+};
 pub use ui::{
     col, line_gutter_width, line_number_digits, row, AppEntry, Axis, ContainerBuilder, CursorShape,
     DockOverlay, EditorRenderData, ExpandHint, FocusId, GridCell, GutterMarkKind, LayoutSize,

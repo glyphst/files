@@ -6,8 +6,65 @@ use glyphst_sdk::{
     LivePickerView, OpenTarget, PickerDecision, PickerKeyCtx, PickerSession, PreviewMode,
     PreviewTarget, TaskRequest, Uri, ViewCommand, ViewMessage, PICKER_BUFFER_ID,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+type HighlightSpans = Vec<(usize, usize)>;
+
+/// Split highlight spans matched against `"<rel_path>:<line>"` into:
+/// - `group_highlights`: char spans within `rel_path` (copied onto the Vertico group header,
+///   mirroring Emacs `vertico--format-group-title`)
+/// - `line_highlights`: char spans within `"<line>:"` after stripping `"<rel_path>:"`
+///   (mirroring Emacs `consult--prefix-group` transform)
+fn split_file_line_highlights(
+    spans: &[(usize, usize)],
+    file_chars: usize,
+) -> (HighlightSpans, HighlightSpans) {
+    let mut group_spans = Vec::new();
+    let mut line_spans = Vec::new();
+    let line_offset = file_chars + 1; // skip ':' separator
+    for &(s, e) in spans {
+        if s < file_chars {
+            let ge = e.min(file_chars);
+            if s < ge {
+                group_spans.push((s, ge));
+            }
+        }
+        if e > line_offset {
+            let ls = s.saturating_sub(line_offset);
+            let le = e - line_offset;
+            if ls < le {
+                line_spans.push((ls, le));
+            }
+        }
+    }
+    (group_spans, line_spans)
+}
+
+/// Cluster items contiguously by `item.group` while preserving first-seen group order
+/// and relative in-group ordering (exact Emacs `vertico--group-by` semantics).
+fn group_items_preserving_order(items: Vec<LivePickerItem>) -> Vec<LivePickerItem> {
+    let mut group_order: Vec<Option<String>> = Vec::new();
+    let mut buckets: HashMap<Option<String>, Vec<LivePickerItem>> = HashMap::new();
+    for item in items {
+        let key = item.group.clone();
+        buckets
+            .entry(key.clone())
+            .or_insert_with(|| {
+                group_order.push(key);
+                Vec::new()
+            })
+            .push(item);
+    }
+    let mut out = Vec::with_capacity(group_order.len());
+    for key in group_order {
+        if let Some(bucket) = buckets.remove(&key) {
+            out.extend(bucket);
+        }
+    }
+    out
+}
 
 struct RipgrepMsg {
     generation: u64,
@@ -216,23 +273,28 @@ impl PickerSession for ConsultRipgrepSession {
             .iter()
             .enumerate()
             .filter_map(|(idx, hit)| {
-                let primary = format!("{}:{}", hit.rel_path, hit.line + 1);
+                let file_line = format!("{}:{}", hit.rel_path, hit.line + 1);
+                let line_label = format!("{}:", hit.line + 1);
                 let snippet = hit.text.trim();
-                let (score, primary_spans) = if local_empty {
-                    (0i64, Vec::new())
+                let (score, group_spans, line_spans) = if local_empty {
+                    (0i64, Vec::new(), Vec::new())
                 } else {
                     let cand = CompletionCandidate {
-                        primary: &primary,
+                        primary: &file_line,
                         tag: "",
                         detail: snippet,
                     };
                     let m = matcher.score(&parsed.local_filter, &cand)?;
-                    (m.score, m.primary_spans)
+                    let (g_hl, l_hl) =
+                        split_file_line_highlights(&m.primary_spans, hit.rel_path.chars().count());
+                    (m.score, g_hl, l_hl)
                 };
                 let detail_hl =
                     find_detail_highlights(snippet, &parsed.async_term, &parsed.local_filter);
-                let item = LivePickerItem::new(idx, primary, "", snippet)
-                    .with_primary_highlights(primary_spans)
+                let item = LivePickerItem::new(idx, line_label, "", snippet)
+                    .with_group(hit.rel_path.clone())
+                    .with_group_highlights(group_spans)
+                    .with_primary_highlights(line_spans)
                     .with_detail_highlights(detail_hl)
                     .with_preview(PreviewTarget::Uri {
                         uri: Uri::file(&hit.path),
@@ -246,6 +308,10 @@ impl PickerSession for ConsultRipgrepSession {
         if !local_empty {
             scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
+
+        // Cluster hits contiguously by file name preserving first-seen group order
+        // (Emacs `vertico--group-by` + `consult--prefix-group`).
+        let items = group_items_preserving_order(scored.into_iter().map(|(_, _, item)| item).collect());
 
         let status_badge = if self.searching {
             Some("searching...".into())
@@ -270,12 +336,12 @@ impl PickerSession for ConsultRipgrepSession {
             title: format!("Consult Ripgrep · {}", self.root_label),
             status_badge,
             hint: Some(
-                "C-n/C-p · Ret open · M-o split · M-e edit · M-. prev · M-E export · C-g cancel"
+                "C-n/C-p · M-}/M-{ grp · Ret open · M-o split · M-e edit · M-E export · C-g cancel"
                     .into(),
             ),
             total_unfiltered: Some(self.hits.len()),
             initial_selected: None,
-            items: scored.into_iter().map(|(_, _, item)| item).collect(),
+            items,
         }
     }
 
@@ -338,5 +404,71 @@ impl PickerSession for ConsultRipgrepSession {
     fn on_close(&mut self) {
         self.cancel_inflight();
         self.pending_search = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glyphst_plugin_orderless::OrderlessMatcher;
+    use std::path::Path;
+
+    fn sample_hit(root: &Path, rel: &str, line: usize, text: &str) -> RipgrepHit {
+        RipgrepHit {
+            path: root.join(rel),
+            rel_path: rel.to_string(),
+            line,
+            col: 0,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn groups_interleaved_hits_by_file_with_line_only_primary_and_split_highlights() {
+        let root = PathBuf::from("/tmp/repo");
+        let mut session = ConsultRipgrepSession::new(root.clone(), ConsultConfig::default());
+        // Simulate interleaved parallel `rg` output across two files
+        session.hits = vec![
+            sample_hit(&root, "src/alpha.rs", 9, "    fn beacon_one() {}"),
+            sample_hit(&root, "src/beta.rs", 4, "    fn beacon_beta() {}"),
+            sample_hit(&root, "src/alpha.rs", 41, "    let beacon_two = 2;"),
+            sample_hit(&root, "src/beta.rs", 19, "    let beacon_other = 3;"),
+        ];
+        let matcher = OrderlessMatcher::default();
+
+        // 1. Unfiltered view clusters same-file hits contiguously (`alpha.rs`, `alpha.rs`, `beta.rs`, `beta.rs`)
+        //    and strips the filename from `primary` (leaving only `<line>:`).
+        let view = session.view("#beacon", &matcher);
+        let groups: Vec<&str> = view
+            .items
+            .iter()
+            .map(|i| i.group.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            groups,
+            vec!["src/alpha.rs", "src/alpha.rs", "src/beta.rs", "src/beta.rs"]
+        );
+        assert_eq!(view.items[0].primary, "10:");
+        assert_eq!(view.items[1].primary, "42:");
+        assert_eq!(view.items[2].primary, "5:");
+        assert_eq!(view.items[3].primary, "20:");
+        assert_eq!(view.items[0].detail, "fn beacon_one() {}");
+        assert!(!view.items[0].detail_highlights.is_empty());
+
+        // 2. Local Orderless filter matching `beta` + line `5` highlights the group header (`beta`)
+        //    AND the line number (`5`) while keeping only matching rows.
+        let filtered = session.view("#beacon#beta.rs:5", &matcher);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].group.as_deref(), Some("src/beta.rs"));
+        assert_eq!(filtered.items[0].primary, "5:");
+        // `"src/beta.rs"` -> `"beta.rs"` is char range 4..11; `"5"` is char range 0..1
+        assert_eq!(filtered.items[0].group_highlights, vec![(4, 11)]);
+        assert_eq!(filtered.items[0].primary_highlights, vec![(0, 1)]);
+
+        // 3. Local Orderless filter across multiple files keeps groups contiguous even after score sort.
+        let multi = session.view("#beacon#let", &matcher);
+        assert_eq!(multi.items.len(), 2);
+        assert_eq!(multi.items[0].group.as_deref(), Some("src/alpha.rs"));
+        assert_eq!(multi.items[1].group.as_deref(), Some("src/beta.rs"));
     }
 }

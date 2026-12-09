@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Base surface tokens that resolve to `ColorSpec::Reset` (terminal default/transparent background)
+/// when [`Theme::transparent`] is enabled, allowing transparent terminals (Kitty, Ghostty, WezTerm,
+/// Alacritty, Foot) to show the desktop wallpaper through while preserving elevated/selection contrast.
+pub const TRANSPARENT_SURFACE_TOKENS: [ThemeToken; 4] = [
+    ThemeToken::BgCanvas,
+    ThemeToken::BgPanel,
+    ThemeToken::BgHeader,
+    ThemeToken::BgStatusBar,
+];
 
 /// Renderer-agnostic color specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +132,7 @@ pub struct Theme {
     pub name: String,
     tokens: HashMap<ThemeToken, ColorSpec>,
     plugin_tokens: HashMap<String, ColorSpec>,
+    transparent_tokens: HashSet<ThemeToken>,
 }
 
 impl Theme {
@@ -130,11 +141,13 @@ impl Theme {
             name: name.into(),
             tokens: HashMap::new(),
             plugin_tokens: HashMap::new(),
+            transparent_tokens: HashSet::new(),
         }
     }
 
     pub fn set(mut self, token: ThemeToken, color: ColorSpec) -> Self {
         self.tokens.insert(token, color);
+        self.transparent_tokens.remove(&token);
         self
     }
 
@@ -143,7 +156,39 @@ impl Theme {
         self
     }
 
+    /// Enable or disable transparent base surfaces (`BgCanvas`, `BgPanel`, `BgHeader`, `BgStatusBar`)
+    /// without discarding the underlying RGB palette (so toggling back to opaque or rendering in a
+    /// future GUI frontend remains lossless).
+    pub fn transparent(mut self, enabled: bool) -> Self {
+        self.set_transparent(enabled);
+        self
+    }
+
+    /// Mutably toggle transparent base surfaces at runtime.
+    pub fn set_transparent(&mut self, enabled: bool) {
+        if enabled {
+            self.transparent_tokens
+                .extend(TRANSPARENT_SURFACE_TOKENS);
+        } else {
+            self.transparent_tokens.clear();
+        }
+    }
+
+    /// Returns `true` when base canvas/panel surfaces resolve transparently (`ColorSpec::Reset`).
+    pub fn is_transparent(&self) -> bool {
+        !self.transparent_tokens.is_empty()
+    }
+
     pub fn resolve_core(&self, token: ThemeToken) -> ColorSpec {
+        if self.transparent_tokens.contains(&token) {
+            return ColorSpec::Reset;
+        }
+        self.tokens.get(&token).copied().unwrap_or(ColorSpec::Reset)
+    }
+
+    /// Resolve a core token's underlying stored color ignoring `transparent(...)` surface resets.
+    /// Useful for opaque previews or future GUI frontends compositing with native alpha.
+    pub fn resolve_core_opaque(&self, token: ThemeToken) -> ColorSpec {
         self.tokens.get(&token).copied().unwrap_or(ColorSpec::Reset)
     }
 
@@ -162,7 +207,8 @@ impl Theme {
 pub mod themes {
     use super::*;
 
-    /// Catppuccin Mocha — warm dark default theme.
+    /// Catppuccin Mocha — warm dark default theme (transparent terminal background by default;
+    /// call `.transparent(false)` for solid opaque canvas backgrounds).
     pub fn catppuccin_mocha() -> Theme {
         use ThemeToken::*;
         Theme::new("catppuccin-mocha")
@@ -212,9 +258,11 @@ pub mod themes {
             .set(ModeModern, rgb(0x94, 0xe2, 0xd5))
             .set(ModeEmacs, rgb(0xf5, 0xc2, 0xe7))
             .set(ModeLeader, rgb(0xfa, 0xb3, 0x87))
+            .transparent(true)
     }
 
-    /// Tokyo Night — crisp cool dark theme.
+    /// Tokyo Night — crisp cool dark theme (transparent terminal background by default;
+    /// call `.transparent(false)` for solid opaque canvas backgrounds).
     pub fn tokyo_night() -> Theme {
         use ThemeToken::*;
         Theme::new("tokyo-night")
@@ -264,5 +312,47 @@ pub mod themes {
             .set(ModeModern, rgb(0x73, 0xda, 0xca))
             .set(ModeEmacs, rgb(0xf7, 0x76, 0x8e))
             .set(ModeLeader, rgb(0xff, 0x9e, 0x64))
+            .transparent(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_themes_are_transparent_by_default_and_losslessly_toggle_opaque() {
+        for theme in [themes::catppuccin_mocha(), themes::tokyo_night()] {
+            assert!(theme.is_transparent());
+            for tok in TRANSPARENT_SURFACE_TOKENS {
+                assert_eq!(theme.resolve_core(tok), ColorSpec::Reset);
+                assert!(matches!(theme.resolve_core_opaque(tok), ColorSpec::Rgb(_, _, _)));
+            }
+            // Elevated & selection surfaces keep tinted RGB contrast over transparent wallpapers.
+            assert!(matches!(
+                theme.resolve_core(ThemeToken::BgElevated),
+                ColorSpec::Rgb(_, _, _)
+            ));
+            assert!(matches!(
+                theme.resolve_core(ThemeToken::BgSelection),
+                ColorSpec::Rgb(_, _, _)
+            ));
+
+            let opaque = theme.clone().transparent(false);
+            assert!(!opaque.is_transparent());
+            for tok in TRANSPARENT_SURFACE_TOKENS {
+                assert_eq!(opaque.resolve_core(tok), theme.resolve_core_opaque(tok));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_set_overrides_transparent_surface_for_single_token() {
+        let custom_header = rgb(0x12, 0x34, 0x56);
+        let theme = themes::catppuccin_mocha().set(ThemeToken::BgHeader, custom_header);
+        assert!(theme.is_transparent());
+        assert_eq!(theme.resolve_core(ThemeToken::BgHeader), custom_header);
+        assert_eq!(theme.resolve_core(ThemeToken::BgCanvas), ColorSpec::Reset);
+        assert_eq!(theme.resolve_core(ThemeToken::BgPanel), ColorSpec::Reset);
     }
 }

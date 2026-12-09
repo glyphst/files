@@ -481,6 +481,7 @@ use std::time::Duration;
         );
 
     GlyphstApp::new()
+        // Built-in themes inherit terminal transparency by default (append `.transparent(false)` for opaque canvas).
         .theme(themes::catppuccin_mocha())
         .add_theme(themes::tokyo_night())
         .chrome(ShellChromeConfig {{
