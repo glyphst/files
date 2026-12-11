@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -77,6 +77,7 @@ fn restore_terminal_on_panic() {
         stdout,
         SetCursorStyle::DefaultUserShape,
         PopKeyboardEnhancementFlags,
+        DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen,
         crossterm::cursor::Show
@@ -173,14 +174,25 @@ pub struct TuiTerminal {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
     pub caps: TerminalCaps,
     pub picker: Picker,
+    mouse_enabled: bool,
 }
 
 impl TuiTerminal {
     pub fn enter() -> Result<Self> {
+        Self::enter_with_mouse(true)
+    }
+
+    pub fn enter_with_mouse(mouse_enabled: bool) -> Result<Self> {
         install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        if mouse_enabled {
+            // Enable Normal button/wheel reporting (?1000h) + SGR extended coordinates (?1006h).
+            // Deliberately omits ?1003h (any-motion) so cursor movement causes zero TTY wakeups.
+            let _ = stdout.write_all(b"\x1b[?1000h\x1b[?1006h");
+            let _ = stdout.flush();
+        }
 
         let kitty_keyboard = supports_keyboard_enhancement().unwrap_or(false);
         if kitty_keyboard {
@@ -223,6 +235,7 @@ impl TuiTerminal {
             terminal,
             caps,
             picker,
+            mouse_enabled,
         })
     }
 
@@ -261,6 +274,9 @@ impl Drop for TuiTerminal {
         let _ = execute!(self.terminal.backend_mut(), SetCursorStyle::DefaultUserShape);
         if self.caps.kitty_keyboard {
             let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
+        if self.mouse_enabled {
+            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
         let _ = execute!(
             self.terminal.backend_mut(),

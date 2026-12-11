@@ -21,7 +21,7 @@ pub use completion::{
     CompletionMatcher, SubstringMatcher,
 };
 pub use icons::{glyphs, icon_for_entry, IconGlyph, TerminalCaps};
-pub use input::{KeyChord, KeyCode, KeyModifiers, KeyStroke};
+pub use input::{KeyChord, KeyCode, KeyModifiers, KeyStroke, ScrollDirection, ScrollEvent};
 pub use job::{CancelFlag, JobId, JobRecord, JobStatus};
 pub use keymap::{BindingPriority, KeyBinding, KeyContext, KeymapBuilder};
 pub use menu::{ContextMenuContributor, ContextMenuItem, ContextMenuSpec, MenuContext};

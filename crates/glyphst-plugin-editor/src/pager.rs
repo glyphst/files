@@ -939,6 +939,79 @@ impl PluginView for PagerView {
         }
     }
 
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        _ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        if self.loading {
+            return ActionResult::Ignored;
+        }
+
+        let ticks = usize::from(event.ticks.max(1));
+        let horiz_left = matches!(event.direction, ScrollDirection::Left)
+            || (event.mods.shift
+                && !self.soft_wrap
+                && matches!(event.direction, ScrollDirection::Up));
+        let horiz_right = matches!(event.direction, ScrollDirection::Right)
+            || (event.mods.shift
+                && !self.soft_wrap
+                && matches!(event.direction, ScrollDirection::Down));
+
+        if horiz_left || horiz_right {
+            let hstep = ticks.saturating_mul(4);
+            let max_col = self.max_horizontal_scroll();
+            if horiz_left {
+                self.scroll_col = self.scroll_col.saturating_sub(hstep);
+            } else if max_col > 0 {
+                self.scroll_col = self.scroll_col.saturating_add(hstep).min(max_col);
+            }
+            return ActionResult::Handled;
+        }
+
+        let step = ticks.saturating_mul(3);
+        let vis_rows = self.last_visible_rows.get().max(1);
+
+        if self.markdown_reader_mode {
+            let total = render_markdown_reader(&self.raw_text, &self.highlighter).len();
+            let max_scroll = total.saturating_sub(vis_rows);
+            match event.direction {
+                ScrollDirection::Up => {
+                    self.scroll_row = self.scroll_row.saturating_sub(step);
+                }
+                ScrollDirection::Down => {
+                    self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
+                }
+                _ => return ActionResult::Ignored,
+            }
+            return ActionResult::Handled;
+        }
+
+        // Sync `scroll_row` with current `cursor_row` viewport before applying wheel delta
+        if self.cursor_row < self.scroll_row {
+            self.scroll_row = self.cursor_row;
+        } else if self.cursor_row >= self.scroll_row + vis_rows {
+            self.scroll_row = self.cursor_row.saturating_sub(vis_rows.saturating_sub(1));
+        }
+
+        let max_scroll = self.lines.len().saturating_sub(vis_rows);
+        match event.direction {
+            ScrollDirection::Up => {
+                self.scroll_row = self.scroll_row.saturating_sub(step);
+            }
+            ScrollDirection::Down => {
+                self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
+            }
+            _ => return ActionResult::Ignored,
+        }
+        let win_top = self.scroll_row;
+        let win_bot = (win_top + vis_rows.saturating_sub(1)).min(self.max_scroll_row());
+        self.cursor_row = self.cursor_row.clamp(win_top, win_bot);
+        self.clamp_horizontal_scroll();
+        ActionResult::Handled
+    }
+
     fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {
         match msg {
             ViewMessage::VfsReadResult { tag, result, .. } if tag == "load" => match result {

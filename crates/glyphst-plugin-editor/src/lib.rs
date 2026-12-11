@@ -184,6 +184,7 @@ pub struct EditorView {
     gutter_marks: BTreeMap<usize, GutterMarkKind>,
     markdown_reader_mode: bool,
     reader_scroll: usize,
+    last_viewport_rows: std::sync::atomic::AtomicUsize,
     loading: bool,
     pending_jump_line: Option<usize>,
     pending_dirty_restore: Option<String>,
@@ -208,6 +209,7 @@ impl EditorView {
             gutter_marks: BTreeMap::new(),
             markdown_reader_mode: false,
             reader_scroll: 0,
+            last_viewport_rows: std::sync::atomic::AtomicUsize::new(24),
             loading: true,
             pending_jump_line: None,
             pending_dirty_restore: None,
@@ -390,6 +392,8 @@ impl PluginView for EditorView {
         let mut render_data = self.editor.to_render_data(ctx.focused, highlights);
         render_data.gutter_marks = self.gutter_marks.iter().map(|(&k, &v)| (k, v)).collect();
         let v_rows = ctx.viewport_height.saturating_sub(3).max(1) as usize;
+        self.last_viewport_rows
+            .store(v_rows, std::sync::atomic::Ordering::Relaxed);
         if render_data.cursor.0 >= render_data.scroll_row + v_rows {
             render_data.scroll_row = render_data.cursor.0 + 1 - v_rows;
         } else if render_data.cursor.0 < render_data.scroll_row {
@@ -519,6 +523,115 @@ impl PluginView for EditorView {
                 ActionResult::Handled
             }
             _ => ActionResult::Ignored,
+        }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        _ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        if self.loading {
+            return ActionResult::Ignored;
+        }
+
+        let ticks = usize::from(event.ticks.max(1));
+        let v_rows = self
+            .last_viewport_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
+
+        if self.markdown_reader_mode {
+            let step = ticks.saturating_mul(3);
+            let total = render_markdown_reader(&self.editor.doc.text(), &self.highlighter).len();
+            let max_scroll = total.saturating_sub(v_rows);
+            match event.direction {
+                ScrollDirection::Up => {
+                    self.reader_scroll = self.reader_scroll.saturating_sub(step);
+                    ActionResult::Handled
+                }
+                ScrollDirection::Down => {
+                    self.reader_scroll = self.reader_scroll.saturating_add(step).min(max_scroll);
+                    ActionResult::Handled
+                }
+                ScrollDirection::Left | ScrollDirection::Right => ActionResult::Ignored,
+            }
+        } else {
+            let horiz_left = matches!(event.direction, ScrollDirection::Left)
+                || (event.mods.shift
+                    && !self.editor.soft_wrap
+                    && matches!(event.direction, ScrollDirection::Up));
+            let horiz_right = matches!(event.direction, ScrollDirection::Right)
+                || (event.mods.shift
+                    && !self.editor.soft_wrap
+                    && matches!(event.direction, ScrollDirection::Down));
+
+            if horiz_left || horiz_right {
+                if !self.editor.soft_wrap {
+                    let hstep = ticks.saturating_mul(4);
+                    if horiz_left {
+                        self.editor.scroll_col = self.editor.scroll_col.saturating_sub(hstep);
+                    } else {
+                        let max_col = (0..self.editor.doc.len_lines())
+                            .map(|i| self.editor.doc.line_text_no_newline(i).chars().count())
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_sub(1);
+                        self.editor.scroll_col =
+                            self.editor.scroll_col.saturating_add(hstep).min(max_col);
+                    }
+                }
+                return ActionResult::Handled;
+            }
+
+            let step = ticks.saturating_mul(3);
+            let total_lines = self.editor.doc.len_lines().max(1);
+            let max_scroll = total_lines.saturating_sub(v_rows);
+            let (cur_line, cur_col) = self
+                .editor
+                .doc
+                .char_to_line_col(self.editor.doc.selections().primary().head);
+
+            // Sync persisted `scroll_row` with current cursor viewport before applying delta
+            if cur_line >= self.editor.scroll_row + v_rows {
+                self.editor.scroll_row = cur_line + 1 - v_rows;
+            } else if cur_line < self.editor.scroll_row {
+                self.editor.scroll_row = cur_line;
+            }
+
+            match event.direction {
+                ScrollDirection::Up => {
+                    self.editor.scroll_row = self.editor.scroll_row.saturating_sub(step);
+                }
+                ScrollDirection::Down => {
+                    self.editor.scroll_row =
+                        self.editor.scroll_row.saturating_add(step).min(max_scroll);
+                }
+                _ => return ActionResult::Ignored,
+            }
+
+            // Keep cursor inside the scrolled viewport so `render()` preserves the scrolled position.
+            let win_top = self.editor.scroll_row;
+            let win_bot = (win_top + v_rows.saturating_sub(1)).min(total_lines - 1);
+            let clamped_line = cur_line.clamp(win_top, win_bot);
+            if clamped_line != cur_line {
+                let target_line_len = self
+                    .editor
+                    .doc
+                    .line_text_no_newline(clamped_line)
+                    .chars()
+                    .count();
+                let pos = self
+                    .editor
+                    .doc
+                    .line_col_to_char(clamped_line, cur_col.min(target_line_len));
+                self.editor
+                    .doc
+                    .selections_mut()
+                    .set_single(Selection::point(pos));
+            }
+            ActionResult::Handled
         }
     }
 

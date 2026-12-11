@@ -90,6 +90,8 @@ pub struct DiskUsageView {
 
     selected_idx: usize,
     scroll_offset: usize,
+    inspector_scroll: usize,
+    inspector_line_count: std::sync::atomic::AtomicUsize,
     marked: HashSet<NodeId>,
     visual_mode: Option<VisualMode>,
     filter_query: String,
@@ -138,6 +140,8 @@ impl DiskUsageView {
             active_cancel: None,
             selected_idx: 0,
             scroll_offset: 0,
+            inspector_scroll: 0,
+            inspector_line_count: std::sync::atomic::AtomicUsize::new(0),
             marked: HashSet::new(),
             visual_mode: None,
             filter_query: String::new(),
@@ -483,6 +487,7 @@ impl DiskUsageView {
         let next = (self.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
         if next != self.selected_idx {
             self.selected_idx = next;
+            self.inspector_scroll = 0;
             self.trigger_file_preview(ctx);
         }
     }
@@ -1120,9 +1125,13 @@ impl DiskUsageView {
             }
         }
 
+        let total = lines.len();
+        self.inspector_line_count
+            .store(total, std::sync::atomic::Ordering::Relaxed);
+        let scroll = self.inspector_scroll.min(total.saturating_sub(1));
         UiNode::RichText {
             lines,
-            scroll_offset: 0,
+            scroll_offset: scroll,
             wrap: false,
             bg: Some(ThemeToken::BgPanel.into()),
             border: None,
@@ -1246,8 +1255,8 @@ impl PluginView for DiskUsageView {
             .get(self.selected_idx.min(rows.len().saturating_sub(1)))
             .cloned();
         let header = self.render_summary_header(ctx.viewport_width);
-        let left = self.render_explorer(&rows, ctx.focused);
-        let right = self.render_inspector(hovered.as_ref());
+        let left = self.render_explorer(&rows, ctx.focused).with_scroll_id("explorer");
+        let right = self.render_inspector(hovered.as_ref()).with_scroll_id("inspector");
 
         let body = if ctx.viewport_width >= 70 {
             UiNode::Split {
@@ -1590,6 +1599,42 @@ impl PluginView for DiskUsageView {
 
     fn on_editor_cancelled(&mut self, _ctx: &mut ViewCtx) {
         self.prompt = None;
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        let up = match event.direction {
+            ScrollDirection::Up => true,
+            ScrollDirection::Down => false,
+            ScrollDirection::Left | ScrollDirection::Right => return ActionResult::Ignored,
+        };
+        let ticks = usize::from(event.ticks.max(1));
+
+        if event.region() == Some("inspector") {
+            let step = ticks.saturating_mul(3);
+            let max_scroll = self
+                .inspector_line_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(1);
+            if up {
+                self.inspector_scroll = self.inspector_scroll.saturating_sub(step);
+            } else {
+                self.inspector_scroll = self.inspector_scroll.saturating_add(step).min(max_scroll);
+            }
+            return ActionResult::Handled;
+        }
+
+        let delta = if up {
+            -(ticks as isize)
+        } else {
+            ticks as isize
+        };
+        self.move_cursor(delta, ctx);
+        ActionResult::Handled
     }
 
     fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {

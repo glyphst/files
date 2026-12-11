@@ -1,17 +1,136 @@
 use crate::clipboard::SystemClipboard;
 use crate::image_cache::{DecodedImageMsg, ImageManager};
-use crate::input::map_key_event;
-use crate::renderer::render_workspace_with_images;
+use crate::input::{map_key_event, map_mouse_scroll};
+use crate::renderer::{render_workspace_with_images, HitTestMap};
 use crate::terminal::TuiTerminal;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use crossterm::event::{self, Event};
 use glyphst_core::{
     default_runtime_dir, run_reload_build, GlyphstApp, IpcRequest, IpcServerHandle,
     ReloadBuildOutcome, ReloadExecRequest, SessionSnapshot,
 };
 use glyphst_sdk::{BufferId, Uri, ViewMessage};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Shared CLI launch options parsed identically by both the stock `glyphst-files` binary
+/// and Pure XMonad-Rust user-compiled custom binaries (`init-config`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchArgs {
+    pub resume_path: Option<PathBuf>,
+    pub cwd_file: Option<PathBuf>,
+    pub start_arg: Option<String>,
+}
+
+impl LaunchArgs {
+    /// Parse TUI launch CLI arguments (`--resume <path>`, `--cwd-file <path>`, `--cwd-file=<path>`,
+    /// launcher flags `--stock`/`--rebuild`/`--no-rebuild`, and optional positional `[PATH|URI]`).
+    pub fn parse(args: &[String]) -> Result<Self> {
+        let mut out = Self::default();
+        let mut i = 0usize;
+        let mut positional_only = false;
+
+        while i < args.len() {
+            let arg = &args[i];
+            if positional_only {
+                if out.start_arg.is_none() {
+                    out.start_arg = Some(arg.clone());
+                }
+                i += 1;
+                continue;
+            }
+
+            if arg == "--" {
+                positional_only = true;
+                i += 1;
+                continue;
+            }
+
+            if arg == "--resume" {
+                let Some(path) = args.get(i + 1) else {
+                    bail!("--resume requires a snapshot file path");
+                };
+                out.resume_path = Some(PathBuf::from(path));
+                i += 2;
+                continue;
+            }
+            if let Some(path) = arg.strip_prefix("--resume=") {
+                if path.is_empty() {
+                    bail!("--resume= requires a non-empty snapshot file path");
+                }
+                out.resume_path = Some(PathBuf::from(path));
+                i += 1;
+                continue;
+            }
+
+            if arg == "--cwd-file" {
+                let Some(path) = args.get(i + 1) else {
+                    bail!("--cwd-file requires a target file path");
+                };
+                out.cwd_file = Some(PathBuf::from(path));
+                i += 2;
+                continue;
+            }
+            if let Some(path) = arg.strip_prefix("--cwd-file=") {
+                if path.is_empty() {
+                    bail!("--cwd-file= requires a non-empty target file path");
+                }
+                out.cwd_file = Some(PathBuf::from(path));
+                i += 1;
+                continue;
+            }
+
+            if matches!(arg.as_str(), "--stock" | "--rebuild" | "--no-rebuild") {
+                i += 1;
+                continue;
+            }
+
+            if out.start_arg.is_none() {
+                out.start_arg = Some(arg.clone());
+            }
+            i += 1;
+        }
+
+        Ok(out)
+    }
+
+    /// Load and clean up the transient XMonad `--resume` session snapshot if specified.
+    pub fn load_resume_snapshot(&self) -> Result<Option<SessionSnapshot>> {
+        let Some(ref path) = self.resume_path else {
+            return Ok(None);
+        };
+        Ok(Some(SessionSnapshot::load_and_remove(path)?))
+    }
+
+    /// Resolve positional `[PATH|URI]` into an initial `Uri` (defaulting to current working directory).
+    pub fn resolve_start_uri(&self) -> Result<Uri> {
+        match &self.start_arg {
+            Some(arg) if arg.contains("://") => Uri::parse(arg).map_err(anyhow::Error::msg),
+            Some(arg) => {
+                let abs = std::fs::canonicalize(arg).unwrap_or_else(|_| PathBuf::from(arg));
+                Ok(Uri::file(abs))
+            }
+            None => Ok(Uri::file(std::env::current_dir()?)),
+        }
+    }
+}
+
+/// Write `dir` to `cwd_file` in raw UTF-8/OS bytes with NO trailing newline (Yazi `--cwd-file` protocol).
+/// Works verbatim with Bash/Zsh `IFS= read -r -d ''`, Fish `read -z`, and Nushell `open`.
+pub fn write_cwd_file(cwd_file: &Path, dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let bytes: &[u8] = {
+        use std::os::unix::ffi::OsStrExt;
+        dir.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = dir.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let bytes: &[u8] = owned.as_bytes();
+
+    std::fs::write(cwd_file, bytes)
+}
 
 /// Result returned when the TUI exits cleanly (normal quit vs. XMonad `execve` reload).
 pub enum TuiExit {
@@ -20,8 +139,9 @@ pub enum TuiExit {
 }
 
 /// Run `GlyphstApp` inside a modern Ratatui + Crossterm TUI with Dual-Socket UNIX IPC,
-/// DEC Mode 2026 synchronized rendering, zero-poll plugin wakeups, off-thread debounced image previews,
-/// persistent OS/OSC 52 clipboard, and XMonad reload support.
+/// DEC Mode 2026 synchronized rendering, zero-poll plugin wakeups, SGR mouse scroll support,
+/// off-thread debounced image previews, persistent OS/OSC 52 clipboard, Yazi-compatible `--cwd-file`,
+/// and XMonad reload support.
 pub async fn run_tui(
     mut app: GlyphstApp,
     initial_uri: Uri,
@@ -29,7 +149,7 @@ pub async fn run_tui(
 ) -> Result<TuiExit> {
     // Own persistent clipboard OUTSIDE `TuiTerminal` so `TuiTerminal` is ALWAYS restored first on exit!
     let system_clipboard = SystemClipboard::new();
-    let mut tui = TuiTerminal::enter()?;
+    let mut tui = TuiTerminal::enter_with_mouse(app.mouse_enabled())?;
     app.set_terminal_caps(tui.caps.clone());
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<(BufferId, ViewMessage)>();
@@ -64,6 +184,10 @@ pub async fn run_tui(
     };
     app.spawn_tasks(init_tasks, &msg_tx);
 
+    let mut last_hit_map = HitTestMap::default();
+    let mut needs_redraw = true;
+    let mut queued_ev: Option<Event> = None;
+
     loop {
         // Flush any queued system clipboard copy (`c c`/`c d`/`c f`/`c n`) via persistent arboard + OSC 52
         if let Some(clip_text) = app.take_pending_system_clipboard() {
@@ -80,68 +204,139 @@ pub async fn run_tui(
             });
         }
 
-        let size = tui.terminal.size()?;
-        let snap = app.render_snapshot(size.width, size.height);
-        let mut cursor_shape = None;
-        tui.draw_synchronized(|frame| {
-            let meta = render_workspace_with_images(frame, &snap, Some(&mut image_mgr));
-            cursor_shape = meta.cursor_shape;
-        })?;
-        // Dispatch immediately if a scheduled image request's debounce window is already elapsed.
-        image_mgr.poll_dispatch(Instant::now());
+        if needs_redraw {
+            let size = tui.terminal.size()?;
+            let snap = app.render_snapshot(size.width, size.height);
+            let mut cursor_shape = None;
+            tui.draw_synchronized(|frame| {
+                let meta = render_workspace_with_images(frame, &snap, Some(&mut image_mgr));
+                cursor_shape = meta.cursor_shape;
+                last_hit_map = meta.hit_map;
+            })?;
+            // Dispatch immediately if a scheduled image request's debounce window is already elapsed.
+            image_mgr.poll_dispatch(Instant::now());
 
-        if let Some(shape) = cursor_shape {
-            tui.set_cursor_shape(shape);
+            if let Some(shape) = cursor_shape {
+                tui.set_cursor_shape(shape);
+            }
+            needs_redraw = false;
         }
 
         if app.should_quit {
             break;
         }
 
-        let next_wakeup = [app.next_wakeup(), image_mgr.next_wakeup()]
-            .into_iter()
-            .flatten()
-            .min();
-        let sleep_fut = async move {
-            if let Some(deadline) = next_wakeup {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-            } else {
-                std::future::pending::<()>().await;
+        let next_ev = if let Some(ev) = queued_ev.take() {
+            Some(ev)
+        } else {
+            let next_wakeup = [app.next_wakeup(), image_mgr.next_wakeup()]
+                .into_iter()
+                .flatten()
+                .min();
+            let sleep_fut = async move {
+                if let Some(deadline) = next_wakeup {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                Some(ev) = input_rx.recv() => Some(ev),
+                Some((buffer_id, msg)) = msg_rx.recv() => {
+                    let tasks = app.deliver_message(buffer_id, msg);
+                    app.spawn_tasks(tasks, &msg_tx);
+                    needs_redraw = true;
+                    None
+                }
+                Some(decoded) = img_rx.recv() => {
+                    image_mgr.insert_decoded(decoded, Instant::now());
+                    needs_redraw = true;
+                    None
+                }
+                Some(req) = ipc_rx.recv() => {
+                    let tasks = app.handle_ipc_request(req);
+                    app.spawn_tasks(tasks, &msg_tx);
+                    needs_redraw = true;
+                    None
+                }
+                Some(outcome) = reload_rx.recv() => {
+                    let tasks = app.handle_reload_outcome(outcome);
+                    app.spawn_tasks(tasks, &msg_tx);
+                    needs_redraw = true;
+                    None
+                }
+                _ = sleep_fut => {
+                    let now = Instant::now();
+                    let (changed, tasks) = app.tick(now);
+                    let has_tasks = !tasks.is_empty();
+                    app.spawn_tasks(tasks, &msg_tx);
+                    image_mgr.poll_dispatch(now);
+                    if changed || has_tasks {
+                        needs_redraw = true;
+                    }
+                    None
+                }
             }
         };
 
-        tokio::select! {
-            Some(ev) = input_rx.recv() => {
-                if let Event::Key(key_ev) = ev
-                    && let Some(stroke) = map_key_event(key_ev)
-                {
-                    let tasks = app.handle_key_at(stroke, Instant::now());
-                    app.spawn_tasks(tasks, &msg_tx);
+        if let Some(ev) = next_ev {
+            match ev {
+                Event::Key(key_ev) => {
+                    if let Some(stroke) = map_key_event(key_ev) {
+                        let tasks = app.handle_key_at(stroke, Instant::now());
+                        app.spawn_tasks(tasks, &msg_tx);
+                        needs_redraw = true;
+                    }
                 }
-            }
-            Some((buffer_id, msg)) = msg_rx.recv() => {
-                let tasks = app.deliver_message(buffer_id, msg);
-                app.spawn_tasks(tasks, &msg_tx);
-            }
-            Some(decoded) = img_rx.recv() => {
-                image_mgr.insert_decoded(decoded, Instant::now());
-            }
-            Some(req) = ipc_rx.recv() => {
-                let tasks = app.handle_ipc_request(req);
-                app.spawn_tasks(tasks, &msg_tx);
-            }
-            Some(outcome) = reload_rx.recv() => {
-                let tasks = app.handle_reload_outcome(outcome);
-                app.spawn_tasks(tasks, &msg_tx);
-            }
-            _ = sleep_fut => {
-                let now = Instant::now();
-                let (_changed, tasks) = app.tick(now);
-                app.spawn_tasks(tasks, &msg_tx);
-                image_mgr.poll_dispatch(now);
+                Event::Mouse(mouse_ev) => {
+                    if let Some((col, row, mut scroll_ev)) = map_mouse_scroll(mouse_ev) {
+                        // Coalesce immediately buffered identical scroll events for smooth trackpad/wheel feel.
+                        while scroll_ev.ticks < 8 {
+                            match input_rx.try_recv() {
+                                Ok(Event::Mouse(next_m)) => {
+                                    if let Some((nc, nr, next_s)) = map_mouse_scroll(next_m)
+                                        && nc == col
+                                        && nr == row
+                                        && next_s.direction == scroll_ev.direction
+                                        && next_s.mods == scroll_ev.mods
+                                    {
+                                        scroll_ev.ticks = scroll_ev.ticks.saturating_add(1);
+                                        continue;
+                                    }
+                                    queued_ev = Some(Event::Mouse(next_m));
+                                    break;
+                                }
+                                Ok(other) => {
+                                    queued_ev = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(target) = last_hit_map.resolve(col, row) {
+                            let tasks = app.handle_scroll_at(target, scroll_ev, Instant::now());
+                            app.spawn_tasks(tasks, &msg_tx);
+                            needs_redraw = true;
+                        }
+                    }
+                }
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
+                _ => {}
             }
         }
     }
+
+    // Capture live active local directory BEFORE shutdown tears down views (e.g., TerminalView OSC 7 CWD).
+    let pending_cwd_write = if app.should_write_cwd() {
+        app.cwd_file_path()
+            .map(Path::to_path_buf)
+            .zip(app.active_local_dir())
+    } else {
+        None
+    };
 
     // Notify plugins to clean up background resources & PTYs before restoring terminal.
     app.shutdown();
@@ -154,6 +349,9 @@ pub async fn run_tui(
     if let Some(exec_req) = app.take_pending_reload_exec() {
         Ok(TuiExit::Reload(exec_req))
     } else {
+        if let Some((cwd_file, dir)) = pending_cwd_write {
+            let _ = write_cwd_file(&cwd_file, &dir);
+        }
         Ok(TuiExit::Quit)
     }
 }

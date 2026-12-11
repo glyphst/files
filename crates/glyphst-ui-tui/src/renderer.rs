@@ -1,12 +1,13 @@
 use crate::image_cache::{ImageLookup, ImageManager};
 use glyphst_core::{
-    split_two_lengths, AxisSerializable, MinibufferRenderData, OverlayRenderData, SplitNode,
-    StatusBarRenderData, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
+    split_two_lengths, AxisSerializable, MinibufferRenderData, OverlayRenderData, ScrollTarget,
+    SplitNode, StatusBarRenderData, VerticoRow, WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 use glyphst_sdk::{
     glyphs, Axis, ColorSpec, CursorShape, EditorRenderData, GridCell, GutterMarkKind, JobStatus,
     LayoutSize, ListRow, ModelineStyle, PickerLayout, RowElement, RowMarkStyle, TerminalCaps,
     TerminalRenderData, Theme, ThemeToken, TokenRef, TopBarStyle, UiNode, WindowBorderStyle,
+    WindowId,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -17,15 +18,94 @@ use ratatui_image::Image;
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Output metadata from rendering one frame (used to update terminal cursor style cleanly).
+/// Hit-test geometry for one rendered tiling window (outer frame + inner content area).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowHitArea {
+    pub rect: Rect,
+    pub content_rect: Rect,
+    pub window_id: WindowId,
+}
+
+/// Hit-test geometry for a named `UiNode::ScrollRegion` rendered inside a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollRegionArea {
+    pub rect: Rect,
+    pub window_id: WindowId,
+    pub region_id: String,
+}
+
+/// Exact single-pass pointer hit-test map produced alongside each rendered frame.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HitTestMap {
+    pub top_bar: Option<Rect>,
+    pub vertico: Option<Rect>,
+    pub modal_overlay: Option<Rect>,
+    pub windows: Vec<WindowHitArea>,
+    pub regions: Vec<ScrollRegionArea>,
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
+impl HitTestMap {
+    /// Resolve terminal cell coordinates `(col, row)` into a frontend-agnostic [`ScrollTarget`].
+    pub fn resolve(&self, col: u16, row: u16) -> Option<ScrollTarget> {
+        if self.modal_overlay.is_some() {
+            return Some(ScrollTarget::ModalOverlay);
+        }
+        if let Some(vr) = self.vertico
+            && rect_contains(vr, col, row)
+        {
+            return Some(ScrollTarget::Vertico);
+        }
+        if let Some(tb) = self.top_bar
+            && rect_contains(tb, col, row)
+        {
+            return Some(ScrollTarget::TopBar);
+        }
+        if let Some(win) = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| rect_contains(w.rect, col, row))
+        {
+            let region_id = self
+                .regions
+                .iter()
+                .rev()
+                .find(|reg| reg.window_id == win.window_id && rect_contains(reg.rect, col, row))
+                .map(|reg| reg.region_id.clone());
+            let local_pos = rect_contains(win.content_rect, col, row)
+                .then(|| (col - win.content_rect.x, row - win.content_rect.y));
+            return Some(ScrollTarget::Window {
+                window_id: win.window_id,
+                region_id,
+                local_pos,
+            });
+        }
+        if self.vertico.is_some() {
+            return Some(ScrollTarget::Vertico);
+        }
+        None
+    }
+}
+
+/// Output metadata from rendering one frame (cursor style + pointer hit-test map).
+#[derive(Debug, Default)]
 pub struct RenderFrameMeta {
     pub cursor_shape: Option<CursorShape>,
+    pub hit_map: HitTestMap,
 }
 
 struct UiRenderState<'a> {
     meta: RenderFrameMeta,
     image_mgr: Option<&'a mut ImageManager>,
     suppress_protocol_images: bool,
+    current_window_id: Option<WindowId>,
 }
 
 /// Pure, testable renderer translating `WorkspaceRenderSnapshot` (`UiNode` IR + `Theme`)
@@ -195,7 +275,9 @@ pub fn render_workspace_with_images(
         .split(area);
 
     let mut idx = 0usize;
+    let mut top_bar_rect = None;
     if top_bar_h > 0 {
+        top_bar_rect = Some(chunks[idx]);
         render_top_header_bar(frame, chunks[idx], snap, theme, caps);
         idx += 1;
     }
@@ -207,9 +289,16 @@ pub fn render_workspace_with_images(
         Some(OverlayRenderData::ContextMenu { .. } | OverlayRenderData::JobManager { .. })
     );
     let mut rstate = UiRenderState {
-        meta: RenderFrameMeta { cursor_shape: None },
+        meta: RenderFrameMeta {
+            cursor_shape: None,
+            hit_map: HitTestMap {
+                top_bar: top_bar_rect,
+                ..HitTestMap::default()
+            },
+        },
         image_mgr,
         suppress_protocol_images: is_modal_overlay,
+        current_window_id: None,
     };
     match side_dock {
         Some(ResolvedVerticoDock::Left { width_percent }) => {
@@ -594,10 +683,24 @@ fn render_window_frame(
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Min(1), Constraint::Length(1)])
                     .split(area);
+                rstate.meta.hit_map.windows.push(WindowHitArea {
+                    rect: area,
+                    content_rect: parts[0],
+                    window_id: win.window_id,
+                });
+                rstate.current_window_id = Some(win.window_id);
                 render_ui_node(frame, parts[0], &win.ui, theme, caps, rstate);
+                rstate.current_window_id = None;
                 render_window_modeline(frame, parts[1], win, snap);
             } else {
+                rstate.meta.hit_map.windows.push(WindowHitArea {
+                    rect: area,
+                    content_rect: area,
+                    window_id: win.window_id,
+                });
+                rstate.current_window_id = Some(win.window_id);
                 render_ui_node(frame, area, &win.ui, theme, caps, rstate);
+                rstate.current_window_id = None;
             }
         }
         WindowBorderStyle::RoundedBorders => {
@@ -661,7 +764,14 @@ fn render_window_frame(
 
             let inner = block.inner(area);
             frame.render_widget(block, area);
+            rstate.meta.hit_map.windows.push(WindowHitArea {
+                rect: area,
+                content_rect: inner,
+                window_id: win.window_id,
+            });
+            rstate.current_window_id = Some(win.window_id);
             render_ui_node(frame, inner, &win.ui, theme, caps, rstate);
+            rstate.current_window_id = None;
         }
     }
 }
@@ -1051,6 +1161,7 @@ fn render_minibuffer(
             total_count,
             ..
         } => {
+            meta.hit_map.vertico = Some(area);
             frame.render_widget(Clear, area);
             let mini_bg = to_color(theme.resolve_core(ThemeToken::BgStatusBar));
             let accent2 = to_color(theme.resolve_core(ThemeToken::AccentSecondary));
@@ -1786,6 +1897,16 @@ fn render_ui_node(
         }
         UiNode::Terminal(term) => {
             render_terminal(frame, area, term, theme, &mut rstate.meta);
+        }
+        UiNode::ScrollRegion { id, child } => {
+            if let Some(wid) = rstate.current_window_id {
+                rstate.meta.hit_map.regions.push(ScrollRegionArea {
+                    rect: area,
+                    window_id: wid,
+                    region_id: id.clone(),
+                });
+            }
+            render_ui_node(frame, area, child, theme, caps, rstate);
         }
     }
 }
@@ -2857,7 +2978,7 @@ fn render_overlay(
     overlay: &OverlayRenderData,
     theme: &Theme,
     caps: &TerminalCaps,
-    _meta: &mut RenderFrameMeta,
+    meta: &mut RenderFrameMeta,
 ) {
     let bg = to_color(theme.resolve_core(ThemeToken::BgElevated));
     let border = to_color(theme.resolve_core(ThemeToken::AccentPrimary));
@@ -2882,6 +3003,7 @@ fn render_overlay(
                 width: w,
                 height: h,
             };
+            meta.hit_map.modal_overlay = Some(popup);
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -2897,7 +3019,11 @@ fn render_overlay(
             frame.render_widget(block, popup);
 
             let mut lines = Vec::new();
+            let mut selected_line_idx = 0usize;
             for (idx, item) in spec.items.iter().enumerate() {
+                if idx == *selected {
+                    selected_line_idx = lines.len();
+                }
                 let row_bg = if idx == *selected { sel_bg } else { bg };
                 let label_fg = if item.danger { danger } else { fg };
                 let key_badge = item
@@ -2933,10 +3059,18 @@ fn render_overlay(
                     )));
                 }
             }
-            frame.render_widget(Paragraph::new(lines), inner);
+            let vis_h = inner.height as usize;
+            let scroll = if vis_h > 0 && selected_line_idx >= vis_h {
+                selected_line_idx + 1 - vis_h
+            } else {
+                0
+            };
+            let visible_lines: Vec<Line> = lines.into_iter().skip(scroll).take(vis_h).collect();
+            frame.render_widget(Paragraph::new(visible_lines), inner);
         }
         OverlayRenderData::JobManager { jobs, selected } => {
             let popup = centered_rect(78, 55, area);
+            meta.hit_map.modal_overlay = Some(popup);
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -2961,10 +3095,18 @@ fn render_overlay(
                 return;
             }
 
+            let vis_h = inner.height as usize;
+            let sel = (*selected).min(jobs.len().saturating_sub(1));
+            let scroll = if vis_h > 0 && sel >= vis_h {
+                sel + 1 - vis_h
+            } else {
+                0
+            };
             let lines: Vec<Line> = jobs
                 .iter()
                 .enumerate()
-                .take(inner.height as usize)
+                .skip(scroll)
+                .take(vis_h)
                 .map(|(i, j)| {
                     let row_bg = if i == *selected { sel_bg } else { bg };
                     let (icon, st_color, st_text) = match &j.status {
@@ -3497,7 +3639,7 @@ mod tests {
         let backend = TestBackend::new(100, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         let theme = themes::catppuccin_mocha();
-        let mut meta = RenderFrameMeta { cursor_shape: None };
+        let mut meta = RenderFrameMeta::default();
 
         let rows: Vec<VerticoRow> = (0..8)
             .map(|i| VerticoRow {
@@ -3567,7 +3709,7 @@ mod tests {
         let backend = TestBackend::new(40, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         let theme = themes::catppuccin_mocha();
-        let mut meta = RenderFrameMeta { cursor_shape: None };
+        let mut meta = RenderFrameMeta::default();
 
         let ed = EditorRenderData {
             lines: vec![
@@ -3824,7 +3966,7 @@ mod tests {
         let backend = TestBackend::new(42, 8);
         let mut terminal = Terminal::new(backend).unwrap();
         let theme = themes::catppuccin_mocha();
-        let mut meta = RenderFrameMeta { cursor_shape: None };
+        let mut meta = RenderFrameMeta::default();
 
         // Long path (> 42 cols) where `"lib.rs"` is at char indices 44..50
         let long_path = "crates/glyphst-plugin-vertico-multiform/src/lib.rs";

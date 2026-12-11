@@ -41,3 +41,30 @@ cargo run -p glyphst-files -- ctl reload     # background cargo build + --resume
 # Full workspace test suite
 cargo test --workspace
 ```
+
+## Shell Integration (`cd` on Quit)
+
+`glyphst-files` supports the Yazi-compatible `--cwd-file` protocol so quitting lands your shell directly in the directory you browsed (works across `Files`, embedded `Terminal` OSC 7, `Editor`/`Pager`, `DiskUsage`, `Git`, and XMonad hot-reloads; invoke `:app.quit_no_cwd` to quit without changing your shell's working directory).
+
+Add one line to your shell configuration (default wrapper command is `gf`; pass `--cmd <name>` to customize):
+
+```bash
+# Bash (~/.bashrc)
+eval "$(glyphst-files shell-init bash)"
+
+# Zsh (~/.zshrc)
+eval "$(glyphst-files shell-init zsh)"
+
+# Fish (~/.config/fish/config.fish)
+glyphst-files shell-init fish | source
+
+# Nushell (save and source in config.nu)
+glyphst-files shell-init nushell | save -f ~/.cache/glyphst-files-init.nu
+# source ~/.cache/glyphst-files-init.nu
+
+# Elvish (~/.config/elvish/rc.elv)
+eval (glyphst-files shell-init elvish | slurp)
+
+# PowerShell ($PROFILE)
+Invoke-Expression (& glyphst-files shell-init powershell | Out-String)
+```

@@ -9,8 +9,8 @@ pub mod vfs;
 pub mod workspace;
 
 pub use app::{
-    GlyphstApp, HeaderAppPill, HeaderBarRenderData, StatusBarRenderData, WindowRenderSnapshot,
-    WorkspaceRenderSnapshot,
+    GlyphstApp, HeaderAppPill, HeaderBarRenderData, ScrollTarget, StatusBarRenderData,
+    WindowRenderSnapshot, WorkspaceRenderSnapshot,
 };
 pub use glyphst_edit::{EditScheme, MeowCommand, MeowConfig, MeowScheme, ThingSpec};
 pub use ipc::{default_runtime_dir, discover_instance_dir, IpcRequest, IpcServerHandle};

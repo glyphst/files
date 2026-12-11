@@ -209,7 +209,7 @@ pub fn maybe_exec_custom_binary(args: &[String]) -> Result<()> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("ctl" | "init-config" | "-h" | "--help" | "-V" | "--version")
+        Some("ctl" | "init-config" | "shell-init" | "-h" | "--help" | "-V" | "--version")
     ) {
         return Ok(());
     }
@@ -419,7 +419,7 @@ debug = false
     let custom_bin = opts.install_on_reload.then(custom_binary_path);
     let (core_imports, install_helper, target_expr, reload_expr) = if custom_bin.is_some() {
         (
-            "default_build_stamp_path, default_cache_target_dir, GlyphstApp, ReloadConfig, SessionSnapshot",
+            "default_build_stamp_path, default_cache_target_dir, GlyphstApp, ReloadConfig",
             r#"fn default_install_bin() -> PathBuf {
     if let Some(override_bin) = std::env::var_os("GLYPHST_CUSTOM_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(override_bin);
@@ -440,7 +440,7 @@ debug = false
         )
     } else {
         (
-            "GlyphstApp, ReloadConfig, SessionSnapshot",
+            "GlyphstApp, ReloadConfig",
             "",
             "let built_bin = config_dir.join(\"target\").join(\"debug\").join(\"glyphst-files-custom\");",
             "ReloadConfig::new(config_dir, vec![\"build\".into()], built_bin)",
@@ -461,9 +461,9 @@ use glyphst_plugin_vertico_multiform::VerticoMultiformPlugin;
 use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{{
-    themes, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle, Uri, WindowBorderStyle,
+    themes, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle, WindowBorderStyle,
 }};
-use glyphst_ui_tui::{{run_tui, TuiExit}};
+use glyphst_ui_tui::{{run_tui, LaunchArgs, TuiExit}};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -525,41 +525,24 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() -> Result<()> {{
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut resume_snapshot: Option<SessionSnapshot> = None;
-    let mut start_arg: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {{
-        if args[i] == "--resume" {{
-            if let Some(path) = args.get(i + 1) {{
-                let raw = std::fs::read_to_string(path)?;
-                resume_snapshot = Some(serde_json::from_str(&raw)?);
-                let _ = std::fs::remove_file(path);
-                i += 2;
-                continue;
-            }}
-        }} else if !args[i].starts_with("--") && start_arg.is_none() {{
-            start_arg = Some(args[i].clone());
-        }}
-        i += 1;
-    }}
+    let launch = LaunchArgs::parse(&args)?;
+    let resume_snapshot = launch.load_resume_snapshot()?;
+    let start_uri = launch.resolve_start_uri()?;
 
-    let start_uri = match start_arg {{
-        Some(arg) if arg.contains("://") => Uri::parse(&arg).map_err(anyhow::Error::msg)?,
-        Some(arg) => Uri::file(std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(arg))),
-        None => Uri::file(std::env::current_dir()?),
-    }};
-
-    match run_tui(build_app(), start_uri, resume_snapshot).await? {{
+    match run_tui(build_app().cwd_file(launch.cwd_file.clone()), start_uri, resume_snapshot).await? {{
         TuiExit::Quit => Ok(()),
         TuiExit::Reload(exec_req) => {{
             #[cfg(unix)]
             {{
                 use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&exec_req.binary_path)
-                    .arg("--resume")
+                let mut cmd = std::process::Command::new(&exec_req.binary_path);
+                cmd.arg("--resume")
                     .arg(&exec_req.snapshot_path)
-                    .env("GLYPHST_CUSTOM", "1")
-                    .exec();
+                    .env("GLYPHST_CUSTOM", "1");
+                if let Some(ref cwd_file) = launch.cwd_file {{
+                    cmd.arg("--cwd-file").arg(cwd_file);
+                }}
+                let err = cmd.exec();
                 Err(anyhow::anyhow!("execve reload failed: {{err}}"))
             }}
             #[cfg(not(unix))]

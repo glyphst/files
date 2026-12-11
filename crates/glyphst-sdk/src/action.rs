@@ -143,6 +143,7 @@ pub mod universal {
     pub const APP_RELOAD: &str = "app.reload";
     pub const APP_QUIT: &str = "app.quit";
     pub const APP_FORCE_QUIT: &str = "app.force_quit";
+    pub const APP_QUIT_NO_CWD: &str = "app.quit_no_cwd";
 }
 
 /// Declarative Magit-style Transient Dock specification (flags + grouped suffix actions).

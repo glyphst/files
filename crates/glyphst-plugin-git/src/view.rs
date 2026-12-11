@@ -2140,7 +2140,10 @@ impl PluginView for GitView {
         let body = UiNode::Split {
             axis: Axis::Horizontal,
             ratios: vec![40, 60],
-            children: vec![left_node, right_node],
+            children: vec![
+                left_node.with_scroll_id("workbench"),
+                right_node.with_scroll_id("inspector"),
+            ],
         };
 
         glyphst_sdk::col()
@@ -3066,6 +3069,54 @@ impl PluginView for GitView {
             }
             _ => ActionResult::Ignored,
         }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        let dir: isize = match event.direction {
+            ScrollDirection::Up => -1,
+            ScrollDirection::Down => 1,
+            ScrollDirection::Left | ScrollDirection::Right => return ActionResult::Ignored,
+        };
+        let ticks = event.ticks.max(1) as isize;
+        let target_inspector = match event.region() {
+            Some("workbench") => false,
+            Some("inspector") => true,
+            _ => self.focus_pane == FocusPane::Inspector,
+        };
+
+        if target_inspector {
+            if !self.inspector_rows.is_empty() {
+                let delta = dir * ticks * 3;
+                self.inspector_selected = (self.inspector_selected as isize + delta)
+                    .clamp(0, (self.inspector_rows.len() - 1) as isize)
+                    as usize;
+            }
+            return ActionResult::Handled;
+        }
+
+        let rows = self.build_workbench_rows();
+        if !rows.is_empty() {
+            let delta = dir * ticks;
+            let mut next = (self.list_selected as isize + delta)
+                .clamp(0, (rows.len() - 1) as isize) as usize;
+            while !rows[next].is_selectable() {
+                let cand = next as isize + dir;
+                if cand < 0 || cand >= rows.len() as isize {
+                    break;
+                }
+                next = cand as usize;
+            }
+            if rows[next].is_selectable() && next != self.list_selected {
+                self.list_selected = next;
+                self.trigger_inspector_load(false, ctx);
+            }
+        }
+        ActionResult::Handled
     }
 
     fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {

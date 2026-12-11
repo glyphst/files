@@ -1,8 +1,9 @@
 mod config_init;
 mod ctl;
+mod shell_init;
 
 use anyhow::Result;
-use glyphst_core::{GlyphstApp, ReloadConfig, SessionSnapshot};
+use glyphst_core::{GlyphstApp, ReloadConfig};
 use glyphst_plugin_consult::ConsultPlugin;
 use glyphst_plugin_diskusage::DiskUsagePlugin;
 use glyphst_plugin_editor::EditorPlugin;
@@ -15,9 +16,9 @@ use glyphst_plugin_which_key::WhichKeyPlugin;
 use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{
     glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle,
-    Uri, WindowBorderStyle,
+    WindowBorderStyle,
 };
-use glyphst_ui_tui::{run_tui, TuiExit};
+use glyphst_ui_tui::{run_tui, LaunchArgs, TuiExit};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -126,8 +127,10 @@ fn print_help() {
          USAGE:\n  \
            glyphst-files [OPTIONS] [PATH|URI]\n  \
            glyphst-files init-config [--dir <path>] [--local-workspace <path> | --git <url>] [--no-install] [--force]\n  \
+           glyphst-files shell-init <bash|zsh|fish|nushell|elvish|powershell> [--cmd <name>]\n  \
            glyphst-files ctl <ping|query|list|dispatch|open|events|reload>\n\n\
          OPTIONS:\n  \
+           --cwd-file <path>     Write active local directory to <path> on clean exit (shell cd-on-quit)\n  \
            --stock               Bypass user-compiled custom binary and run stock defaults\n  \
            --rebuild             Force recompilation of custom config before launching\n  \
            --no-rebuild          Skip auto-rebuild check and launch existing custom binary\n  \
@@ -156,53 +159,30 @@ async fn main() -> Result<()> {
         return config_init::run_init_config(&args[1..]);
     }
 
+    if args.first().map(String::as_str) == Some("shell-init") {
+        return shell_init::run_shell_init(&args[1..]);
+    }
+
     // XMonad Launcher Auto-Dispatch: transparently exec into user's compiled binary if present.
     config_init::maybe_exec_custom_binary(&args)?;
 
-    let mut resume_snapshot: Option<SessionSnapshot> = None;
-    let mut start_arg: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--resume" {
-            if let Some(path) = args.get(i + 1) {
-                let raw = std::fs::read_to_string(path)?;
-                resume_snapshot = Some(serde_json::from_str(&raw)?);
-                let _ = std::fs::remove_file(path);
-                i += 2;
-                continue;
-            }
-        } else if matches!(args[i].as_str(), "--stock" | "--rebuild" | "--no-rebuild") {
-            i += 1;
-            continue;
-        } else if start_arg.is_none() {
-            start_arg = Some(args[i].clone());
-        }
-        i += 1;
-    }
+    let launch = LaunchArgs::parse(&args)?;
+    let resume_snapshot = launch.load_resume_snapshot()?;
+    let start_uri = launch.resolve_start_uri()?;
 
-    let start_uri = match start_arg {
-        Some(arg) if arg.contains("://") => Uri::parse(&arg).map_err(anyhow::Error::msg)?,
-        Some(arg) => {
-            let abs = std::fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(arg));
-            Uri::file(abs)
-        }
-        None => {
-            let cwd = std::env::current_dir()?;
-            Uri::file(cwd)
-        }
-    };
-
-    let app = build_app();
+    let app = build_app().cwd_file(launch.cwd_file.clone());
     match run_tui(app, start_uri, resume_snapshot).await? {
         TuiExit::Quit => Ok(()),
         TuiExit::Reload(exec_req) => {
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&exec_req.binary_path)
-                    .arg("--resume")
-                    .arg(&exec_req.snapshot_path)
-                    .exec();
+                let mut cmd = std::process::Command::new(&exec_req.binary_path);
+                cmd.arg("--resume").arg(&exec_req.snapshot_path);
+                if let Some(ref cwd_file) = launch.cwd_file {
+                    cmd.arg("--cwd-file").arg(cwd_file);
+                }
+                let err = cmd.exec();
                 Err(anyhow::anyhow!(
                     "execve reload into {} failed: {err}",
                     exec_req.binary_path.display()
@@ -220,7 +200,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use glyphst_core::MinibufferRenderData;
-    use glyphst_sdk::KeyStroke;
+    use glyphst_sdk::{KeyStroke, Uri};
     use glyphst_ui_tui::render_workspace;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -2680,6 +2660,273 @@ mod tests {
         );
 
         app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_universal_mouse_scroll_across_views_unfocused_splits_overlays_and_tabs() {
+        use glyphst_core::ScrollTarget;
+        use glyphst_sdk::{KeyModifiers, ScrollDirection, ScrollEvent};
+        use glyphst_ui_tui::RenderFrameMeta;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "glyphst_scroll_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sub_a = tmp.join("alpha_dir");
+        let sub_b = tmp.join("beta_dir");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let long_text: String = (1..=80)
+            .map(|i| format!("line_{i:03}_abcdefghijklmnopqrstuvwxyz_0123456789_extra_tail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_file = tmp.join("01_long.txt");
+        std::fs::write(&long_file, &long_text).unwrap();
+        std::fs::write(tmp.join("02_second.txt"), "second\n").unwrap();
+        std::fs::write(tmp.join("03_third.txt"), "third\n").unwrap();
+
+        let mut app = build_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 24).await;
+
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let render_and_hit = |app: &GlyphstApp, terminal: &mut Terminal<TestBackend>| -> RenderFrameMeta {
+            let snap = app.render_snapshot(120, 24);
+            let mut meta = RenderFrameMeta::default();
+            terminal.draw(|f| { meta = render_workspace(f, &snap); }).unwrap();
+            meta
+        };
+
+        // 1. FilesView: hover Column 2 ("current") and scroll down -> advances selection to `01_long.txt`
+        let meta = render_and_hit(&app, &mut terminal);
+        let current_target = meta.hit_map.resolve(40, 5).expect("current column hit");
+        assert!(matches!(
+            current_target,
+            ScrollTarget::Window { ref region_id, .. } if region_id.as_deref() == Some("current")
+        ));
+        // Move past alpha_dir & beta_dir onto 01_long.txt
+        let tasks = app.handle_scroll(
+            current_target.clone(),
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE).with_ticks(2),
+        );
+        app.spawn_tasks(tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+
+        // 2. FilesView: hover Column 3 ("preview") and scroll down -> scrolls file preview without moving cursor!
+        let meta = render_and_hit(&app, &mut terminal);
+        let preview_target = meta.hit_map.resolve(100, 5).expect("preview column hit");
+        assert!(matches!(
+            preview_target,
+            ScrollTarget::Window { ref region_id, .. } if region_id.as_deref() == Some("preview")
+        ));
+        let tasks = app.handle_scroll(
+            preview_target,
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE).with_ticks(4),
+        );
+        app.spawn_tasks(tasks, &tx);
+        let snap_after_preview = app.render_snapshot(120, 24);
+        let active_wid = snap_after_preview.active_window;
+        if let glyphst_sdk::UiNode::Split { children, .. } = &snap_after_preview.windows[&active_wid].ui {
+            match children[2].unwrap_scroll_region() {
+                glyphst_sdk::UiNode::RichText { scroll_offset, .. } => {
+                    assert_eq!(*scroll_offset, 12, "4 ticks * 3 lines must scroll Files preview to line 12");
+                }
+                other => panic!("expected RichText preview, got {other:?}"),
+            }
+        }
+
+        // 3. Open `01_long.txt` in a split Pager (`o`), focus back left (`Alt-h`), then mouse-scroll
+        //    the UNFOCUSED right Pager window without stealing keyboard focus!
+        let t = app.handle_key(KeyStroke::char('o'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+        let t = app.handle_key(KeyStroke::parse("alt-h").unwrap());
+        app.spawn_tasks(t, &tx);
+        let snap_split = app.render_snapshot(120, 24);
+        let focused_left_wid = snap_split.active_window;
+        assert_eq!(
+            snap_split.windows[&focused_left_wid].uri,
+            Uri::file(&tmp).to_string()
+        );
+
+        let meta_split = render_and_hit(&app, &mut terminal);
+        let unfocused_right = meta_split.hit_map.resolve(100, 5).expect("right split window hit");
+        let right_wid = match unfocused_right {
+            ScrollTarget::Window { window_id, .. } => window_id,
+            other => panic!("expected Window hit, got {other:?}"),
+        };
+        assert_ne!(right_wid, focused_left_wid);
+        let t = app.handle_scroll(
+            unfocused_right,
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE).with_ticks(3),
+        );
+        app.spawn_tasks(t, &tx);
+        let snap_after_unfocused = app.render_snapshot(120, 24);
+        assert_eq!(
+            snap_after_unfocused.active_window, focused_left_wid,
+            "scrolling an unfocused split window must not steal keyboard focus"
+        );
+        let right_status = snap_after_unfocused.windows[&right_wid]
+            .status_right
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            right_status.contains("Ln 10/"),
+            "3 ticks * 3 lines should move unfocused Pager viewport/cursor from Ln 1 to Ln 10; got {right_status}"
+        );
+
+        // 4. Focus right Pager -> switch to Editor (`e`) -> test vertical & horizontal scroll!
+        app.handle_key(KeyStroke::parse("alt-l").unwrap());
+        let t = app.handle_key(KeyStroke::char('e'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+        let meta_ed = render_and_hit(&app, &mut terminal);
+        let ed_target = meta_ed.hit_map.resolve(100, 5).expect("editor hit");
+        app.handle_scroll(
+            ed_target.clone(),
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE).with_ticks(2),
+        );
+        // Disable soft-wrap (`Alt-r`) and Shift+Scroll Down to scroll horizontally!
+        app.handle_key(KeyStroke::parse("alt-r").unwrap());
+        app.handle_scroll(
+            ed_target,
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::SHIFT).with_ticks(2),
+        );
+        let snap_ed = app.render_snapshot(120, 24);
+        if let glyphst_sdk::UiNode::TextEditor(ref ed) = snap_ed.windows[&snap_ed.active_window].ui {
+            assert!(ed.scroll_row >= 6, "Editor vertical scroll expected >= 6, got {}", ed.scroll_row);
+            assert_eq!(ed.scroll_col, 8, "Shift+Scroll Down in unwrapped Editor should scroll right by 8 cols");
+        } else {
+            panic!("expected TextEditor node");
+        }
+
+        // 5. Open a second tab (`Alt-t`) and scroll over TopBar -> switches active tab!
+        let t = app.handle_key(KeyStroke::parse("alt-t").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+        let snap_t2 = app.render_snapshot(120, 24);
+        assert_eq!(snap_t2.tabs.len(), 2);
+        assert!(snap_t2.tabs[1].active);
+        let meta_tabs = render_and_hit(&app, &mut terminal);
+        let top_hit = meta_tabs.hit_map.resolve(20, 0).expect("top bar hit");
+        assert_eq!(top_hit, ScrollTarget::TopBar);
+        app.handle_scroll(top_hit, ScrollEvent::new(ScrollDirection::Up, KeyModifiers::NONE));
+        let snap_t1 = app.render_snapshot(120, 24);
+        assert!(snap_t1.tabs[0].active, "scrolling Up on TopBar must switch back to Tab 1");
+
+        // 6. Open Vertico Command Palette (`Alt-x`) and scroll down -> advances selection!
+        app.handle_key(KeyStroke::parse("alt-x").unwrap());
+        let meta_pal = render_and_hit(&app, &mut terminal);
+        let pal_hit = meta_pal.hit_map.resolve(20, 20).expect("vertico hit");
+        assert_eq!(pal_hit, ScrollTarget::Vertico);
+        app.handle_scroll(
+            pal_hit,
+            ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE).with_ticks(3),
+        );
+        let snap_pal = app.render_snapshot(120, 24);
+        match snap_pal.minibuffer {
+            MinibufferRenderData::Vertico { selected, .. } => assert_eq!(selected, 3),
+            other => panic!("expected Vertico minibuffer, got {other:?}"),
+        }
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // 7. Open Home Bento Grid (`Alt-0`) in the active right split -> scroll cycles selected card!
+        app.handle_key(KeyStroke::parse("alt-0").unwrap());
+        let meta_home = render_and_hit(&app, &mut terminal);
+        let home_hit = meta_home.hit_map.resolve(90, 5).expect("home hit");
+        app.handle_scroll(home_hit, ScrollEvent::new(ScrollDirection::Down, KeyModifiers::NONE));
+        let snap_home = app.render_snapshot(120, 24);
+        let home_status = snap_home.windows[&snap_home.active_window]
+            .status_right
+            .clone()
+            .unwrap_or_default();
+        assert!(home_status.contains("card 2/"), "scrolling HomeHub should move to card 2, got {home_status}");
+
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_shell_integration_cwd_file_resolution_quit_no_cwd_and_reload_persistence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glyphst_cwd_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let nested = tmp.join("a_nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let nested_file = nested.join("hello.txt");
+        std::fs::write(&nested_file, "hello cwd\n").unwrap();
+        let cwd_out = tmp.join("cwd-out.txt");
+
+        let mut app = build_app().cwd_file(Some(cwd_out.clone()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+
+        // 1. Navigate into `a_nested` (`l`) -> active_local_dir updates to `nested`!
+        let t = app.handle_key(KeyStroke::char('l'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+        assert_eq!(app.active_local_dir(), Some(nested.clone()));
+
+        // 2. Open `hello.txt` in Pager (`Enter`) -> active_local_dir resolves to its parent dir (`nested`)!
+        let t = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+        assert_eq!(app.active_local_dir(), Some(nested.clone()));
+
+        // 3. Switch to virtual `state:///` -> active_local_dir falls back to MRU local FilesView (`nested`)!
+        let t = app.handle_key(KeyStroke::char(' '));
+        app.spawn_tasks(t, &tx);
+        let t = app.handle_key(KeyStroke::char('S'));
+        app.spawn_tasks(t, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 20).await;
+        assert_eq!(app.active_local_dir(), Some(nested.clone()));
+
+        // 4. Snapshot & restore (XMonad `--resume` hot-reload) preserves `cwd_file`!
+        let snap = app.snapshot().expect("snapshot");
+        assert_eq!(snap.cwd_file, Some(cwd_out.clone()));
+        let mut resumed = build_app();
+        let rt = resumed.restore_snapshot(snap);
+        resumed.spawn_tasks(rt, &tx);
+        drain_tasks(&mut resumed, &tx, &mut rx, 20).await;
+        assert_eq!(resumed.cwd_file_path(), Some(cwd_out.as_path()));
+        assert_eq!(resumed.active_local_dir(), Some(nested.clone()));
+
+        // 5. Normal quit (`Space q`) allows writing cwd file (raw bytes, no trailing newline)
+        resumed.handle_key(KeyStroke::char(' '));
+        resumed.handle_key(KeyStroke::char('q'));
+        assert!(resumed.should_quit);
+        assert!(resumed.should_write_cwd());
+        glyphst_ui_tui::write_cwd_file(&cwd_out, &resumed.active_local_dir().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&cwd_out).unwrap(),
+            nested.to_string_lossy()
+        );
+
+        // 6. `Space Ctrl-q` (`app.quit_no_cwd`) quits WITHOUT writing cwd file!
+        app.handle_key(KeyStroke::char(' '));
+        app.handle_key(KeyStroke::parse("ctrl-q").unwrap());
+        assert!(app.should_quit);
+        assert!(!app.should_write_cwd());
+
+        // 7. Verify `init-config` scaffold includes `LaunchArgs` + `--cwd-file` support!
+        let cfg_dir = tmp.join("user_cfg");
+        let scaffold = config_init::scaffold_user_config(&cfg_dir, None, true).unwrap();
+        let gen_main = std::fs::read_to_string(&scaffold.main_rs).unwrap();
+        assert!(gen_main.contains("LaunchArgs::parse"));
+        assert!(gen_main.contains("--cwd-file"));
+
+        app.shutdown();
+        resumed.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

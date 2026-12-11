@@ -586,7 +586,10 @@ impl PluginView for GitBlameView {
             .child(UiNode::Split {
                 axis: Axis::Horizontal,
                 ratios: vec![58, 42],
-                children: vec![left_node, right_node],
+                children: vec![
+                    left_node.with_scroll_id("blame"),
+                    right_node.with_scroll_id("inspector"),
+                ],
             })
             .build()
     }
@@ -778,6 +781,42 @@ impl PluginView for GitBlameView {
             }
             _ => ActionResult::Ignored,
         }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        let dir: isize = match event.direction {
+            ScrollDirection::Up => -1,
+            ScrollDirection::Down => 1,
+            ScrollDirection::Left | ScrollDirection::Right => return ActionResult::Ignored,
+        };
+        let ticks = event.ticks.max(1) as isize;
+        let target_inspector = match event.region() {
+            Some("blame") => false,
+            Some("inspector") => true,
+            _ => self.focus_pane == FocusPane::CommitInspector,
+        };
+
+        if target_inspector {
+            if !self.inspector_rows.is_empty() {
+                let delta = dir * ticks * 3;
+                self.inspector_selected = (self.inspector_selected as isize + delta)
+                    .clamp(0, (self.inspector_rows.len() - 1) as isize)
+                    as usize;
+            }
+        } else if !self.lines.is_empty() {
+            let next = (self.selected_idx as isize + dir * ticks)
+                .clamp(0, (self.lines.len() - 1) as isize) as usize;
+            if next != self.selected_idx {
+                self.selected_idx = next;
+                self.trigger_inspector_load(false, ctx);
+            }
+        }
+        ActionResult::Handled
     }
 
     fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {

@@ -8,7 +8,7 @@ use glyphst_edit::TextEditorState;
 use glyphst_sdk::action::universal;
 use glyphst_sdk::{
     ActionInvocation, ActionResult, AppEvent, BufferId, CursorShape, EditTarget, EditorRenderData,
-    FocusId, KeyContext, KeyStroke, OpenTarget, PluginView, RawKeyOutcome, RenderCtx,
+    FocusId, KeyContext, KeyStroke, OpenTarget, PluginView, RawKeyOutcome, RenderCtx, ScrollEvent,
     TerminalRenderData, ThemeToken, UiNode, Uri, ViewCtx, ViewMessage,
 };
 use std::path::PathBuf;
@@ -490,6 +490,23 @@ impl PluginView for TerminalView {
         self.pending_escape_double = false;
         self.send_vt(VtCommand::KeyInput(key));
         RawKeyOutcome::Consumed
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, _ctx: &mut ViewCtx) -> ActionResult {
+        let cols = self.last_size_cols.load(Ordering::Relaxed).max(8);
+        let rows = self.last_size_rows.load(Ordering::Relaxed).max(3);
+        let (col, row) = event.local_pos.unwrap_or((0, 0));
+        let allow_pty_forward =
+            self.running && self.mode == TerminalMode::Input && self.prompt.is_none();
+        self.send_vt(VtCommand::MouseScroll {
+            direction: event.direction,
+            ticks: event.ticks.max(1),
+            mods: event.mods,
+            col: col.min(cols.saturating_sub(1)),
+            row: row.min(rows.saturating_sub(1)),
+            allow_pty_forward,
+        });
+        ActionResult::Handled
     }
 
     fn handle_action(&mut self, action: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {

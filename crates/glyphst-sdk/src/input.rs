@@ -243,6 +243,59 @@ impl fmt::Display for KeyStroke {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyChord(pub Vec<KeyStroke>);
 
+/// Frontend-agnostic pointer scroll direction (decoupled from Crossterm and GPUI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Frontend-agnostic pointer scroll gesture delivered to a view or tagged `UiNode::ScrollRegion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollEvent {
+    pub direction: ScrollDirection,
+    /// Number of wheel ticks / logical scroll steps (minimum 1; views scale to lines/items).
+    pub ticks: u16,
+    pub mods: KeyModifiers,
+    /// Optional semantic `UiNode::ScrollRegion` identifier under the pointer (e.g., `"preview"`, `"inspector"`).
+    pub region_id: Option<String>,
+    /// Optional 0-based `(col, row)` pointer position relative to the target window's content area.
+    pub local_pos: Option<(u16, u16)>,
+}
+
+impl ScrollEvent {
+    pub fn new(direction: ScrollDirection, mods: KeyModifiers) -> Self {
+        Self {
+            direction,
+            ticks: 1,
+            mods,
+            region_id: None,
+            local_pos: None,
+        }
+    }
+
+    pub fn with_ticks(mut self, ticks: u16) -> Self {
+        self.ticks = ticks.max(1);
+        self
+    }
+
+    pub fn with_region(mut self, region_id: Option<String>) -> Self {
+        self.region_id = region_id;
+        self
+    }
+
+    pub fn with_local_pos(mut self, local_pos: Option<(u16, u16)>) -> Self {
+        self.local_pos = local_pos;
+        self
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        self.region_id.as_deref()
+    }
+}
+
 impl KeyChord {
     pub fn parse(spec: &str) -> Result<Self, String> {
         let strokes: Result<Vec<_>, _> = spec

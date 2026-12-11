@@ -1302,4 +1302,187 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ghostty_mouse_scroll_three_tiers_sgr_alt_screen_and_scrollback() {
+        use ghostty_vt::key::Encoder as KeyEncoder;
+        use ghostty_vt::mouse::Encoder as MouseEncoder;
+        use ghostty_vt::terminal::{Mode as VtMode, ScrollViewport};
+        use ghostty_vt::{Terminal, TerminalOptions};
+        use glyphst_sdk::{KeyModifiers, ScrollDirection};
+        use vt_actor::{resolve_terminal_mouse_scroll, TerminalScrollAction};
+
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 10,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        let _ = term.set_mode_default(VtMode::ALT_SCROLL, true);
+        let _ = term.set_mode(VtMode::ALT_SCROLL, true);
+        let _ = term.resize(40, 10, 8, 16);
+
+        let mut key_enc = KeyEncoder::new().unwrap();
+        let mut mouse_enc = MouseEncoder::new().unwrap();
+
+        // Fill primary screen with 40 lines so scrollback history exists.
+        for i in 0..40 {
+            term.vt_write(format!("line-{i:02}\r\n").as_bytes());
+        }
+        assert!(term.scrollback_rows().unwrap() > 0);
+
+        // Tier 3: Primary screen without mouse tracking scrolls viewport directly (-3 / +3 lines per tick).
+        let up = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Up,
+            1,
+            KeyModifiers::NONE,
+            5,
+            3,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(up, TerminalScrollAction::ScrollViewport(-3));
+        term.scroll_viewport(ScrollViewport::Delta(-3));
+        let sb_after_up = term.scrollbar().unwrap();
+        let off_after_up = sb_after_up
+            .total
+            .saturating_sub(sb_after_up.offset + sb_after_up.len);
+        assert_eq!(off_after_up, 3);
+
+        let down = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Down,
+            1,
+            KeyModifiers::NONE,
+            5,
+            3,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(down, TerminalScrollAction::ScrollViewport(3));
+        term.scroll_viewport(ScrollViewport::Delta(3));
+        let sb_after_down = term.scrollbar().unwrap();
+        assert_eq!(
+            sb_after_down
+                .total
+                .saturating_sub(sb_after_down.offset + sb_after_down.len),
+            0
+        );
+
+        // Tier 1: Enable SGR mouse tracking (?1000h + ?1006h) -> forwards SGR wheel up/down (64/65).
+        term.vt_write(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.is_mouse_tracking().unwrap());
+        let sgr_up = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Up,
+            1,
+            KeyModifiers::NONE,
+            4,
+            2,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(
+            sgr_up,
+            TerminalScrollAction::WritePty(b"\x1b[<64;5;3M".to_vec())
+        );
+
+        let sgr_down = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Down,
+            1,
+            KeyModifiers::NONE,
+            4,
+            2,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(
+            sgr_down,
+            TerminalScrollAction::WritePty(b"\x1b[<65;5;3M".to_vec())
+        );
+
+        // Shift+Scroll bypasses inner mouse tracking to scroll Ghostty scrollback!
+        let shift_override = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Up,
+            1,
+            KeyModifiers::SHIFT,
+            4,
+            2,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(shift_override, TerminalScrollAction::ScrollViewport(-3));
+
+        // Normal mode (`allow_pty_forward == false`) always scrolls viewport directly.
+        let normal_mode = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Up,
+            2,
+            KeyModifiers::NONE,
+            4,
+            2,
+            40,
+            10,
+            false,
+        );
+        assert_eq!(normal_mode, TerminalScrollAction::ScrollViewport(-6));
+
+        // Tier 2: Disable mouse tracking, enter Alternate Screen (?1049h) with DECCKM (?1h) -> emits 3x `\x1bOA` / `\x1bOB`.
+        term.vt_write(b"\x1b[?1006l\x1b[?1000l\x1b[?1049h\x1b[?1h");
+        assert!(!term.is_mouse_tracking().unwrap());
+        let alt_up = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Up,
+            1,
+            KeyModifiers::NONE,
+            0,
+            0,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(
+            alt_up,
+            TerminalScrollAction::WritePty(b"\x1bOA\x1bOA\x1bOA".to_vec())
+        );
+        let alt_down = resolve_terminal_mouse_scroll(
+            &term,
+            &mut key_enc,
+            Some(&mut mouse_enc),
+            ScrollDirection::Down,
+            1,
+            KeyModifiers::NONE,
+            0,
+            0,
+            40,
+            10,
+            true,
+        );
+        assert_eq!(
+            alt_down,
+            TerminalScrollAction::WritePty(b"\x1bOB\x1bOB\x1bOB".to_vec())
+        );
+    }
 }

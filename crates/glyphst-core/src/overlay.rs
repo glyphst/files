@@ -140,6 +140,18 @@ impl LivePickerState {
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
+    pub fn scroll_selection(&mut self, delta: isize) -> bool {
+        let len = self.cached_view.items.len();
+        if len == 0 {
+            self.selected = 0;
+            return false;
+        }
+        let next = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        let changed = next != self.selected;
+        self.selected = next;
+        changed
+    }
+
     /// Jump to the first candidate of the next (`forward == true`) or previous (`forward == false`)
     /// contiguous group, wrapping around (Emacs `vertico-next-group` / `vertico-previous-group`).
     pub fn move_group(&mut self, forward: bool) {
@@ -282,6 +294,15 @@ impl PickerState {
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
+
+    pub fn scroll_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+    }
 }
 
 pub struct CommandPaletteEntry {
@@ -349,6 +370,15 @@ impl CommandPaletteState {
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
+
+    pub fn scroll_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+    }
 }
 
 pub struct BufferSwitcherState {
@@ -408,6 +438,15 @@ impl BufferSwitcherState {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    pub fn scroll_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
     }
 }
 
@@ -476,6 +515,15 @@ impl KeyInspectorState {
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
+
+    pub fn scroll_selection(&mut self, delta: isize, matcher: &dyn CompletionMatcher) {
+        let len = self.filtered(matcher).len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+    }
 }
 
 pub struct ContextMenuState {
@@ -495,6 +543,15 @@ impl ContextMenuState {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    pub fn scroll_selection(&mut self, delta: isize) {
+        let len = self.spec.items.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
     }
 }
 

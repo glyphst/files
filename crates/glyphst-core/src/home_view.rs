@@ -335,6 +335,7 @@ impl HomeHubView {
             key_context: Vec::new(),
             focus_id: None,
         }
+        .with_scroll_id("places")
     }
 
     fn launch_card(&self, card_idx: usize, ctx: &mut ViewCtx) {
@@ -529,5 +530,40 @@ impl PluginView for HomeHubView {
             }
             _ => ActionResult::Ignored,
         }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        _ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        let delta: isize = match event.direction {
+            glyphst_sdk::ScrollDirection::Up | glyphst_sdk::ScrollDirection::Left => {
+                -(event.ticks.max(1) as isize)
+            }
+            glyphst_sdk::ScrollDirection::Down | glyphst_sdk::ScrollDirection::Right => {
+                event.ticks.max(1) as isize
+            }
+        };
+
+        if event.region() == Some("places") {
+            let len = self.places().len();
+            if len > 0 {
+                self.places_selected =
+                    (self.places_selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                let total = self.total_cards();
+                if total > 0 {
+                    self.selected_card = total - 1;
+                }
+            }
+            return ActionResult::Handled;
+        }
+
+        let total = self.total_cards();
+        if total > 0 {
+            self.selected_card =
+                (self.selected_card as isize + delta).clamp(0, (total - 1) as isize) as usize;
+        }
+        ActionResult::Handled
     }
 }

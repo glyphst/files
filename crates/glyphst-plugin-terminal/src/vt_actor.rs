@@ -1,12 +1,16 @@
 use ghostty_vt::key::{Action as VtKeyAction, Encoder, Event as VtKeyEvent, Key as VtKey, Mods as VtMods};
+use ghostty_vt::mouse::{
+    Action as VtMouseAction, Button as VtMouseButton, Encoder as VtMouseEncoder,
+    EncoderSize as VtMouseEncoderSize, Event as VtMouseEvent, Position as VtMousePosition,
+};
 use ghostty_vt::render::{CellIterator, CursorVisualStyle, RowIterator};
 use ghostty_vt::screen::{CellWide, Screen};
 use ghostty_vt::style::Underline;
 use ghostty_vt::terminal::{Event as VtEvent, Mode as VtMode, ScrollViewport};
 use ghostty_vt::{RenderState, Terminal, TerminalOptions};
 use glyphst_sdk::{
-    ColorSpec, CursorShape, KeyCode, KeyStroke, StreamSender, TerminalRenderData, TerminalSpan,
-    ViewMessage,
+    ColorSpec, CursorShape, KeyCode, KeyModifiers, KeyStroke, ScrollDirection, StreamSender,
+    TerminalRenderData, TerminalSpan, ViewMessage,
 };
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
@@ -22,6 +26,14 @@ pub enum VtCommand {
     RawBytes(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Scroll(ScrollViewport),
+    MouseScroll {
+        direction: ScrollDirection,
+        ticks: u16,
+        mods: KeyModifiers,
+        col: u16,
+        row: u16,
+        allow_pty_forward: bool,
+    },
     CopyViewport,
     ProcessExited(Option<i32>),
     Kill,
@@ -220,6 +232,8 @@ fn run_vt_actor(
             let _ = t.set_mode(VtMode::WRAPAROUND, true);
             let _ = t.set_mode_default(VtMode::REVERSE_WRAP, true);
             let _ = t.set_mode(VtMode::REVERSE_WRAP, true);
+            let _ = t.set_mode_default(VtMode::ALT_SCROLL, true);
+            let _ = t.set_mode(VtMode::ALT_SCROLL, true);
             // Populate ghostty-vt's cached `SizeReportSize` immediately so CSI 14/16/18 t queries
             // return exact pane dimensions even before the first subsequent resize.
             let _ = t.resize(initial_cols, initial_rows, 8, 16);
@@ -255,6 +269,7 @@ fn run_vt_actor(
         Ok(e) => e,
         Err(_) => return,
     };
+    let mut mouse_encoder = VtMouseEncoder::new().ok();
 
     let mut cur_cols = initial_cols;
     let mut cur_rows = initial_rows;
@@ -394,6 +409,38 @@ fn run_vt_actor(
                 VtCommand::Scroll(scroll) => {
                     terminal.scroll_viewport(scroll);
                     dirty = true;
+                }
+                VtCommand::MouseScroll {
+                    direction,
+                    ticks,
+                    mods,
+                    col,
+                    row,
+                    allow_pty_forward,
+                } => {
+                    match resolve_terminal_mouse_scroll(
+                        &terminal,
+                        &mut encoder,
+                        mouse_encoder.as_mut(),
+                        direction,
+                        ticks,
+                        mods,
+                        col,
+                        row,
+                        cur_cols,
+                        cur_rows,
+                        allow_pty_forward,
+                    ) {
+                        TerminalScrollAction::WritePty(bytes) if !bytes.is_empty() => {
+                            let _ = writer.write_all(&bytes);
+                            let _ = writer.flush();
+                        }
+                        TerminalScrollAction::ScrollViewport(delta) => {
+                            terminal.scroll_viewport(ScrollViewport::Delta(delta));
+                            dirty = true;
+                        }
+                        TerminalScrollAction::WritePty(_) | TerminalScrollAction::None => {}
+                    }
                 }
                 VtCommand::CopyViewport => {
                     if let Some(frame) =
@@ -868,6 +915,161 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Outcome of resolving a mouse scroll gesture against a `libghostty-vt` terminal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalScrollAction {
+    /// Forward encoded escape bytes (SGR/X10/UTF-8 mouse wheel or alt-screen arrow keys) to PTY stdin.
+    WritePty(Vec<u8>),
+    /// Scroll the primary Ghostty VT viewport by `delta` lines (negative = up, positive = down).
+    ScrollViewport(isize),
+    /// No-op (e.g., horizontal wheel on primary screen without mouse tracking).
+    None,
+}
+
+/// Encode a single mouse wheel tick using Ghostty's `mouse::Encoder` synced with `terminal`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse_scroll(
+    terminal: &Terminal,
+    mouse_encoder: &mut VtMouseEncoder,
+    direction: ScrollDirection,
+    mods: KeyModifiers,
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+) -> Vec<u8> {
+    const CELL_W: u32 = 8;
+    const CELL_H: u32 = 16;
+
+    mouse_encoder.set_options_from_terminal(terminal);
+    mouse_encoder.set_size(VtMouseEncoderSize {
+        screen_width: u32::from(cols.max(1)).saturating_mul(CELL_W),
+        screen_height: u32::from(rows.max(1)).saturating_mul(CELL_H),
+        cell_width: CELL_W,
+        cell_height: CELL_H,
+        padding_top: 0,
+        padding_bottom: 0,
+        padding_right: 0,
+        padding_left: 0,
+    });
+    mouse_encoder.set_any_button_pressed(false);
+    mouse_encoder.set_track_last_cell(false);
+
+    let Ok(mut ev) = VtMouseEvent::new() else {
+        return Vec::new();
+    };
+    let button = match direction {
+        ScrollDirection::Up => VtMouseButton::Four,
+        ScrollDirection::Down => VtMouseButton::Five,
+        ScrollDirection::Left => VtMouseButton::Six,
+        ScrollDirection::Right => VtMouseButton::Seven,
+    };
+    let mut vt_mods = VtMods::empty();
+    if mods.ctrl {
+        vt_mods |= VtMods::CTRL;
+    }
+    if mods.alt {
+        vt_mods |= VtMods::ALT;
+    }
+    if mods.shift {
+        vt_mods |= VtMods::SHIFT;
+    }
+    if mods.super_key {
+        vt_mods |= VtMods::SUPER;
+    }
+
+    let clamped_col = col.min(cols.saturating_sub(1));
+    let clamped_row = row.min(rows.saturating_sub(1));
+    ev.set_action(VtMouseAction::Press);
+    ev.set_button(Some(button));
+    ev.set_mods(vt_mods);
+    ev.set_position(VtMousePosition {
+        x: (f32::from(clamped_col) * CELL_W as f32) + (CELL_W as f32 * 0.5),
+        y: (f32::from(clamped_row) * CELL_H as f32) + (CELL_H as f32 * 0.5),
+    });
+
+    let mut out = Vec::with_capacity(24);
+    let _ = mouse_encoder.encode_to_vec(&ev, &mut out);
+    out
+}
+
+/// Resolve a mouse wheel gesture using 3-tier Ghostty-native terminal semantics:
+/// 1. Inner TUI mouse tracking (`nvim`, `htop`, `tmux`, `lazygit`) -> SGR/X10/UTF-8 mouse wheel bytes
+///    (unless `Shift` is held or user is already scrolled into history).
+/// 2. Alternate screen without mouse tracking (`less`, `man`, `git log`) with DEC Mode 1007 (`ALT_SCROLL`)
+///    -> DECCKM-aware Up/Down arrow sequences.
+/// 3. Primary screen / scrollback / Normal mode / `Shift+Scroll` override -> Ghostty `ScrollViewport::Delta`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_terminal_mouse_scroll(
+    terminal: &Terminal,
+    key_encoder: &mut Encoder,
+    mouse_encoder: Option<&mut VtMouseEncoder>,
+    direction: ScrollDirection,
+    ticks: u16,
+    mods: KeyModifiers,
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+    allow_pty_forward: bool,
+) -> TerminalScrollAction {
+    let ticks = ticks.max(1);
+    let in_scrollback = terminal
+        .scrollbar()
+        .map(|sb| sb.total > sb.offset.saturating_add(sb.len))
+        .unwrap_or(false);
+    let is_alt_screen = matches!(terminal.active_screen(), Ok(Screen::Alternate));
+    let mouse_tracking = terminal.is_mouse_tracking().unwrap_or(false);
+
+    // Tier 1: Forward wheel to mouse-tracking inner TUI app (Shift bypasses to scrollback on primary screen)
+    if allow_pty_forward
+        && mouse_tracking
+        && !mods.shift
+        && !in_scrollback
+        && let Some(me) = mouse_encoder
+    {
+        let single = encode_mouse_scroll(terminal, me, direction, mods, col, row, cols, rows);
+        if !single.is_empty() {
+            let repeat = usize::from(ticks.min(5));
+            let mut out = Vec::with_capacity(single.len() * repeat);
+            for _ in 0..repeat {
+                out.extend_from_slice(&single);
+            }
+            return TerminalScrollAction::WritePty(out);
+        }
+    }
+
+    // Tier 2: Alternate screen without mouse tracking (`less`, `man`, `git log`) -> arrow keys (DEC 1007)
+    if allow_pty_forward
+        && is_alt_screen
+        && terminal.mode(VtMode::ALT_SCROLL).unwrap_or(true)
+        && matches!(direction, ScrollDirection::Up | ScrollDirection::Down)
+    {
+        let arrow = match direction {
+            ScrollDirection::Up => KeyStroke::new(KeyCode::Up, KeyModifiers::NONE),
+            ScrollDirection::Down => KeyStroke::new(KeyCode::Down, KeyModifiers::NONE),
+            _ => unreachable!(),
+        };
+        let single = encode_keystroke(terminal, key_encoder, arrow);
+        if !single.is_empty() {
+            let lines = usize::from(ticks.saturating_mul(3).min(15));
+            let mut out = Vec::with_capacity(single.len() * lines);
+            for _ in 0..lines {
+                out.extend_from_slice(&single);
+            }
+            return TerminalScrollAction::WritePty(out);
+        }
+    }
+
+    // Tier 3: Direct Ghostty VT scrollback viewport
+    let lines = (ticks.saturating_mul(3) as isize).max(1);
+    match direction {
+        ScrollDirection::Up => TerminalScrollAction::ScrollViewport(-lines),
+        ScrollDirection::Down => TerminalScrollAction::ScrollViewport(lines),
+        ScrollDirection::Left | ScrollDirection::Right => TerminalScrollAction::None,
     }
 }
 

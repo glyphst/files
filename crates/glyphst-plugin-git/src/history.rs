@@ -536,7 +536,10 @@ impl PluginView for GitHistoryView {
             .child(UiNode::Split {
                 axis: Axis::Horizontal,
                 ratios: vec![42, 58],
-                children: vec![left_node, right_node],
+                children: vec![
+                    left_node.with_scroll_id("commits"),
+                    right_node.with_scroll_id("diff"),
+                ],
             })
             .build()
     }
@@ -709,6 +712,45 @@ impl PluginView for GitHistoryView {
             }
             _ => ActionResult::Ignored,
         }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        let dir: isize = match event.direction {
+            ScrollDirection::Up => -1,
+            ScrollDirection::Down => 1,
+            ScrollDirection::Left | ScrollDirection::Right => return ActionResult::Ignored,
+        };
+        let ticks = event.ticks.max(1) as isize;
+        let target_diff = match event.region() {
+            Some("commits") => false,
+            Some("diff") => true,
+            _ => self.focus_pane == FocusPane::Diff,
+        };
+
+        if target_diff {
+            if !self.diff_rows.is_empty() {
+                let delta = dir * ticks * 3;
+                self.diff_selected = (self.diff_selected as isize + delta)
+                    .clamp(0, (self.diff_rows.len() - 1) as isize)
+                    as usize;
+            }
+        } else {
+            let len = self.visible_entries().len();
+            if len > 0 {
+                let next = (self.selected_idx as isize + dir * ticks)
+                    .clamp(0, (len - 1) as isize) as usize;
+                if next != self.selected_idx {
+                    self.selected_idx = next;
+                    self.trigger_diff_load(false, ctx);
+                }
+            }
+        }
+        ActionResult::Handled
     }
 
     fn on_message(&mut self, msg: ViewMessage, ctx: &mut ViewCtx) {

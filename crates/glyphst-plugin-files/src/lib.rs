@@ -646,6 +646,7 @@ pub struct FilesView {
 
     selected_idx: usize,
     scroll_offset: usize,
+    parent_scroll_override: Option<usize>,
     preferred_select_name: Option<String>,
     search_query: String,
     filter_query: String,
@@ -680,6 +681,7 @@ impl FilesView {
             badges: HashMap::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            parent_scroll_override: None,
             preferred_select_name: None,
             search_query: String::new(),
             filter_query: String::new(),
@@ -718,11 +720,33 @@ impl FilesView {
 
     fn request_refresh(&mut self, ctx: &mut ViewCtx) {
         self.terminal_caps = ctx.terminal_caps.clone();
+        self.parent_scroll_override = None;
         ctx.list_dir("current", self.current_dir.clone());
         if let Some(parent) = self.current_dir.parent() {
             ctx.list_dir("parent", parent);
         } else {
             self.parent_entries.clear();
+        }
+    }
+
+    fn preview_max_scroll(&self) -> Option<usize> {
+        let dctx = self.dir_context(100, self.terminal_caps.clone());
+        let settings = self.resolved_settings(&dctx);
+        match &self.preview {
+            PreviewState::Dir(entries) => Some(
+                entries
+                    .iter()
+                    .filter(|e| settings.show_hidden || !e.is_hidden)
+                    .count()
+                    .saturating_sub(1),
+            ),
+            PreviewState::Node(node) => Some(match node.unwrap_scroll_region() {
+                UiNode::RichText { lines, .. } => lines.len().saturating_sub(1),
+                UiNode::VirtualList { items, .. } => items.len().saturating_sub(1),
+                _ => 0,
+            }),
+            PreviewState::Loading(_) => None,
+            PreviewState::Empty | PreviewState::Error(_) => Some(0),
         }
     }
 
@@ -1496,7 +1520,10 @@ impl PluginView for FilesView {
             })
             .collect();
         let parent_sel = parent_rows.iter().position(|r| r.selected).unwrap_or(0);
-        let parent_scroll = compute_scroll(parent_sel, vis_height);
+        let parent_scroll = self
+            .parent_scroll_override
+            .map(|s| s.min(parent_rows.len().saturating_sub(1)))
+            .unwrap_or_else(|| compute_scroll(parent_sel, vis_height));
 
         let parent_col = UiNode::VirtualList {
             items: parent_rows,
@@ -1506,7 +1533,8 @@ impl PluginView for FilesView {
             bg: Some(ThemeToken::BgPanel.into()),
             border: col_border.clone(),
             title: None,
-        };
+        }
+        .with_scroll_id("parent");
 
         // Column 2: Current directory (uses resolved conditional formatter, sorter & live `/` search highlight!)
         let vis = self.visible_entries();
@@ -1538,7 +1566,8 @@ impl PluginView for FilesView {
             bg: Some(ThemeToken::BgPanel.into()),
             border: col_border.clone(),
             title: None,
-        };
+        }
+        .with_scroll_id("current");
 
         // Column 3: Async Preview (with `J`/`K` scroll offset + adjacent image preloading!)
         let preload_uris = self.adjacent_image_uris(&vis);
@@ -1606,7 +1635,7 @@ impl PluginView for FilesView {
         UiNode::Split {
             axis: Axis::Horizontal,
             ratios: vec![18, 41, 41],
-            children: vec![parent_col, current_col, preview_col],
+            children: vec![parent_col, current_col, preview_col.with_scroll_id("preview")],
         }
     }
 
@@ -1996,7 +2025,11 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             ACTION_PREVIEW_DOWN => {
-                self.preview_scroll = self.preview_scroll.saturating_add(5);
+                let next = self.preview_scroll.saturating_add(5);
+                self.preview_scroll = match self.preview_max_scroll() {
+                    Some(max_scroll) => next.min(max_scroll),
+                    None => next,
+                };
                 ActionResult::Handled
             }
             ACTION_PREVIEW_UP => {
@@ -2119,6 +2152,70 @@ impl PluginView for FilesView {
                 ActionResult::Handled
             }
             _ => ActionResult::Ignored,
+        }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &glyphst_sdk::ScrollEvent,
+        ctx: &mut ViewCtx,
+    ) -> ActionResult {
+        use glyphst_sdk::ScrollDirection;
+        let up = match event.direction {
+            ScrollDirection::Up => true,
+            ScrollDirection::Down => false,
+            ScrollDirection::Left | ScrollDirection::Right => return ActionResult::Ignored,
+        };
+        let ticks = usize::from(event.ticks.max(1));
+
+        match event.region() {
+            Some("preview") => {
+                let step = ticks.saturating_mul(3);
+                if up {
+                    self.preview_scroll = self.preview_scroll.saturating_sub(step);
+                } else {
+                    let next = self.preview_scroll.saturating_add(step);
+                    self.preview_scroll = match self.preview_max_scroll() {
+                        Some(max_scroll) => next.min(max_scroll),
+                        None => next,
+                    };
+                }
+                ActionResult::Handled
+            }
+            Some("parent") => {
+                let dctx = self.dir_context(100, self.terminal_caps.clone());
+                let settings = self.resolved_settings(&dctx);
+                let visible_parents: Vec<&VfsEntry> = self
+                    .parent_entries
+                    .iter()
+                    .filter(|e| settings.show_hidden || !e.is_hidden)
+                    .collect();
+                let max_scroll = visible_parents.len().saturating_sub(1);
+                let base = self.parent_scroll_override.unwrap_or_else(|| {
+                    let cur_name = self.current_dir.file_name().unwrap_or("");
+                    let sel = visible_parents
+                        .iter()
+                        .position(|e| e.name == cur_name)
+                        .unwrap_or(0);
+                    compute_scroll(sel, 20)
+                });
+                let next = if up {
+                    base.saturating_sub(ticks)
+                } else {
+                    base.saturating_add(ticks).min(max_scroll)
+                };
+                self.parent_scroll_override = Some(next);
+                ActionResult::Handled
+            }
+            _ => {
+                let delta = if up {
+                    -(ticks as isize)
+                } else {
+                    ticks as isize
+                };
+                self.move_cursor(delta, ctx);
+                ActionResult::Handled
+            }
         }
     }
 
@@ -3235,7 +3332,7 @@ mod tests {
             clipboard: FileClipboardState::default(),
         };
         if let UiNode::Split { children, .. } = view.render(&rctx) {
-            if let UiNode::Image { preload, .. } = &children[2] {
+            if let UiNode::Image { preload, .. } = children[2].unwrap_scroll_region() {
                 assert_eq!(
                     preload,
                     &vec![
@@ -3256,7 +3353,7 @@ mod tests {
 
         // Rendered row contains highlighted span with ModeLeader background!
         if let UiNode::Split { children, .. } = view.render(&rctx)
-            && let UiNode::VirtualList { items, .. } = &children[1]
+            && let UiNode::VirtualList { items, .. } = children[1].unwrap_scroll_region()
         {
             let has_hl = items[1].elements.iter().any(|e| {
                 matches!(

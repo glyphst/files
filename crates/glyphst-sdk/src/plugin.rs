@@ -1,7 +1,7 @@
 use crate::action::{ActionInvocation, ActionMeta, PickerSpec, TransientSpec};
 use crate::completion::CompletionMatcher;
 use crate::icons::TerminalCaps;
-use crate::input::KeyStroke;
+use crate::input::{KeyStroke, ScrollEvent};
 use crate::job::{CancelFlag, JobId, JobRecord};
 use crate::keymap::{KeyContext, KeymapBuilder};
 use crate::menu::{ContextMenuContributor, ContextMenuSpec, MenuContext};
@@ -736,6 +736,12 @@ pub trait PluginView: Send {
     /// before `KeymapEngine` (used by embedded PTY terminals in input passthrough mode).
     fn handle_raw_key(&mut self, _key: KeyStroke, _ctx: &mut ViewCtx) -> RawKeyOutcome {
         RawKeyOutcome::Unhandled
+    }
+
+    /// Handle a frontend-agnostic pointer scroll gesture targeting this view (or a tagged `UiNode::ScrollRegion`).
+    /// Returns `ActionResult::Handled` when consumed.
+    fn handle_scroll(&mut self, _event: &ScrollEvent, _ctx: &mut ViewCtx) -> ActionResult {
+        ActionResult::Ignored
     }
 
     fn on_message(&mut self, _msg: ViewMessage, _ctx: &mut ViewCtx) {}

@@ -25,12 +25,13 @@ use glyphst_sdk::{
     KeyContext, KeyStroke, KeymapBuilder, ModelineStyle, OpenTarget, PickerDecision, PickerKeyCtx,
     PickerLayout, PickerLayoutContext, PickerLayoutResolver, PickerSession, PluginGroup,
     PluginRegistrar, PluginView, PreviewMode, PreviewTarget, RawKeyOutcome, RenderCtx,
-    ShellChromeConfig, StreamSender, StyledSpan, SubstringMatcher, TaskOutcome, TaskRequest,
-    TerminalCaps, Theme, ThemeToken, TopBarStyle, UiNode, Uri, ViewCommand, ViewCtx, ViewFactory,
-    ViewMessage, VirtualBufferSpec, WindowId, PICKER_BUFFER_ID,
+    ScrollDirection, ScrollEvent, ShellChromeConfig, StreamSender, StyledSpan, SubstringMatcher,
+    TaskOutcome, TaskRequest, TerminalCaps, Theme, ThemeToken, TopBarStyle, UiNode, Uri,
+    ViewCommand, ViewCtx, ViewFactory, ViewMessage, VirtualBufferSpec, WindowId, PICKER_BUFFER_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
@@ -55,6 +56,24 @@ pub struct HeaderBarRenderData {
     pub active_jobs: usize,
     pub clipboard_summary: Option<String>,
     pub clock_hm: Option<String>,
+}
+
+/// Frontend-agnostic pointer scroll hit-test target resolved by a UI renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrollTarget {
+    /// Persistent Top Header / Tab Bar (scroll switches tabs when 2+ tabs exist).
+    TopBar,
+    /// Active Vertico minibuffer candidate list (Command Palette, Buffer Switcher, Keys, Picker, Consult).
+    Vertico,
+    /// Active modal popup overlay (Context Menu, Background Job Manager).
+    ModalOverlay,
+    /// Specific tiling window (focused or unfocused) with optional nested `UiNode::ScrollRegion` and
+    /// 0-based `(col, row)` pointer coordinates inside the window's content area.
+    Window {
+        window_id: WindowId,
+        region_id: Option<String>,
+        local_pos: Option<(u16, u16)>,
+    },
 }
 
 /// Frontend-agnostic render tree handed to Ratatui TUI today or GPUI GUI tomorrow.
@@ -144,6 +163,9 @@ pub struct GlyphstApp {
     status_message: Option<(String, bool)>,
     last_main_area: std::cell::Cell<Option<(u16, u16)>>,
     next_focus_id: u64,
+    mouse_enabled: bool,
+    cwd_file: Option<PathBuf>,
+    suppress_cwd_write: bool,
     pub should_quit: bool,
 }
 
@@ -196,6 +218,9 @@ impl GlyphstApp {
             status_message: None,
             last_main_area: std::cell::Cell::new(None),
             next_focus_id: 1,
+            mouse_enabled: true,
+            cwd_file: None,
+            suppress_cwd_write: false,
             should_quit: false,
         };
         app.register_core_actions_and_bindings();
@@ -263,6 +288,49 @@ impl GlyphstApp {
     pub fn reload_config(mut self, config: ReloadConfig) -> Self {
         self.reload_config = Some(config);
         self
+    }
+
+    /// Enable or disable TUI mouse capture for scrolling (default: `true`).
+    pub fn mouse(mut self, enabled: bool) -> Self {
+        self.mouse_enabled = enabled;
+        self
+    }
+
+    pub fn mouse_enabled(&self) -> bool {
+        self.mouse_enabled
+    }
+
+    /// Configure Yazi-compatible `--cwd-file` path written on clean exit for shell integration.
+    pub fn cwd_file(mut self, path: Option<PathBuf>) -> Self {
+        self.cwd_file = path;
+        self
+    }
+
+    pub fn set_cwd_file(&mut self, path: Option<PathBuf>) {
+        self.cwd_file = path;
+    }
+
+    pub fn cwd_file_path(&self) -> Option<&Path> {
+        self.cwd_file.as_deref()
+    }
+
+    pub fn should_write_cwd(&self) -> bool {
+        !self.suppress_cwd_write
+    }
+
+    /// Resolve the best local directory representing the user's current position across views
+    /// (`FilesView`, `TerminalView` OSC 7, `EditorView`/`PagerView` parent, `DiskUsageView`, `GitView`,
+    /// or MRU local `FilesView` fallback for virtual views like `home:///` or `state:///`).
+    pub fn active_local_dir(&self) -> Option<PathBuf> {
+        let ws = self.workspace.as_ref()?;
+        if let Some(view) = ws.active_view()
+            && let Some(dir) = local_dir_from_uri(&view.uri())
+        {
+            return Some(dir);
+        }
+        ws.find_mru_local_files_buffer()
+            .and_then(|bid| ws.buffers.get(&bid))
+            .and_then(|v| local_dir_from_uri(&v.uri()))
     }
 
     pub fn set_terminal_caps(&mut self, caps: TerminalCaps) {
@@ -419,9 +487,11 @@ impl GlyphstApp {
     }
 
     pub fn snapshot(&self) -> Option<SessionSnapshot> {
-        self.workspace
-            .as_ref()
-            .map(|w| w.snapshot(&self.edit_scheme_id, &self.active_theme().name))
+        self.workspace.as_ref().map(|w| {
+            let mut snap = w.snapshot(&self.edit_scheme_id, &self.active_theme().name);
+            snap.cwd_file = self.cwd_file.clone();
+            snap
+        })
     }
 
     pub fn take_reload_build_request(&mut self) -> Option<ReloadConfig> {
@@ -505,6 +575,9 @@ impl GlyphstApp {
     /// edit scheme, theme, cursor lines, and unsaved dirty buffer contents!).
     pub fn restore_snapshot(&mut self, snap: SessionSnapshot) -> Vec<TaskRequest> {
         self.finalize_vfs();
+        if self.cwd_file.is_none() && snap.cwd_file.is_some() {
+            self.cwd_file = snap.cwd_file.clone();
+        }
         if let Some(idx) = self.themes.iter().position(|t| t.name == snap.theme_name) {
             self.active_theme_idx = idx;
         }
@@ -924,6 +997,152 @@ impl GlyphstApp {
 
         // 5. Context-Scored Keymap Lookup -> Focus-Tree Action Bubbling
         self.run_keymap_step(key, &focus_ctx, now)
+    }
+
+    pub fn handle_scroll(&mut self, target: ScrollTarget, event: ScrollEvent) -> Vec<TaskRequest> {
+        self.handle_scroll_at(target, event, Instant::now())
+    }
+
+    /// Route a frontend-agnostic pointer scroll gesture to the appropriate overlay, top tab bar,
+    /// or tiling window (focused OR unfocused) without stealing keyboard focus.
+    pub fn handle_scroll_at(
+        &mut self,
+        target: ScrollTarget,
+        event: ScrollEvent,
+        now: Instant,
+    ) -> Vec<TaskRequest> {
+        let delta: isize = match event.direction {
+            ScrollDirection::Up | ScrollDirection::Left => -(event.ticks.max(1) as isize),
+            ScrollDirection::Down | ScrollDirection::Right => event.ticks.max(1) as isize,
+        };
+
+        // 1. Active overlays
+        if self.overlay.is_some() {
+            // Modal popups always capture scroll so scrolling never bleeds into panes underneath.
+            if matches!(
+                self.overlay,
+                Some(ActiveOverlay::ContextMenu(_) | ActiveOverlay::JobManager(_))
+            ) {
+                match self.overlay.as_mut() {
+                    Some(ActiveOverlay::ContextMenu(cm)) => {
+                        cm.scroll_selection(delta);
+                    }
+                    Some(ActiveOverlay::JobManager(jm)) => {
+                        let count = self.jobs.list().len();
+                        if count > 0 {
+                            jm.selected =
+                                (jm.selected as isize + delta).clamp(0, (count - 1) as isize)
+                                    as usize;
+                        }
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+
+            // LivePicker supports dual-target scrolling: scrolling over Vertico moves candidates
+            // (updating live preview), while scrolling over a workspace window scrolls the preview pane!
+            if matches!(self.overlay, Some(ActiveOverlay::LivePicker(_))) {
+                if matches!(target, ScrollTarget::Window { .. }) {
+                    return self.route_scroll_to_window(target, event);
+                }
+                let changed = if let Some(ActiveOverlay::LivePicker(lp)) = self.overlay.as_mut() {
+                    lp.scroll_selection(delta)
+                } else {
+                    false
+                };
+                if changed {
+                    return self.schedule_or_apply_live_preview(now, false);
+                }
+                return Vec::new();
+            }
+
+            // Standard Vertico pickers capture scroll anywhere over Vertico or the workspace.
+            if !matches!(self.overlay, Some(ActiveOverlay::Transient(_))) {
+                let matcher = self.completion_matcher.clone();
+                match self.overlay.as_mut() {
+                    Some(ActiveOverlay::CommandPalette(cp)) => {
+                        cp.scroll_selection(delta, matcher.as_ref());
+                    }
+                    Some(ActiveOverlay::BufferSwitcher(bs)) => {
+                        bs.scroll_selection(delta, matcher.as_ref());
+                    }
+                    Some(ActiveOverlay::KeyInspector(ki)) => {
+                        ki.scroll_selection(delta, matcher.as_ref());
+                    }
+                    Some(ActiveOverlay::Picker(pk)) => {
+                        pk.scroll_selection(delta, matcher.as_ref());
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+        }
+
+        // 2. Top Header / Tab Bar scroll -> switch workspace tabs when 2+ tabs exist
+        if matches!(target, ScrollTarget::TopBar) {
+            let has_multi_tabs = self.workspace.as_ref().is_some_and(|ws| ws.tabs.len() > 1);
+            if has_multi_tabs {
+                let action_id = if delta < 0 {
+                    universal::TAB_PREV
+                } else {
+                    universal::TAB_NEXT
+                };
+                return self.handle_shell_action(ActionInvocation::new(action_id), now);
+            }
+            return Vec::new();
+        }
+
+        // 3. Tiling Window (focused OR unfocused) -> PluginView::handle_scroll
+        self.route_scroll_to_window(target, event)
+    }
+
+    fn route_scroll_to_window(
+        &mut self,
+        target: ScrollTarget,
+        event: ScrollEvent,
+    ) -> Vec<TaskRequest> {
+        let ScrollTarget::Window {
+            window_id,
+            region_id,
+            local_pos,
+        } = target
+        else {
+            return Vec::new();
+        };
+
+        let target_ev = event.with_region(region_id).with_local_pos(local_pos);
+        let mut collected = Vec::new();
+        let mut target_bid: Option<BufferId> = None;
+        let clip = self.clipboard.clone();
+
+        if let Some(ws) = self.workspace.as_mut() {
+            let bid_opt = ws
+                .active_tab_state()
+                .windows
+                .get(&window_id)
+                .map(|w| w.active_buffer);
+            if let Some(bid) = bid_opt
+                && let Some(view) = ws.buffers.get_mut(&bid)
+            {
+                let mut ctx = ViewCtx::new(
+                    bid,
+                    self.edit_scheme_id.clone(),
+                    self.terminal_caps.clone(),
+                )
+                .with_clipboard(clip);
+                let _ = view.handle_scroll(&target_ev, &mut ctx);
+                collected = ctx.into_commands();
+                target_bid = Some(bid);
+            }
+        }
+
+        if collected.is_empty() {
+            return Vec::new();
+        }
+        let tasks = self.process_view_commands_for(target_bid, collected);
+        self.refresh_introspection();
+        tasks
     }
 
     pub fn deliver_message(&mut self, buffer_id: BufferId, msg: ViewMessage) -> Vec<TaskRequest> {
@@ -3549,6 +3768,20 @@ impl GlyphstApp {
                 self.should_quit = true;
                 Vec::new()
             }
+            universal::APP_QUIT_NO_CWD => {
+                let guard_reasons = self
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.quit_guard_reasons())
+                    .unwrap_or_default();
+                if !guard_reasons.is_empty() {
+                    self.status_message = Some((format_quit_guard_message(&guard_reasons), true));
+                } else {
+                    self.suppress_cwd_write = true;
+                    self.should_quit = true;
+                }
+                Vec::new()
+            }
             universal::APP_RELOAD => {
                 if self.reload_config.is_some() {
                     self.reload_requested = true;
@@ -4352,6 +4585,7 @@ impl GlyphstApp {
             (universal::VIEW_FORCE_QUIT, "Force quit/dismiss active plugin view (discard unsaved)", "view"),
             (universal::APP_QUIT, "Quit glyphst-files (guards unsaved edits)", "shell"),
             (universal::APP_FORCE_QUIT, "Force quit glyphst-files immediately", "shell"),
+            (universal::APP_QUIT_NO_CWD, "Quit without changing shell directory", "shell"),
             (universal::APP_RELOAD, "Recompile & XMonad --resume hot-reload", "shell"),
             (universal::CMD_PALETTE, "Open Minibuffer Command Palette (M-x)", "shell"),
             (universal::HELP_WHICH_KEY, "Search active keybindings (Key Inspector)", "shell"),
@@ -4656,6 +4890,13 @@ impl GlyphstApp {
                 universal::APP_FORCE_QUIT,
                 Value::Null,
                 Some("Force quit (discard unsaved)".into()),
+            )
+            .bind_labeled(
+                "mode == 'normal'",
+                "space ctrl-q",
+                universal::APP_QUIT_NO_CWD,
+                Value::Null,
+                Some("Quit (keep shell cwd)".into()),
             );
         self.keymap.add_bindings(univ.into_bindings());
     }
@@ -4755,13 +4996,17 @@ fn format_quit_guard_message(reasons: &[String]) -> String {
     }
 }
 
-fn derive_local_fallback_dir(uri: &Uri) -> Uri {
+fn local_dir_from_uri(uri: &Uri) -> Option<PathBuf> {
     if let Some(p) = uri.as_file_path() {
         if p.is_dir() {
-            return Uri::file(p);
-        } else if let Some(parent) = p.parent() {
-            return Uri::file(parent);
+            return Some(p);
         }
+        if let Some(parent) = p.parent()
+            && parent.is_dir()
+        {
+            return Some(parent.to_path_buf());
+        }
+        return None;
     }
     if matches!(uri.scheme(), "du" | "term")
         || (uri.scheme() == "git"
@@ -4770,12 +5015,22 @@ fn derive_local_fallback_dir(uri: &Uri) -> Uri {
                 "status" | "log" | "history" | "blame" | "diff"
             ))
     {
-        let p = std::path::PathBuf::from(uri.path());
+        let p = PathBuf::from(uri.path());
         if p.is_dir() {
-            return Uri::file(p);
-        } else if let Some(parent) = p.parent() {
-            return Uri::file(parent);
+            return Some(p);
         }
+        if let Some(parent) = p.parent()
+            && parent.is_dir()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
+}
+
+fn derive_local_fallback_dir(uri: &Uri) -> Uri {
+    if let Some(dir) = local_dir_from_uri(uri) {
+        return Uri::file(dir);
     }
     std::env::current_dir()
         .map(Uri::file)

@@ -407,7 +407,31 @@ pub enum UiNode {
     },
     /// Frontend-agnostic embedded terminal cell-grid snapshot (backed by `libghostty-vt`).
     Terminal(Arc<TerminalRenderData>),
+    /// Transparent hit-test wrapper tagging a subtree for frontend-agnostic mouse scroll routing.
+    ScrollRegion {
+        id: String,
+        child: Box<UiNode>,
+    },
     Empty,
+}
+
+impl UiNode {
+    /// Wrap this UI subtree in a named [`UiNode::ScrollRegion`] for mouse scroll hit-testing.
+    pub fn with_scroll_id(self, id: impl Into<String>) -> Self {
+        UiNode::ScrollRegion {
+            id: id.into(),
+            child: Box::new(self),
+        }
+    }
+
+    /// Peel off any outer [`UiNode::ScrollRegion`] wrapper(s) to inspect the underlying UI node.
+    pub fn unwrap_scroll_region(&self) -> &UiNode {
+        let mut cur = self;
+        while let UiNode::ScrollRegion { child, .. } = cur {
+            cur = child;
+        }
+        cur
+    }
 }
 
 pub fn row() -> ContainerBuilder {

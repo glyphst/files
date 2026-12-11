@@ -7,9 +7,10 @@ pub mod terminal;
 
 pub use image_cache::ImageManager;
 pub use renderer::{
-    render_workspace, render_workspace_with_images, resolve_vertico_dock, ResolvedVerticoDock,
+    render_workspace, render_workspace_with_images, resolve_vertico_dock, HitTestMap,
+    RenderFrameMeta, ResolvedVerticoDock, ScrollRegionArea, WindowHitArea,
 };
-pub use runner::{run_tui, TuiExit};
+pub use runner::{run_tui, write_cwd_file, LaunchArgs, TuiExit};
 pub use terminal::detect_terminal_caps;
 
 #[cfg(test)]
@@ -465,5 +466,224 @@ mod tests {
         assert_eq!(row_str(1), "   1 │ abcdefghij");
         assert_eq!(row_str(2), "     ┆ 1234567890");
         assert_eq!(row_str(3), "   2 │ second    ");
+    }
+
+    #[test]
+    fn hit_test_map_resolves_top_bar_windows_regions_local_pos_vertico_and_modals() {
+        use glyphst_core::ScrollTarget;
+        use glyphst_sdk::{
+            ContextMenuItem, ContextMenuSpec, MenuContext, WindowBorderStyle, WindowId,
+        };
+
+        struct RegionsView {
+            focus: FocusId,
+        }
+        impl PluginView for RegionsView {
+            fn view_type(&self) -> &'static str {
+                "regions_test"
+            }
+            fn title(&self) -> String {
+                "Regions".into()
+            }
+            fn uri(&self) -> Uri {
+                Uri::file("/tmp")
+            }
+            fn focus_id(&self) -> FocusId {
+                self.focus
+            }
+            fn key_context(&self) -> KeyContext {
+                KeyContext::new().with("view", "regions_test").with("mode", "normal")
+            }
+            fn mode_badge(&self) -> (String, ThemeToken) {
+                ("REG".into(), ThemeToken::ModeNormal)
+            }
+            fn render(&self, _: &RenderCtx) -> UiNode {
+                UiNode::Split {
+                    axis: glyphst_sdk::Axis::Horizontal,
+                    ratios: vec![40, 60],
+                    children: vec![
+                        UiNode::RichText {
+                            lines: vec![vec![StyledSpan::plain("left")]],
+                            scroll_offset: 0,
+                            wrap: false,
+                            bg: None,
+                            border: None,
+                            title: None,
+                        }
+                        .with_scroll_id("left_pane"),
+                        UiNode::RichText {
+                            lines: vec![vec![StyledSpan::plain("right")]],
+                            scroll_offset: 0,
+                            wrap: false,
+                            bg: None,
+                            border: None,
+                            title: None,
+                        }
+                        .with_scroll_id("right_pane"),
+                    ],
+                }
+            }
+            fn handle_action(&mut self, inv: &ActionInvocation, ctx: &mut ViewCtx) -> ActionResult {
+                if inv.id.as_str() == glyphst_sdk::action::universal::CONTEXT_MENU_OPEN {
+                    let items = (0..15)
+                        .map(|i| {
+                            ContextMenuItem::new(
+                                format!("it_{i}"),
+                                format!("Menu Item {i:02}"),
+                                "noop",
+                            )
+                        })
+                        .collect();
+                    ctx.open_context_menu(
+                        ContextMenuSpec {
+                            title: "Long Menu".into(),
+                            items,
+                        },
+                        MenuContext {
+                            view_type: "regions_test".into(),
+                            current_uri: Uri::file("/tmp"),
+                            entry: None,
+                            marked_count: 0,
+                            extra: Default::default(),
+                        },
+                    );
+                    return ActionResult::Handled;
+                }
+                ActionResult::Ignored
+            }
+        }
+        struct RegionsFactory;
+        impl ViewFactory for RegionsFactory {
+            fn view_type(&self) -> &'static str {
+                "regions_test"
+            }
+            fn supports_uri(&self, _: &Uri, _: Option<bool>) -> Option<u32> {
+                Some(1)
+            }
+            fn create(&self, _: Uri, focus: FocusId, _: &str, _: &mut ViewCtx) -> Box<dyn PluginView> {
+                Box::new(RegionsView { focus })
+            }
+        }
+        struct RegionsPlugin;
+        impl AppPlugin for RegionsPlugin {
+            fn id(&self) -> &'static str {
+                "regions_test"
+            }
+            fn build(&self, reg: &mut dyn PluginRegistrar) {
+                reg.register_view_factory(Arc::new(RegionsFactory));
+            }
+        }
+
+        let mut app = GlyphstApp::new()
+            .chrome(glyphst_sdk::ShellChromeConfig {
+                borders: WindowBorderStyle::MinimalDividers,
+                ..Default::default()
+            })
+            .add_plugins(RegionsPlugin);
+        app.bootstrap(Uri::file("/tmp"));
+
+        let backend = TestBackend::new(100, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let snap = app.render_snapshot(100, 14);
+        let mut meta = RenderFrameMeta::default();
+        terminal
+            .draw(|f| {
+                meta = render_workspace(f, &snap);
+            })
+            .unwrap();
+
+        // Row 0 is TopBar
+        assert_eq!(meta.hit_map.resolve(10, 0), Some(ScrollTarget::TopBar));
+        // Left sub-region inside window 1 (content starts at y = 1)
+        assert_eq!(
+            meta.hit_map.resolve(5, 3),
+            Some(ScrollTarget::Window {
+                window_id: WindowId(1),
+                region_id: Some("left_pane".into()),
+                local_pos: Some((5, 2)),
+            })
+        );
+        // Right sub-region inside window 1
+        assert_eq!(
+            meta.hit_map.resolve(80, 3),
+            Some(ScrollTarget::Window {
+                window_id: WindowId(1),
+                region_id: Some("right_pane".into()),
+                local_pos: Some((80, 2)),
+            })
+        );
+
+        // Open Vertico Command Palette -> bottom area resolves to Vertico!
+        app.handle_key(KeyStroke::parse("alt-x").unwrap());
+        let snap_v = app.render_snapshot(100, 14);
+        terminal
+            .draw(|f| {
+                meta = render_workspace(f, &snap_v);
+            })
+            .unwrap();
+        assert_eq!(meta.hit_map.resolve(10, 12), Some(ScrollTarget::Vertico));
+        app.handle_key(KeyStroke::parse("esc").unwrap());
+
+        // Open long ContextMenu (15 items inside 14-row viewport) -> traps scroll & scrolls visually!
+        app.handle_key(KeyStroke::parse("alt-enter").unwrap());
+        for _ in 0..14 {
+            app.handle_scroll(
+                ScrollTarget::ModalOverlay,
+                glyphst_sdk::ScrollEvent::new(
+                    glyphst_sdk::ScrollDirection::Down,
+                    glyphst_sdk::KeyModifiers::NONE,
+                ),
+            );
+        }
+        let snap_cm = app.render_snapshot(100, 14);
+        terminal
+            .draw(|f| {
+                meta = render_workspace(f, &snap_cm);
+            })
+            .unwrap();
+        assert_eq!(meta.hit_map.resolve(0, 0), Some(ScrollTarget::ModalOverlay));
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("Menu Item 14"),
+            "scrolled context menu must bring bottom item 14 into view!\n{screen}"
+        );
+    }
+
+    #[test]
+    fn launch_args_parses_cwd_file_resume_and_writes_raw_path_without_newline() {
+        let args: Vec<String> = vec![
+            "--stock".into(),
+            "--cwd-file".into(),
+            "/tmp/my cwd.txt".into(),
+            "/var/tmp".into(),
+        ];
+        let parsed = LaunchArgs::parse(&args).unwrap();
+        assert_eq!(parsed.cwd_file, Some(std::path::PathBuf::from("/tmp/my cwd.txt")));
+        assert_eq!(parsed.start_arg.as_deref(), Some("/var/tmp"));
+
+        let eq_args: Vec<String> = vec![
+            "--cwd-file=/tmp/eq.txt".into(),
+            "--resume=/tmp/snap.json".into(),
+        ];
+        let parsed_eq = LaunchArgs::parse(&eq_args).unwrap();
+        assert_eq!(parsed_eq.cwd_file, Some(std::path::PathBuf::from("/tmp/eq.txt")));
+        assert_eq!(parsed_eq.resume_path, Some(std::path::PathBuf::from("/tmp/snap.json")));
+
+        assert!(LaunchArgs::parse(&["--cwd-file".into()]).is_err());
+        assert!(LaunchArgs::parse(&["--cwd-file=".into()]).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_cwd_write_{}", std::process::id()));
+        let target_dir = std::path::PathBuf::from("/tmp/dir with spaces");
+        write_cwd_file(&tmp, &target_dir).unwrap();
+        let raw = std::fs::read(&tmp).unwrap();
+        assert_eq!(raw, b"/tmp/dir with spaces");
+        assert!(!raw.ends_with(b"\n"), "Yazi --cwd-file protocol must NOT append a newline");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

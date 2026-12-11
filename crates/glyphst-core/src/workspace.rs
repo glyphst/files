@@ -373,6 +373,18 @@ pub struct SessionSnapshot {
     pub buffers: Vec<BufferSnapshot>,
     pub edit_scheme: String,
     pub theme_name: String,
+    #[serde(default)]
+    pub cwd_file: Option<std::path::PathBuf>,
+}
+
+impl SessionSnapshot {
+    /// Load a serialized `--resume` snapshot JSON file and delete it afterward.
+    pub fn load_and_remove(path: &std::path::Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let snap: Self = serde_json::from_str(&raw)?;
+        let _ = std::fs::remove_file(path);
+        Ok(snap)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -986,6 +998,7 @@ impl Workspace {
             buffers,
             edit_scheme: edit_scheme.to_string(),
             theme_name: theme_name.to_string(),
+            cwd_file: None,
         }
     }
 }
