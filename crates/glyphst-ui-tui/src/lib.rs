@@ -11,7 +11,9 @@ pub use renderer::{
     RenderFrameMeta, ResolvedVerticoDock, ScrollRegionArea, WindowHitArea,
 };
 pub use runner::{run_tui, write_cwd_file, LaunchArgs, TuiExit};
-pub use terminal::detect_terminal_caps;
+pub use terminal::{
+    append_error_log, default_crash_log_path, detect_terminal_caps, install_panic_hook,
+};
 
 #[cfg(test)]
 mod tests {

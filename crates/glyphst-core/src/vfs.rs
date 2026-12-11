@@ -189,6 +189,10 @@ impl VfsProvider for LocalFsProvider {
         let path = uri
             .as_file_path()
             .ok_or_else(|| VfsError::UnsupportedScheme(uri.scheme().to_string()))?;
+        let meta = tokio::fs::metadata(&path).await?;
+        if !meta.is_file() {
+            return Err(VfsError::Other("not a regular file".into()));
+        }
         let file = tokio::fs::File::open(&path).await?;
         let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
         file.take(max_bytes as u64).read_to_end(&mut buf).await?;

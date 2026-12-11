@@ -3,7 +3,7 @@ use glyphst_sdk::{CancelFlag, StreamSender, ViewMessage};
 use std::collections::{HashSet, VecDeque};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ impl Default for ScanOptions {
     fn default() -> Self {
         Self {
             same_filesystem: true,
-            publish_interval: Duration::from_millis(100),
+            publish_interval: Duration::from_millis(120),
         }
     }
 }
@@ -56,15 +56,28 @@ fn modified_epoch(meta: &Metadata) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+/// Scale live snapshot publish interval with tree size so huge scans (`~`, `/`) never spend
+/// excessive CPU or memory cloning 100k+ node trees every 90ms.
+fn adaptive_publish_interval(base: Duration, node_count: usize) -> Duration {
+    if node_count >= 300_000 {
+        base.max(Duration::from_millis(1000))
+    } else if node_count >= 100_000 {
+        base.max(Duration::from_millis(500))
+    } else if node_count >= 25_000 {
+        base.max(Duration::from_millis(250))
+    } else {
+        base
+    }
+}
+
 struct ScannedEntry {
     name: String,
-    path: PathBuf,
+    subdir_path: Option<PathBuf>,
     is_dir: bool,
     disk_bytes: u64,
     apparent_bytes: u64,
     inode_key: Option<(u64, u64)>,
     modified_secs: Option<i64>,
-    enter_subdir: bool,
 }
 
 struct WorkQueue {
@@ -73,27 +86,32 @@ struct WorkQueue {
     active_dirs: AtomicUsize,
 }
 
-/// Run a non-blocking multi-threaded directory scan, emitting throttled live `ScanSnapshotMsg` snapshots
-/// via `sender` and respecting cooperative `cancel`.
-pub fn scan_directory_streaming(
+/// Run a non-blocking multi-threaded directory scan, emitting backpressure-gated live
+/// `ScanSnapshotMsg` snapshots via `sender` and returning a shared `Arc<DiskTree>` (zero final clone).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_directory_streaming_arc(
     root: PathBuf,
     generation: u64,
     target_node: Option<NodeId>,
     opts: ScanOptions,
     cancel: &CancelFlag,
     sender: Option<&StreamSender>,
-) -> DiskTree {
+    snapshot_in_flight: Option<&Arc<AtomicBool>>,
+) -> Arc<DiskTree> {
     let started = Instant::now();
-    let root_meta = std::fs::symlink_metadata(&root).ok();
+    // Follow a symlink on the scan root itself (e.g. symlinked project dir) so `root_dev`
+    // matches the target directory's filesystem instead of the symlink's parent filesystem.
+    let root_meta = std::fs::metadata(&root)
+        .or_else(|_| std::fs::symlink_metadata(&root))
+        .ok();
     let root_dev = root_meta
         .as_ref()
         .map(|m| file_sizes_and_inode(m).3)
         .unwrap_or(0);
 
     let tree_shared = Mutex::new(DiskTree::new(root.clone()));
-    if let Some(ref m) = root_meta
-        && let Ok(mut t) = tree_shared.lock()
-    {
+    if let Some(ref m) = root_meta {
+        let mut t = tree_shared.lock().unwrap_or_else(|e| e.into_inner());
         let (db, ab, _, _) = file_sizes_and_inode(m);
         if let Some(rn) = t.node_mut(NodeId(0)) {
             rn.disk_bytes = db;
@@ -104,6 +122,7 @@ pub fn scan_directory_streaming(
 
     let seen_inodes: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::new());
     let scanned_items = AtomicU64::new(0);
+    let node_count = AtomicUsize::new(1);
     let last_publish = Mutex::new(Instant::now());
 
     let wq = WorkQueue {
@@ -116,6 +135,9 @@ pub fn scan_directory_streaming(
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
 
+    // Subtree rescans only merge once complete, so skip intermediate clones when `target_node.is_some()`.
+    let emit_intermediate = sender.is_some() && target_node.is_none();
+
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -126,7 +148,7 @@ pub fn scan_directory_streaming(
                     }
 
                     let next_item = {
-                        let mut q = wq.queue.lock().unwrap();
+                        let mut q = wq.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if cancel.is_cancelled() {
                                 break None;
@@ -137,8 +159,10 @@ pub fn scan_directory_streaming(
                             if wq.active_dirs.load(Ordering::Acquire) == 0 {
                                 break None;
                             }
-                            let (guard, _) =
-                                wq.cv.wait_timeout(q, Duration::from_millis(25)).unwrap();
+                            let (guard, _) = wq
+                                .cv
+                                .wait_timeout(q, Duration::from_millis(25))
+                                .unwrap_or_else(|e| e.into_inner());
                             q = guard;
                         }
                     };
@@ -164,12 +188,14 @@ pub fn scan_directory_streaming(
                                     ));
                                     continue;
                                 };
-                                let path = entry.path();
-                                let name = entry.file_name().to_string_lossy().to_string();
+                                let file_name = entry.file_name();
                                 let meta = match entry.metadata() {
                                     Ok(m) => m,
                                     Err(e) => {
-                                        dir_err = Some(format!("{}: {e}", path.display()));
+                                        dir_err = Some(format!(
+                                            "{}: {e}",
+                                            dir_path.join(&file_name).display()
+                                        ));
                                         continue;
                                     }
                                 };
@@ -185,15 +211,17 @@ pub fn scan_directory_streaming(
                                 } else {
                                     (0, 0)
                                 };
+                                // Avoid allocating `PathBuf` for regular files (the vast majority of entries).
+                                let subdir_path = enter_subdir.then(|| dir_path.join(&file_name));
+                                let name = file_name.to_string_lossy().into_owned();
                                 batch.push(ScannedEntry {
                                     name,
-                                    path,
+                                    subdir_path,
                                     is_dir,
                                     disk_bytes: eff_disk,
                                     apparent_bytes: eff_app,
                                     inode_key: (!is_dir).then_some(inode_key).flatten(),
                                     modified_secs: modified_epoch(&meta),
-                                    enter_subdir,
                                 });
                             }
                         }
@@ -206,8 +234,8 @@ pub fn scan_directory_streaming(
                     let mut subdirs_to_push: Vec<(NodeId, PathBuf)> = Vec::new();
                     let mut count_added = 0u64;
                     {
-                        let mut inodes = seen_inodes.lock().unwrap();
-                        let mut tree = tree_shared.lock().unwrap();
+                        let mut inodes = seen_inodes.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut tree = tree_shared.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(err_str) = dir_err {
                             if let Some(pn) = tree.node_mut(parent_id) {
                                 pn.error_count = pn.error_count.saturating_add(1);
@@ -236,57 +264,91 @@ pub fn scan_directory_streaming(
                                 item.modified_secs,
                             );
                             count_added += 1;
-                            if item.enter_subdir {
-                                subdirs_to_push.push((cid, item.path));
+                            if let Some(sub_path) = item.subdir_path {
+                                subdirs_to_push.push((cid, sub_path));
                             }
                         }
                     }
 
                     let total_scanned =
                         scanned_items.fetch_add(count_added, Ordering::Relaxed) + count_added;
+                    let cur_nodes =
+                        node_count.fetch_add(count_added as usize, Ordering::Relaxed)
+                            + count_added as usize;
 
                     if !subdirs_to_push.is_empty() && !cancel.is_cancelled() {
                         let added_dirs = subdirs_to_push.len();
                         wq.active_dirs.fetch_add(added_dirs, Ordering::AcqRel);
-                        let mut q = wq.queue.lock().unwrap();
+                        let mut q = wq.queue.lock().unwrap_or_else(|e| e.into_inner());
                         for sub in subdirs_to_push {
                             q.push_back(sub);
                         }
-                        wq.cv.notify_all();
+                        drop(q);
+                        if added_dirs == 1 {
+                            wq.cv.notify_one();
+                        } else {
+                            wq.cv.notify_all();
+                        }
                     }
 
-                    let remaining = wq.active_dirs.fetch_sub(1, Ordering::AcqRel) - 1;
+                    let remaining = wq.active_dirs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                     if remaining == 0 {
                         wq.cv.notify_all();
                     }
 
-                    // Throttled live progressive UI update!
-                    if let Some(tx) = sender
+                    // Throttled, backpressure-gated progressive UI update (at most 1 unread snapshot in flight).
+                    if emit_intermediate
+                        && let Some(tx) = sender
                         && !cancel.is_cancelled()
                         && let Ok(mut lp) = last_publish.try_lock()
-                        && lp.elapsed() >= opts.publish_interval
+                        && lp.elapsed() >= adaptive_publish_interval(opts.publish_interval, cur_nodes)
                     {
-                        *lp = Instant::now();
-                        drop(lp);
-                        let mut snap_tree = tree_shared.lock().unwrap().clone();
-                        snap_tree.roll_up_totals();
-                        let _ = tx.send(ViewMessage::Custom(Box::new(ScanSnapshotMsg {
-                            generation,
-                            target_node,
-                            tree: Arc::new(snap_tree),
-                            scanned_items: total_scanned,
-                            scanning: true,
-                            cancelled: false,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                        })));
+                        let can_send = match snapshot_in_flight {
+                            Some(flag) => flag
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok(),
+                            None => true,
+                        };
+                        if can_send {
+                            *lp = Instant::now();
+                            drop(lp);
+                            let mut snap_tree =
+                                tree_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            snap_tree.roll_up_totals();
+                            let sent = tx.send(ViewMessage::Custom(Box::new(ScanSnapshotMsg {
+                                generation,
+                                target_node,
+                                tree: Arc::new(snap_tree),
+                                scanned_items: total_scanned,
+                                scanning: true,
+                                cancelled: false,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })));
+                            if !sent {
+                                if let Some(flag) = snapshot_in_flight {
+                                    flag.store(false, Ordering::Release);
+                                }
+                                cancel.cancel();
+                                wq.cv.notify_all();
+                                break;
+                            }
+                        }
                     }
                 }
             });
         }
     });
 
-    let mut final_tree = tree_shared.into_inner().unwrap();
+    let mut final_tree = tree_shared
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     final_tree.roll_up_totals();
+    let final_arc = Arc::new(final_tree);
     let total_scanned = scanned_items.load(Ordering::Relaxed);
     let was_cancelled = cancel.is_cancelled();
 
@@ -294,14 +356,28 @@ pub fn scan_directory_streaming(
         let _ = tx.send(ViewMessage::Custom(Box::new(ScanSnapshotMsg {
             generation,
             target_node,
-            tree: Arc::new(final_tree.clone()),
+            tree: Arc::clone(&final_arc),
             scanned_items: total_scanned,
             scanning: false,
             cancelled: was_cancelled,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })));
     }
-    final_tree
+    final_arc
+}
+
+/// Run a non-blocking multi-threaded directory scan, emitting throttled live `ScanSnapshotMsg` snapshots
+/// via `sender` and respecting cooperative `cancel`.
+pub fn scan_directory_streaming(
+    root: PathBuf,
+    generation: u64,
+    target_node: Option<NodeId>,
+    opts: ScanOptions,
+    cancel: &CancelFlag,
+    sender: Option<&StreamSender>,
+) -> DiskTree {
+    let arc = scan_directory_streaming_arc(root, generation, target_node, opts, cancel, sender, None);
+    Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone())
 }
 
 /// Synchronously scan a directory tree without streaming (convenience for tests).

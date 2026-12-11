@@ -16,10 +16,131 @@ use ratatui_image::picker::Picker;
 use std::backtrace::Backtrace;
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, RwLock};
+use std::thread::ThreadId;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
 
 static PANIC_HOOK_ONCE: Once = Once::new();
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAIN_UI_THREAD: RwLock<Option<ThreadId>> = RwLock::new(None);
+static BG_PANIC_TX: RwLock<Option<mpsc::UnboundedSender<BackgroundPanicReport>>> = RwLock::new(None);
+
+#[cfg(unix)]
+mod unix_signal {
+    use super::TERMINAL_ACTIVE;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SyncTermios(UnsafeCell<libc::termios>);
+    // Safety: written once on the main thread before enabling raw mode (`SAVED_TERMIOS_VALID`
+    // acts as release/acquire fence) and only read in the fatal signal handler after that fence.
+    unsafe impl Sync for SyncTermios {}
+
+    static SAVED_TERMIOS_VALID: AtomicBool = AtomicBool::new(false);
+    static SAVED_TERMIOS: SyncTermios = SyncTermios(UnsafeCell::new(unsafe { std::mem::zeroed() }));
+
+    pub fn save_current_termios() {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) };
+        if rc == 0 {
+            unsafe {
+                *SAVED_TERMIOS.0.get() = t;
+            }
+            SAVED_TERMIOS_VALID.store(true, Ordering::Release);
+        }
+    }
+
+    extern "C" fn fatal_signal_handler(sig: libc::c_int) {
+        if TERMINAL_ACTIVE.swap(false, Ordering::AcqRel) {
+            // Async-signal-safe terminal restore: end DEC 2026 sync, reset cursor shape,
+            // pop Kitty keyboard flags, disable mouse/bracketed paste, leave alt screen, show cursor.
+            const RESTORE_SEQ: &[u8] = b"\x1b[?2026l\x1b[0 q\x1b[<u\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+            unsafe {
+                let _ = libc::write(
+                    libc::STDOUT_FILENO,
+                    RESTORE_SEQ.as_ptr().cast(),
+                    RESTORE_SEQ.len(),
+                );
+                if SAVED_TERMIOS_VALID.load(Ordering::Acquire) {
+                    let _ = libc::tcsetattr(
+                        libc::STDIN_FILENO,
+                        libc::TCSANOW,
+                        SAVED_TERMIOS.0.get(),
+                    );
+                }
+            }
+        }
+        let msg: &[u8] = match sig {
+            libc::SIGSEGV => {
+                b"\nglyphst-files crashed with fatal signal SIGSEGV (segmentation fault)\n"
+            }
+            libc::SIGABRT => b"\nglyphst-files crashed with fatal signal SIGABRT (aborted)\n",
+            libc::SIGBUS => b"\nglyphst-files crashed with fatal signal SIGBUS (bus error)\n",
+            libc::SIGILL => {
+                b"\nglyphst-files crashed with fatal signal SIGILL (illegal instruction)\n"
+            }
+            libc::SIGFPE => {
+                b"\nglyphst-files crashed with fatal signal SIGFPE (arithmetic exception)\n"
+            }
+            _ => b"\nglyphst-files crashed with fatal signal\n",
+        };
+        unsafe {
+            let _ = libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+            libc::raise(sig);
+        }
+    }
+
+    pub fn install_fatal_signal_handlers() {
+        let signals = [
+            libc::SIGSEGV,
+            libc::SIGABRT,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+        ];
+        for sig in signals {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = fatal_signal_handler as *const () as usize;
+                sa.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&mut sa.sa_mask);
+                let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Structured report forwarded to the live TUI loop when a background thread panics so
+/// the error is surfaced cleanly without corrupting the active alternate screen.
+#[derive(Debug, Clone)]
+pub struct BackgroundPanicReport {
+    pub thread: String,
+    pub location: String,
+    pub message: String,
+    pub log_path: Option<PathBuf>,
+}
+
+/// RAII guard registering a `run_tui` receiver for background-thread panics.
+pub(crate) struct BackgroundPanicGuard;
+
+impl BackgroundPanicGuard {
+    pub fn register(tx: mpsc::UnboundedSender<BackgroundPanicReport>) -> Self {
+        if let Ok(mut guard) = BG_PANIC_TX.write() {
+            *guard = Some(tx);
+        }
+        Self
+    }
+}
+
+impl Drop for BackgroundPanicGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = BG_PANIC_TX.write() {
+            *guard = None;
+        }
+    }
+}
 
 /// Default crash log path (`$XDG_STATE_HOME/glyphst-files/crash.log`, falling back to
 /// `$HOME/.local/state/glyphst-files/crash.log` or system temp dir).
@@ -41,9 +162,20 @@ pub fn default_crash_log_path() -> PathBuf {
     std::env::temp_dir().join("glyphst-files-crash.log")
 }
 
-/// Format and append a timestamped crash record to `log_path`.
+/// Format and append a timestamped panic record to `log_path`.
 pub fn append_crash_log(
     log_path: &Path,
+    location: &str,
+    payload: &str,
+    backtrace: &str,
+) -> io::Result<()> {
+    append_crash_log_with_thread(log_path, "<unknown>", location, payload, backtrace)
+}
+
+/// Format and append a timestamped panic record (with thread name) to `log_path`.
+pub fn append_crash_log_with_thread(
+    log_path: &Path,
+    thread: &str,
     location: &str,
     payload: &str,
     backtrace: &str,
@@ -61,6 +193,7 @@ pub fn append_crash_log(
         .open(log_path)?;
     writeln!(f, "================================================================")?;
     writeln!(f, "glyphst-files panic @ unix={secs}")?;
+    writeln!(f, "thread:   {thread}")?;
     writeln!(f, "location: {location}")?;
     writeln!(f, "message:  {payload}")?;
     writeln!(f, "backtrace:\n{backtrace}")?;
@@ -68,9 +201,38 @@ pub fn append_crash_log(
     Ok(())
 }
 
-/// Best-effort restoration of raw mode, alternate screen, DEC 2026 sync, and Kitty keyboard
-/// before printing a panic so crash messages are never erased by `LeaveAlternateScreen`.
-fn restore_terminal_on_panic() {
+/// Format and append a timestamped fatal error record (non-panic `Err`) to `log_path`.
+pub fn append_error_log(log_path: &Path, context: &str, err: &anyhow::Error) -> io::Result<()> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    writeln!(f, "================================================================")?;
+    writeln!(f, "glyphst-files fatal error @ unix={secs}")?;
+    writeln!(f, "context: {context}")?;
+    writeln!(f, "error:   {err:?}")?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Best-effort single-shot restoration of raw mode, alternate screen, DEC 2026 sync, mouse capture,
+/// and Kitty keyboard flags.
+///
+/// Using an atomic guard guarantees `LeaveAlternateScreen` (`\x1b[?1049l`, which executes `DECRC`
+/// cursor restore on many terminals) is NEVER emitted a second time during `TuiTerminal::drop()`
+/// unwinding after the panic hook has already printed its report to `stderr` — preventing shells
+/// like Fish from clearing over the crash message when drawing the prompt.
+pub fn restore_terminal_once() -> bool {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::AcqRel) {
+        return false;
+    }
     let mut stdout = io::stdout();
     let _ = stdout.write_all(b"\x1b[?2026l");
     let _ = execute!(
@@ -84,14 +246,38 @@ fn restore_terminal_on_panic() {
     );
     let _ = stdout.flush();
     let _ = disable_raw_mode();
+    true
 }
 
-/// Install a process-wide panic hook once that cleanly exits TUI alternate screen,
-/// persists full backtrace diagnostics to `crash.log`, and prints the panic summary to `stderr`.
+/// Format a concise panic summary + top stack frames for immediate terminal visibility.
+fn format_concise_backtrace(bt: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = bt.lines().collect();
+    if lines.len() <= max_lines {
+        return bt.to_string();
+    }
+    let mut out = lines[..max_lines].join("\n");
+    out.push_str(&format!(
+        "\n  ... ({} more lines in crash.log)",
+        lines.len() - max_lines
+    ));
+    out
+}
+
+/// Install a process-wide panic hook (and Unix fatal signal handlers) once that:
+/// - Cleanly exits TUI alternate screen at most ONCE so panic output is never erased on unwind
+/// - Persists full backtrace diagnostics to `$XDG_STATE_HOME/glyphst-files/crash.log`
+/// - Prints the panic summary + stack excerpt directly to `stderr` on fatal panics
+/// - Routes background-thread panics to the live TUI loop when active instead of tearing down raw mode
 pub fn install_panic_hook() {
     PANIC_HOOK_ONCE.call_once(|| {
+        #[cfg(unix)]
+        unix_signal::install_fatal_signal_handlers();
+
         std::panic::set_hook(Box::new(|info| {
-            restore_terminal_on_panic();
+            let cur_thread = std::thread::current();
+            let thread_name = cur_thread.name().unwrap_or("<unnamed>").to_string();
+            let cur_id = cur_thread.id();
+
             let location = info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -105,15 +291,48 @@ pub fn install_panic_hook() {
             };
             let bt = Backtrace::force_capture().to_string();
             let log_path = default_crash_log_path();
-            let log_written = append_crash_log(&log_path, &location, &payload, &bt).is_ok();
+            let log_written =
+                append_crash_log_with_thread(&log_path, &thread_name, &location, &payload, &bt)
+                    .is_ok();
+
+            let is_bg_while_tui_active = TERMINAL_ACTIVE.load(Ordering::Acquire)
+                && MAIN_UI_THREAD
+                    .read()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|main_id| main_id != cur_id);
+
+            if is_bg_while_tui_active
+                && let Ok(guard) = BG_PANIC_TX.read()
+                && let Some(ref tx) = *guard
+                && tx
+                    .send(BackgroundPanicReport {
+                        thread: thread_name.clone(),
+                        location: location.clone(),
+                        message: payload.clone(),
+                        log_path: log_written.then_some(log_path.clone()),
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+
+            restore_terminal_once();
 
             let mut stderr = io::stderr();
-            let _ = writeln!(stderr, "\nglyphst-files crashed (panic at {location}):");
+            let _ = writeln!(
+                stderr,
+                "\nglyphst-files crashed (panic on thread '{thread_name}' at {location}):"
+            );
             let _ = writeln!(stderr, "  {payload}");
-            if log_written {
-                let _ = writeln!(stderr, "Full backtrace written to: {}", log_path.display());
+            if std::env::var_os("RUST_BACKTRACE").is_some() || !log_written {
+                let _ = writeln!(stderr, "\nBacktrace:\n{bt}");
             } else {
-                let _ = writeln!(stderr, "{bt}");
+                let excerpt = format_concise_backtrace(&bt, 24);
+                let _ = writeln!(stderr, "\nBacktrace (excerpt):\n{excerpt}");
+            }
+            if log_written {
+                let _ = writeln!(stderr, "\nFull backtrace written to: {}", log_path.display());
             }
             let _ = stderr.flush();
         }));
@@ -184,9 +403,20 @@ impl TuiTerminal {
 
     pub fn enter_with_mouse(mouse_enabled: bool) -> Result<Self> {
         install_panic_hook();
+        #[cfg(unix)]
+        unix_signal::save_current_termios();
+
+        if let Ok(mut guard) = MAIN_UI_THREAD.write() {
+            *guard = Some(std::thread::current().id());
+        }
         enable_raw_mode()?;
+        TERMINAL_ACTIVE.store(true, Ordering::Release);
+
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            restore_terminal_once();
+            return Err(e.into());
+        }
         if mouse_enabled {
             // Enable Normal button/wheel reporting (?1000h) + SGR extended coordinates (?1006h).
             // Deliberately omits ?1003h (any-motion) so cursor movement causes zero TTY wakeups.
@@ -230,7 +460,13 @@ impl TuiTerminal {
         let mut caps = detect_terminal_caps(kitty_keyboard);
         caps.cell_size_px = cell_size_px;
         let backend = CrosstermBackend::new(stdout);
-        let terminal = Terminal::new(backend)?;
+        let terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(e) => {
+                restore_terminal_once();
+                return Err(e.into());
+            }
+        };
         Ok(Self {
             terminal,
             caps,
@@ -268,6 +504,17 @@ impl TuiTerminal {
 
 impl Drop for TuiTerminal {
     fn drop(&mut self) {
+        if let Ok(mut guard) = MAIN_UI_THREAD.write()
+            && *guard == Some(std::thread::current().id())
+        {
+            *guard = None;
+        }
+        // Only emit cleanup sequences if the panic/signal handler has not already restored
+        // the terminal — prevents redundant `LeaveAlternateScreen` (`DECRC`) from jumping
+        // the cursor back above printed crash diagnostics.
+        if !TERMINAL_ACTIVE.swap(false, Ordering::AcqRel) {
+            return;
+        }
         if self.caps.synchronized_output {
             let _ = self.terminal.backend_mut().write_all(b"\x1b[?2026l");
         }
@@ -315,6 +562,30 @@ mod tests {
         assert!(contents.contains("byte index 10 is not a char boundary"));
         assert!(contents.contains("0: test_frame"));
 
+        let err = anyhow::anyhow!("disk write failed").context("failed while saving");
+        append_error_log(&log_path, "run_tui", &err).unwrap();
+        let contents2 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(contents2.contains("glyphst-files fatal error @ unix="));
+        assert!(contents2.contains("failed while saving"));
+        assert!(contents2.contains("disk write failed"));
+
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restore_terminal_once_is_idempotent_and_concise_backtrace_truncates() {
+        // When TERMINAL_ACTIVE is false, restore_terminal_once must be a strict no-op.
+        TERMINAL_ACTIVE.store(false, Ordering::Release);
+        assert!(!restore_terminal_once());
+
+        let long_bt = (0..40)
+            .map(|i| format!("  {i}: frame_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = format_concise_backtrace(&long_bt, 10);
+        assert!(excerpt.contains("0: frame_0"));
+        assert!(excerpt.contains("9: frame_9"));
+        assert!(!excerpt.contains("10: frame_10"));
+        assert!(excerpt.contains("30 more lines in crash.log"));
     }
 }

@@ -873,4 +873,76 @@ mod tests {
         app.handle_key(KeyStroke::parse("ctrl-alt-p").unwrap());
         assert_eq!(sel(&mut app), 2);
     }
+
+    #[tokio::test]
+    async fn spawn_tasks_catches_panicking_vfs_task_and_delivers_error_message() {
+        let app = GlyphstApp::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.spawn_tasks(
+            vec![glyphst_sdk::TaskRequest::RunVfsTask {
+                buffer_id: glyphst_sdk::BufferId(7),
+                task: Box::new(|_vfs| {
+                    Box::pin(async move {
+                        panic!("boom inside background vfs task");
+                    })
+                }),
+            }],
+            &tx,
+        );
+
+        let (bid, msg) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must not hang on panicking task")
+            .expect("channel must receive panic error outcome");
+        assert_eq!(bid, glyphst_sdk::BufferId(7));
+        match msg {
+            glyphst_sdk::ViewMessage::TaskOutcome(out) => {
+                let err = out.error.expect("TaskOutcome must carry error string");
+                assert!(
+                    err.contains("boom inside background vfs task"),
+                    "expected panic message in TaskOutcome error, got: {err}"
+                );
+            }
+            _ => panic!("expected ViewMessage::TaskOutcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_fs_read_head_rejects_non_regular_files_without_blocking() {
+        use glyphst_sdk::VfsProvider;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "glyphst_core_read_head_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let reg = tmp.join("regular.txt");
+        std::fs::write(&reg, "hello world").unwrap();
+
+        let vfs = vfs::LocalFsProvider;
+        let bytes = vfs.read_head(&Uri::file(&reg), 64).await.unwrap();
+        assert_eq!(bytes, b"hello world");
+
+        // Directory must return Err cleanly
+        assert!(vfs.read_head(&Uri::file(&tmp), 64).await.is_err());
+
+        // On Unix, a FIFO (named pipe) with no writer would block `File::open` forever if unchecked!
+        #[cfg(unix)]
+        {
+            let fifo = tmp.join("test.fifo");
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if status.is_ok_and(|s| s.success()) {
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    vfs.read_head(&Uri::file(&fifo), 64),
+                )
+                .await
+                .expect("read_head on FIFO must return immediately instead of hanging");
+                assert!(res.is_err(), "read_head on FIFO must return Err");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

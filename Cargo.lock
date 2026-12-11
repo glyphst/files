@@ -1361,6 +1361,7 @@ dependencies = [
  "glyphst-core",
  "glyphst-sdk",
  "image",
+ "libc",
  "ratatui",
  "ratatui-image",
  "resvg",

@@ -18,7 +18,7 @@ use glyphst_sdk::{
     glyphs, themes, ContextMenuItem, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle,
     WindowBorderStyle,
 };
-use glyphst_ui_tui::{run_tui, LaunchArgs, TuiExit};
+use glyphst_ui_tui::{install_panic_hook, run_tui, LaunchArgs, TuiExit};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -144,6 +144,7 @@ fn print_help() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
@@ -2927,6 +2928,75 @@ mod tests {
 
         app.shutdown();
         resumed.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_diskusage_permanent_directory_delete_with_meow_scheme_reclaims_bytes_and_renders() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_du_del_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let heavy_dir = tmp.join("heavy_dir");
+        std::fs::create_dir_all(heavy_dir.join("nested")).unwrap();
+        std::fs::write(heavy_dir.join("nested/payload.bin"), vec![b'P'; 32_768]).unwrap();
+        std::fs::write(tmp.join("keep.txt"), "stay safe\n").unwrap();
+
+        let mut app = GlyphstApp::new()
+            .edit_scheme_id("meow")
+            .add_plugins((
+                FilesPlugin::default(),
+                EditorPlugin,
+                DiskUsagePlugin::default(),
+            ));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let init_tasks = app.bootstrap(Uri::file(&tmp));
+        app.spawn_tasks(init_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 12).await;
+
+        // Open DiskUsage workbench (`Space d u`)
+        app.handle_key(KeyStroke::parse("space").unwrap());
+        app.handle_key(KeyStroke::char('d'));
+        let open_tasks = app.handle_key(KeyStroke::char('u'));
+        app.spawn_tasks(open_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 16).await;
+        assert_eq!(
+            app.workspace().unwrap().active_view().unwrap().view_type(),
+            "diskusage"
+        );
+
+        // Press `D` (`item.delete`) on `heavy_dir/` -> type `y` + `Enter` in meow single-line prompt
+        let t = app.handle_key(KeyStroke::char('D'));
+        app.spawn_tasks(t, &tx);
+        assert!(matches!(
+            app.render_snapshot(120, 34).minibuffer,
+            MinibufferRenderData::InlinePrompt(_)
+        ));
+        let t = app.handle_key(KeyStroke::char('y'));
+        app.spawn_tasks(t, &tx);
+        let del_tasks = app.handle_key(KeyStroke::parse("enter").unwrap());
+        app.spawn_tasks(del_tasks, &tx);
+        drain_tasks(&mut app, &tx, &mut rx, 16).await;
+
+        // Directory is permanently removed from disk while sibling file stays intact!
+        assert!(!heavy_dir.exists(), "heavy_dir must be permanently deleted");
+        assert!(tmp.join("keep.txt").exists(), "keep.txt must remain intact");
+
+        // Render cleanly onto Ratatui `TestBackend` and verify `heavy_dir` is gone and `keep.txt` remains
+        let snap = app.render_snapshot(120, 34);
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| { render_workspace(f, &snap); }).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("heavy_dir/"), "deleted dir must be gone from UI:\n{screen}");
+        assert!(screen.contains("keep.txt"), "remaining file must stay visible:\n{screen}");
+
+        app.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

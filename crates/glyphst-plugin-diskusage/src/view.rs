@@ -1,4 +1,4 @@
-use crate::scanner::{scan_directory_streaming, ScanOptions, ScanSnapshotMsg};
+use crate::scanner::{scan_directory_streaming_arc, ScanOptions, ScanSnapshotMsg};
 use crate::tree::{
     format_bytes, format_count, DiskNode, DiskSortBy, DiskTree, DiskUsageCache, ExtensionBucket,
     NodeId, SizeMetric,
@@ -11,8 +11,11 @@ use glyphst_sdk::{
     FocusId, KeyContext, LayoutSize, ListRow, OpenTarget, PluginView, RenderCtx, RowElement,
     RowMarkStyle, StyledSpan, TerminalCaps, ThemeToken, UiChild, UiNode, Uri, ViewCtx, ViewMessage,
 };
+use std::cell::{Cell, RefCell};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,8 +40,8 @@ impl DiskLens {
 enum InlinePromptKind {
     Search,
     Filter,
-    TrashConfirm { targets: Vec<(NodeId, Uri, u64)> },
-    DeleteConfirm { targets: Vec<(NodeId, Uri, u64)> },
+    TrashConfirm { targets: Vec<(PathBuf, Uri, u64)> },
+    DeleteConfirm { targets: Vec<(PathBuf, Uri, u64)> },
 }
 
 struct InlinePrompt {
@@ -63,6 +66,58 @@ enum ExplorerRow {
     Extension(ExtensionBucket),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowsCacheKey {
+    tree_version: u64,
+    current_node: NodeId,
+    lens: DiskLens,
+    drilled_ext: Option<String>,
+    metric: SizeMetric,
+    sort_by: DiskSortBy,
+    show_hidden: bool,
+    filter: String,
+}
+
+#[derive(Default)]
+struct RowsCache {
+    key: Option<RowsCacheKey>,
+    rows: Vec<ExplorerRow>,
+    max_row_bytes: u64,
+}
+
+fn cmp_name_ignore_case(a: &str, b: &str) -> CmpOrdering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != CmpOrdering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
+/// Remove paths that are nested inside another path in `paths` so batch deletes never fire
+/// redundant/racy deletes for descendants of an already-targeted directory.
+fn deduplicate_nested_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    paths.dedup();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !kept.iter().any(|anc| p.starts_with(anc)) {
+            kept.push(p);
+        }
+    }
+    kept
+}
+
 /// Reimagined 2-Pane Spatial Disk Usage Workbench (`du:///path`).
 pub struct DiskUsageView {
     root_path: PathBuf,
@@ -72,7 +127,8 @@ pub struct DiskUsageView {
     edit_scheme: String,
     terminal_caps: TerminalCaps,
 
-    tree: DiskTree,
+    tree: Arc<DiskTree>,
+    tree_version: u64,
     current_node: NodeId,
     lens: DiskLens,
     drilled_ext: Option<String>,
@@ -87,19 +143,27 @@ pub struct DiskUsageView {
     elapsed_ms: u64,
     scan_gen: u64,
     active_cancel: Option<glyphst_sdk::CancelFlag>,
+    active_scan_target_path: Option<PathBuf>,
+    snapshot_in_flight: Arc<AtomicBool>,
+    deleted_paths_in_scan: HashSet<PathBuf>,
 
     selected_idx: usize,
-    scroll_offset: usize,
+    scroll_offset: Cell<usize>,
+    last_list_height: Cell<usize>,
     inspector_scroll: usize,
-    inspector_line_count: std::sync::atomic::AtomicUsize,
-    marked: HashSet<NodeId>,
+    inspector_line_count: AtomicUsize,
+    marked: HashSet<PathBuf>,
     visual_mode: Option<VisualMode>,
     filter_query: String,
     search_query: String,
     prompt: Option<InlinePrompt>,
 
-    /// Pending trash/delete ops keyed by VfsOpResult tag -> `(NodeId, PathBuf)`.
-    pending_deletes: HashMap<String, (NodeId, PathBuf)>,
+    /// Cached computed rows & max row bytes for O(1) navigation/renders.
+    rows_cache: RefCell<RowsCache>,
+
+    /// Pending trash/delete ops keyed by VfsOpResult tag -> target path.
+    pending_deletes: HashMap<String, PathBuf>,
+    pending_delete_paths: HashSet<PathBuf>,
     delete_seq: u64,
 
     /// Async text snippet preview for hovered regular files in right-hand inspector.
@@ -127,7 +191,8 @@ impl DiskUsageView {
             cache,
             edit_scheme: edit_scheme.to_string(),
             terminal_caps: ctx.terminal_caps.clone(),
-            tree: DiskTree::new(root_path),
+            tree: Arc::new(DiskTree::new(root_path)),
+            tree_version: 1,
             current_node: NodeId(0),
             lens: DiskLens::Tree,
             drilled_ext: None,
@@ -138,16 +203,22 @@ impl DiskUsageView {
             elapsed_ms: 0,
             scan_gen: 0,
             active_cancel: None,
+            active_scan_target_path: None,
+            snapshot_in_flight: Arc::new(AtomicBool::new(false)),
+            deleted_paths_in_scan: HashSet::new(),
             selected_idx: 0,
-            scroll_offset: 0,
+            scroll_offset: Cell::new(0),
+            last_list_height: Cell::new(20),
             inspector_scroll: 0,
-            inspector_line_count: std::sync::atomic::AtomicUsize::new(0),
+            inspector_line_count: AtomicUsize::new(0),
             marked: HashSet::new(),
             visual_mode: None,
             filter_query: String::new(),
             search_query: String::new(),
             prompt: None,
+            rows_cache: RefCell::new(RowsCache::default()),
             pending_deletes: HashMap::new(),
+            pending_delete_paths: HashSet::new(),
             delete_seq: 0,
             preview_gen: 0,
             preview_uri: None,
@@ -166,9 +237,17 @@ impl DiskUsageView {
         let scan_root = target_node
             .map(|nid| self.tree.path_of(nid))
             .unwrap_or_else(|| self.root_path.clone());
+        self.active_scan_target_path = target_node.map(|_| scan_root.clone());
+        if target_node.is_none() {
+            self.deleted_paths_in_scan.clear();
+        }
+
+        let in_flight = Arc::new(AtomicBool::new(false));
+        self.snapshot_in_flight = Arc::clone(&in_flight);
+
         let opts = ScanOptions {
             same_filesystem: self.same_filesystem,
-            publish_interval: Duration::from_millis(90),
+            publish_interval: Duration::from_millis(120),
         };
         let title = format!(
             "Disk usage: {}",
@@ -208,13 +287,14 @@ impl DiskUsageView {
                     let root_for_task = scan_root.clone();
                     let scan_cancel = combined.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        scan_directory_streaming(
+                        scan_directory_streaming_arc(
                             root_for_task,
                             generation,
                             target_node,
                             opts,
                             &scan_cancel,
                             Some(&sender),
+                            Some(&in_flight),
                         )
                     })
                     .await;
@@ -248,8 +328,45 @@ impl DiskUsageView {
         self.filter_query.to_ascii_lowercase()
     }
 
-    fn visible_rows(&self) -> Vec<ExplorerRow> {
-        let filter = self.effective_filter();
+    fn current_cache_key(&self) -> RowsCacheKey {
+        RowsCacheKey {
+            tree_version: self.tree_version,
+            current_node: self.current_node,
+            lens: self.lens,
+            drilled_ext: self.drilled_ext.clone(),
+            metric: self.metric,
+            sort_by: self.sort_by,
+            show_hidden: self.show_hidden,
+            filter: self.effective_filter(),
+        }
+    }
+
+    fn ensure_rows_cache(&self) {
+        let key = self.current_cache_key();
+        if self.rows_cache.borrow().key.as_ref() == Some(&key) {
+            return;
+        }
+        let rows = self.compute_visible_rows(&key.filter);
+        let max_row_bytes = rows
+            .iter()
+            .map(|r| match r {
+                ExplorerRow::Node(nid) => self
+                    .tree
+                    .node(*nid)
+                    .map(|n| n.bytes(self.metric))
+                    .unwrap_or(0),
+                ExplorerRow::Extension(b) => b.bytes,
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut cache = self.rows_cache.borrow_mut();
+        cache.key = Some(key);
+        cache.rows = rows;
+        cache.max_row_bytes = max_row_bytes;
+    }
+
+    fn compute_visible_rows(&self, filter: &str) -> Vec<ExplorerRow> {
         match self.lens {
             DiskLens::Tree => {
                 let Some(cur) = self.tree.node(self.current_node) else {
@@ -266,7 +383,7 @@ impl DiskUsageView {
                         if !self.show_hidden && n.is_hidden {
                             return false;
                         }
-                        if !filter.is_empty() && !n.name.to_ascii_lowercase().contains(&filter) {
+                        if !filter.is_empty() && !n.name.to_ascii_lowercase().contains(filter) {
                             return false;
                         }
                         true
@@ -275,25 +392,26 @@ impl DiskUsageView {
                 let metric = self.metric;
                 let sort_by = self.sort_by;
                 ids.sort_by(|&a, &b| {
-                    let na = &self.tree.nodes[a.0];
-                    let nb = &self.tree.nodes[b.0];
+                    let Some(na) = self.tree.node(a) else {
+                        return CmpOrdering::Equal;
+                    };
+                    let Some(nb) = self.tree.node(b) else {
+                        return CmpOrdering::Equal;
+                    };
                     match sort_by {
                         DiskSortBy::SizeDesc => nb
                             .bytes(metric)
                             .cmp(&na.bytes(metric))
-                            .then_with(|| na.name.to_lowercase().cmp(&nb.name.to_lowercase())),
+                            .then_with(|| cmp_name_ignore_case(&na.name, &nb.name)),
                         DiskSortBy::SizeAsc => na
                             .bytes(metric)
                             .cmp(&nb.bytes(metric))
-                            .then_with(|| na.name.to_lowercase().cmp(&nb.name.to_lowercase())),
+                            .then_with(|| cmp_name_ignore_case(&na.name, &nb.name)),
                         DiskSortBy::ItemsDesc => nb
                             .total_items()
                             .cmp(&na.total_items())
                             .then_with(|| nb.bytes(metric).cmp(&na.bytes(metric))),
-                        DiskSortBy::NameAsc => na
-                            .name
-                            .to_lowercase()
-                            .cmp(&nb.name.to_lowercase()),
+                        DiskSortBy::NameAsc => cmp_name_ignore_case(&na.name, &nb.name),
                         DiskSortBy::ModifiedDesc => nb
                             .modified_secs
                             .cmp(&na.modified_secs)
@@ -318,7 +436,7 @@ impl DiskUsageView {
                         self.tree
                             .relative_path_from(self.current_node, *nid)
                             .to_ascii_lowercase()
-                            .contains(&filter)
+                            .contains(filter)
                     })
                     .map(|(nid, _)| ExplorerRow::Node(nid))
                     .collect()
@@ -341,7 +459,7 @@ impl DiskUsageView {
                                 self.tree
                                     .relative_path_from(self.current_node, *nid)
                                     .to_ascii_lowercase()
-                                    .contains(&filter)
+                                    .contains(filter)
                             })
                             .map(ExplorerRow::Node)
                             .collect()
@@ -352,7 +470,7 @@ impl DiskUsageView {
                     buckets
                         .into_iter()
                         .filter(|b| {
-                            filter.is_empty() || b.label.to_ascii_lowercase().contains(&filter)
+                            filter.is_empty() || b.label.to_ascii_lowercase().contains(filter)
                         })
                         .map(ExplorerRow::Extension)
                         .collect()
@@ -361,9 +479,17 @@ impl DiskUsageView {
         }
     }
 
+    fn visible_row_count(&self) -> usize {
+        self.ensure_rows_cache();
+        self.rows_cache.borrow().rows.len()
+    }
+
     fn hovered_row(&self) -> Option<ExplorerRow> {
-        let rows = self.visible_rows();
-        rows.get(self.selected_idx.min(rows.len().saturating_sub(1)))
+        self.ensure_rows_cache();
+        let cache = self.rows_cache.borrow();
+        cache
+            .rows
+            .get(self.selected_idx.min(cache.rows.len().saturating_sub(1)))
             .cloned()
     }
 
@@ -374,30 +500,50 @@ impl DiskUsageView {
         }
     }
 
+    fn sync_scroll_for_height(&self, total_rows: usize, list_height: usize) -> usize {
+        let h = list_height.max(1);
+        if total_rows == 0 {
+            self.scroll_offset.set(0);
+            return 0;
+        }
+        let sel = self.selected_idx.min(total_rows - 1);
+        let mut off = self.scroll_offset.get().min(total_rows.saturating_sub(1));
+        if sel < off {
+            off = sel;
+        } else if sel >= off + h {
+            off = sel + 1 - h;
+        }
+        let max_off = total_rows.saturating_sub(h);
+        off = off.min(max_off);
+        self.scroll_offset.set(off);
+        off
+    }
+
     fn clamp_selection(&mut self) {
-        let len = self.visible_rows().len();
+        let len = self.visible_row_count();
         if len == 0 {
             self.selected_idx = 0;
-            self.scroll_offset = 0;
+            self.scroll_offset.set(0);
             self.visual_mode = None;
         } else {
             self.selected_idx = self.selected_idx.min(len - 1);
-            if self.selected_idx < self.scroll_offset {
-                self.scroll_offset = self.selected_idx;
-            }
+            let h = self.last_list_height.get();
+            self.sync_scroll_for_height(len, h);
         }
     }
 
-    fn effective_marked_nodes(&self) -> HashSet<NodeId> {
+    fn effective_marked_paths(&self) -> HashSet<PathBuf> {
         let mut set = self.marked.clone();
         if let Some(VisualMode::Select { anchor }) = self.visual_mode {
-            let rows = self.visible_rows();
+            self.ensure_rows_cache();
+            let cache = self.rows_cache.borrow();
+            let rows = &cache.rows;
             if !rows.is_empty() {
                 let lo = anchor.min(self.selected_idx).min(rows.len() - 1);
                 let hi = anchor.max(self.selected_idx).min(rows.len() - 1);
                 for r in &rows[lo..=hi] {
                     if let ExplorerRow::Node(nid) = r {
-                        set.insert(*nid);
+                        set.insert(self.tree.path_of(*nid));
                     }
                 }
             }
@@ -407,27 +553,37 @@ impl DiskUsageView {
 
     fn commit_visual_mode(&mut self) {
         if self.visual_mode.is_some() {
-            self.marked = self.effective_marked_nodes();
+            self.marked = self.effective_marked_paths();
             self.visual_mode = None;
         }
     }
 
-    fn target_nodes_for_delete(&mut self) -> Vec<(NodeId, Uri, u64)> {
+    fn target_nodes_for_delete(&mut self) -> Vec<(PathBuf, Uri, u64)> {
         self.commit_visual_mode();
-        let ids: Vec<NodeId> = if !self.marked.is_empty() {
-            let mut v: Vec<NodeId> = self.marked.iter().copied().collect();
-            v.sort_by_key(|n| n.0);
-            v
+        let raw_paths: Vec<PathBuf> = if !self.marked.is_empty() {
+            self.marked.iter().cloned().collect()
         } else if let Some(nid) = self.hovered_node_id() {
-            vec![nid]
+            vec![self.tree.path_of(nid)]
         } else {
             Vec::new()
         };
-        ids.into_iter()
-            .filter_map(|nid| {
-                let n = self.tree.node(nid)?;
-                let uri = Uri::file(self.tree.path_of(nid));
-                Some((nid, uri, n.bytes(self.metric)))
+
+        let filtered: Vec<PathBuf> = raw_paths
+            .into_iter()
+            .filter(|p| p != &self.tree.root_path && !self.pending_delete_paths.contains(p))
+            .collect();
+
+        deduplicate_nested_paths(filtered)
+            .into_iter()
+            .map(|path| {
+                let bytes = self
+                    .tree
+                    .find_node_by_path(&path)
+                    .and_then(|nid| self.tree.node(nid))
+                    .map(|n| n.bytes(self.metric))
+                    .unwrap_or(0);
+                let uri = Uri::file(&path);
+                (path, uri, bytes)
             })
             .collect()
     }
@@ -439,6 +595,8 @@ impl DiskUsageView {
             return;
         };
         let Some(node) = self.tree.node(nid) else {
+            self.preview_uri = None;
+            self.preview_lines.clear();
             return;
         };
         if node.is_dir {
@@ -446,7 +604,13 @@ impl DiskUsageView {
             self.preview_lines.clear();
             return;
         }
-        let uri = Uri::file(self.tree.path_of(nid));
+        let path = self.tree.path_of(nid);
+        if self.pending_delete_paths.contains(&path) {
+            self.preview_uri = None;
+            self.preview_lines.clear();
+            return;
+        }
+        let uri = Uri::file(path);
         if self.preview_uri.as_ref() == Some(&uri) {
             return;
         }
@@ -480,13 +644,14 @@ impl DiskUsageView {
     }
 
     fn move_cursor(&mut self, delta: isize, ctx: &mut ViewCtx) {
-        let len = self.visible_rows().len();
+        let len = self.visible_row_count();
         if len == 0 {
             return;
         }
         let next = (self.selected_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
         if next != self.selected_idx {
             self.selected_idx = next;
+            self.sync_scroll_for_height(len, self.last_list_height.get());
             self.inspector_scroll = 0;
             self.trigger_file_preview(ctx);
         }
@@ -503,18 +668,24 @@ impl DiskUsageView {
             return;
         }
         let q = self.search_query.to_ascii_lowercase();
-        let rows = self.visible_rows();
-        let matches: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, r)| {
-                let text = match r {
-                    ExplorerRow::Node(nid) => self.tree.relative_path_from(self.current_node, *nid),
-                    ExplorerRow::Extension(b) => b.label.clone(),
-                };
-                text.to_ascii_lowercase().contains(&q).then_some(idx)
-            })
-            .collect();
+        self.ensure_rows_cache();
+        let matches: Vec<usize> = {
+            let cache = self.rows_cache.borrow();
+            cache
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| {
+                    let text = match r {
+                        ExplorerRow::Node(nid) => {
+                            self.tree.relative_path_from(self.current_node, *nid)
+                        }
+                        ExplorerRow::Extension(b) => b.label.clone(),
+                    };
+                    text.to_ascii_lowercase().contains(&q).then_some(idx)
+                })
+                .collect()
+        };
         if matches.is_empty() {
             ctx.set_status(format!("Pattern not found: {}", self.search_query));
             return;
@@ -531,9 +702,11 @@ impl DiskUsageView {
                 .copied()
                 .rev()
                 .find(|&i| i < self.selected_idx)
-                .unwrap_or(*matches.last().unwrap())
+                .unwrap_or(matches[matches.len() - 1])
         };
         self.selected_idx = next;
+        let len = self.visible_row_count();
+        self.sync_scroll_for_height(len, self.last_list_height.get());
         self.trigger_file_preview(ctx);
     }
 
@@ -549,7 +722,7 @@ impl DiskUsageView {
         }
     }
 
-    fn render_summary_header(&self, width: u16) -> UiNode {
+    fn render_summary_header(&self, width: u16, rows: &[ExplorerRow]) -> UiNode {
         let cur_node = self.tree.node(self.current_node);
         let cur_path = self.tree.path_of(self.current_node);
         let cur_bytes = cur_node.map(|n| n.bytes(self.metric)).unwrap_or(0);
@@ -607,8 +780,18 @@ impl DiskUsageView {
                     .fg(ThemeToken::StatusError),
             );
         }
+        if !self.pending_delete_paths.is_empty() {
+            row1.push(
+                StyledSpan::plain(format!(
+                    " · deleting {}",
+                    self.pending_delete_paths.len()
+                ))
+                .fg(ThemeToken::StatusWarning)
+                .bold(),
+            );
+        }
 
-        // Row 2: Color-segmented stacked composition bar of top 5 consumers
+        // Row 2: Color-segmented stacked composition bar of top 5 consumers (zero-allocation top-5!)
         let palette = [
             ThemeToken::StatusError,
             ThemeToken::StatusWarning,
@@ -619,23 +802,30 @@ impl DiskUsageView {
         let bar_w = (width.saturating_sub(4) as usize).clamp(16, 120);
         let mut row2 = vec![StyledSpan::plain(" ")];
         if cur_bytes > 0 {
-            let mut top: Vec<(String, u64)> = cur_node
-                .map(|n| {
-                    n.children
-                        .iter()
-                        .filter_map(|&cid| self.tree.node(cid))
-                        .filter(|c| self.show_hidden || !c.is_hidden)
-                        .map(|c| (c.name.clone(), c.bytes(self.metric)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            top.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut top5 = [0u64; 5];
+            if let Some(n) = cur_node {
+                for &cid in &n.children {
+                    if let Some(c) = self.tree.node(cid)
+                        && (self.show_hidden || !c.is_hidden)
+                    {
+                        let sz = c.bytes(self.metric);
+                        if sz > top5[4] {
+                            top5[4] = sz;
+                            let mut j = 4;
+                            while j > 0 && top5[j] > top5[j - 1] {
+                                top5.swap(j, j - 1);
+                                j -= 1;
+                            }
+                        }
+                    }
+                }
+            }
             let mut used_cells = 0usize;
-            for (idx, (_, sz)) in top.iter().take(palette.len()).enumerate() {
-                if *sz == 0 {
+            for (idx, sz) in top5.into_iter().enumerate() {
+                if sz == 0 {
                     continue;
                 }
-                let share = (*sz as f64 / cur_bytes as f64).clamp(0.0, 1.0);
+                let share = (sz as f64 / cur_bytes as f64).clamp(0.0, 1.0);
                 let cells = ((share * bar_w as f64).round() as usize)
                     .max(usize::from(share >= 0.015))
                     .min(bar_w.saturating_sub(used_cells));
@@ -686,22 +876,19 @@ impl DiskUsageView {
             StyledSpan::plain(format!("   Sort: {}", self.sort_by.label()))
                 .fg(ThemeToken::FgMuted),
         );
-        let eff_marked = self.effective_marked_nodes();
-        if !eff_marked.is_empty() {
-            let marked_bytes: u64 = eff_marked
-                .iter()
-                .filter_map(|&nid| self.tree.node(nid))
-                .map(|n| n.bytes(self.metric))
-                .sum();
-            row3.push(
-                StyledSpan::plain(format!(
-                    "   Marked: {} ({})",
-                    eff_marked.len(),
-                    format_bytes(marked_bytes)
-                ))
-                .fg(ThemeToken::ModeVisual)
-                .bold(),
-            );
+        if !self.marked.is_empty() || self.visual_mode.is_some() {
+            let (marked_count, marked_bytes) = self.marked_summary(rows);
+            if marked_count > 0 {
+                row3.push(
+                    StyledSpan::plain(format!(
+                        "   Marked: {} ({})",
+                        marked_count,
+                        format_bytes(marked_bytes)
+                    ))
+                    .fg(ThemeToken::ModeVisual)
+                    .bold(),
+                );
+            }
         }
         if !self.filter_query.is_empty() {
             row3.push(
@@ -720,28 +907,54 @@ impl DiskUsageView {
         }
     }
 
-    fn render_explorer(&self, rows: &[ExplorerRow], focused: bool) -> UiNode {
+    fn marked_summary(&self, rows: &[ExplorerRow]) -> (usize, u64) {
+        let mut counted: HashSet<PathBuf> = HashSet::new();
+        let mut total_bytes = 0u64;
+
+        // First count any visual-selection range directly via `rows` (O(range)).
+        if let Some(VisualMode::Select { anchor }) = self.visual_mode
+            && !rows.is_empty()
+        {
+            let lo = anchor.min(self.selected_idx).min(rows.len() - 1);
+            let hi = anchor.max(self.selected_idx).min(rows.len() - 1);
+            for r in &rows[lo..=hi] {
+                if let ExplorerRow::Node(nid) = r
+                    && let Some(n) = self.tree.node(*nid)
+                {
+                    let p = self.tree.path_of(*nid);
+                    if counted.insert(p) {
+                        total_bytes = total_bytes.saturating_add(n.bytes(self.metric));
+                    }
+                }
+            }
+        }
+
+        for p in &self.marked {
+            if counted.insert(p.clone())
+                && let Some(nid) = self.tree.find_node_by_path(p)
+                && let Some(n) = self.tree.node(nid)
+            {
+                total_bytes = total_bytes.saturating_add(n.bytes(self.metric));
+            }
+        }
+        (counted.len(), total_bytes)
+    }
+
+    fn render_explorer(
+        &self,
+        rows: &[ExplorerRow],
+        max_row_bytes: u64,
+        scroll: usize,
+        list_height: usize,
+        focused: bool,
+    ) -> UiNode {
         let cur_bytes = self
             .tree
             .node(self.current_node)
             .map(|n| n.bytes(self.metric))
             .unwrap_or(0)
             .max(1);
-        let max_row_bytes: u64 = rows
-            .iter()
-            .map(|r| match r {
-                ExplorerRow::Node(nid) => self
-                    .tree
-                    .node(*nid)
-                    .map(|n| n.bytes(self.metric))
-                    .unwrap_or(0),
-                ExplorerRow::Extension(b) => b.bytes,
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
 
-        let eff_marked = self.effective_marked_nodes();
         let visual_range = match self.visual_mode {
             Some(VisualMode::Select { anchor }) if !rows.is_empty() => Some((
                 anchor.min(self.selected_idx).min(rows.len() - 1),
@@ -750,14 +963,22 @@ impl DiskUsageView {
             _ => None,
         };
 
-        let list_rows: Vec<ListRow> = rows
+        let end = (scroll + list_height.max(1)).min(rows.len());
+        let visible_slice = if scroll < end {
+            &rows[scroll..end]
+        } else {
+            &[]
+        };
+
+        let list_rows: Vec<ListRow> = visible_slice
             .iter()
             .enumerate()
-            .map(|(idx, r)| {
+            .filter_map(|(rel_idx, r)| {
+                let idx = scroll + rel_idx;
                 let selected = idx == self.selected_idx;
                 match r {
                     ExplorerRow::Node(nid) => {
-                        let node = &self.tree.nodes[nid.0];
+                        let node = self.tree.node(*nid)?;
                         let sz = node.bytes(self.metric);
                         let denom = if self.lens == DiskLens::Tree {
                             cur_bytes
@@ -783,11 +1004,20 @@ impl DiskUsageView {
                                 self.tree.relative_path_from(self.current_node, *nid)
                             }
                         };
+                        let need_path =
+                            !self.marked.is_empty() || !self.pending_delete_paths.is_empty();
+                        let node_path = need_path.then(|| self.tree.path_of(*nid));
+                        let is_deleting = node_path
+                            .as_ref()
+                            .is_some_and(|p| self.pending_delete_paths.contains(p));
+
                         let mut elems = vec![
                             RowElement::Icon {
                                 glyph: icon,
                                 fg: Some(
-                                    if node.is_dir {
+                                    if is_deleting {
+                                        ThemeToken::FgMuted
+                                    } else if node.is_dir {
                                         ThemeToken::AccentPrimary
                                     } else {
                                         ThemeToken::FgSecondary
@@ -795,14 +1025,21 @@ impl DiskUsageView {
                                     .into(),
                                 ),
                             },
-                            RowElement::Text(StyledSpan::plain(label).fg(if node.is_dir {
+                            RowElement::Text(StyledSpan::plain(label).fg(if is_deleting {
+                                ThemeToken::FgMuted
+                            } else if node.is_dir {
                                 ThemeToken::AccentPrimary
                             } else {
                                 ThemeToken::FgPrimary
                             })),
                             RowElement::Spacer,
                         ];
-                        if node.is_dir && node.total_items() > 0 {
+                        if is_deleting {
+                            elems.push(RowElement::Badge(Badge::new(
+                                "deleting…",
+                                ThemeToken::StatusWarning,
+                            )));
+                        } else if node.is_dir && node.total_items() > 0 {
                             elems.push(RowElement::Badge(Badge::new(
                                 format!("{}i", format_count(node.total_items())),
                                 ThemeToken::FgMuted,
@@ -827,18 +1064,23 @@ impl DiskUsageView {
                             && idx <= hi
                         {
                             RowMarkStyle::VisualSelect
-                        } else if eff_marked.contains(nid) {
+                        } else if node_path
+                            .as_ref()
+                            .is_some_and(|p| self.marked.contains(p))
+                        {
                             RowMarkStyle::Marked
                         } else {
                             RowMarkStyle::None
                         };
-                        ListRow::from_elements(
-                            format!("du-node-{}", nid.0),
-                            elems,
-                            selected,
-                            mark_style != RowMarkStyle::None,
+                        Some(
+                            ListRow::from_elements(
+                                format!("du-node-{}", nid.0),
+                                elems,
+                                selected,
+                                mark_style != RowMarkStyle::None,
+                            )
+                            .with_mark_style(mark_style),
                         )
-                        .with_mark_style(mark_style)
                     }
                     ExplorerRow::Extension(bucket) => {
                         let ratio = (bucket.bytes as f64 / cur_bytes as f64).clamp(0.0, 1.0) as f32;
@@ -872,12 +1114,12 @@ impl DiskUsageView {
                                     .bold(),
                             ),
                         ];
-                        ListRow::from_elements(
+                        Some(ListRow::from_elements(
                             format!("du-ext-{}", bucket.key),
                             elems,
                             selected,
                             false,
-                        )
+                        ))
                     }
                 }
             })
@@ -889,9 +1131,10 @@ impl DiskUsageView {
             "Empty directory (no matching entries)".to_string()
         };
 
+        // Pre-sliced to the exact visible window so rendering stays O(viewport_height).
         UiNode::VirtualList {
             items: list_rows,
-            scroll_offset: self.scroll_offset,
+            scroll_offset: 0,
             active: focused,
             empty_text,
             bg: Some(ThemeToken::BgCanvas.into()),
@@ -928,7 +1171,16 @@ impl DiskUsageView {
                 ]);
             }
             Some(ExplorerRow::Node(nid)) => {
-                let node = &self.tree.nodes[nid.0];
+                let Some(node) = self.tree.node(*nid) else {
+                    return UiNode::RichText {
+                        lines,
+                        scroll_offset: 0,
+                        wrap: false,
+                        bg: Some(ThemeToken::BgPanel.into()),
+                        border: None,
+                        title: None,
+                    };
+                };
                 let full_path = self.tree.path_of(*nid);
                 let sz = node.bytes(self.metric);
                 let pct_cur = sz as f64 / cur_bytes as f64 * 100.0;
@@ -948,6 +1200,13 @@ impl DiskUsageView {
                     StyledSpan::plain(format!(" {}", full_path.display()))
                         .fg(ThemeToken::FgMuted),
                 ]);
+                if self.pending_delete_paths.contains(&full_path) {
+                    lines.push(vec![
+                        StyledSpan::plain(" Status     : Deleting in background…")
+                            .fg(ThemeToken::StatusWarning)
+                            .bold(),
+                    ]);
+                }
                 lines.push(vec![
                     StyledSpan::plain(" ────────────────────────────────────────")
                         .fg(ThemeToken::BorderSubtle),
@@ -1000,9 +1259,17 @@ impl DiskUsageView {
                         .filter_map(|&c| self.tree.node(c))
                         .filter(|c| self.show_hidden || !c.is_hidden)
                         .collect();
-                    kids.sort_by_key(|a| std::cmp::Reverse(a.bytes(self.metric)));
+                    let top_n = 12usize;
+                    if kids.len() > top_n {
+                        let metric = self.metric;
+                        kids.select_nth_unstable_by(top_n, |a, b| {
+                            b.bytes(metric).cmp(&a.bytes(metric))
+                        });
+                        kids.truncate(top_n);
+                    }
+                    kids.sort_by_key(|a| Reverse(a.bytes(self.metric)));
                     let denom = sz.max(1);
-                    for child in kids.into_iter().take(12) {
+                    for child in kids {
                         let csz = child.bytes(self.metric);
                         let ratio = (csz as f64 / denom as f64).clamp(0.0, 1.0) as f32;
                         let filled = (ratio * 8.0).round() as usize;
@@ -1029,8 +1296,10 @@ impl DiskUsageView {
                         ]);
                     }
 
+                    // O(1) pre-rolled largest file in subtree (zero traversal!)
                     if let Some((big_id, big_sz)) =
-                        self.tree.largest_files(*nid, self.show_hidden, self.metric, 1).first()
+                        self.tree
+                            .largest_file_in_subtree(*nid, self.show_hidden, self.metric)
                     {
                         lines.push(Vec::new());
                         lines.push(vec![
@@ -1041,8 +1310,8 @@ impl DiskUsageView {
                         lines.push(vec![
                             StyledSpan::plain(format!(
                                 " {}  {}",
-                                format_bytes(*big_sz),
-                                self.tree.relative_path_from(*nid, *big_id)
+                                format_bytes(big_sz),
+                                self.tree.relative_path_from(*nid, big_id)
                             ))
                             .fg(ThemeToken::FgPrimary),
                         ]);
@@ -1077,15 +1346,21 @@ impl DiskUsageView {
 
                 lines.push(Vec::new());
                 lines.push(vec![
-                    StyledSpan::plain(" Enter/l: drill · h: up · o: split Files · d: trash · D: delete · R: rescan")
-                        .fg(ThemeToken::FgMuted),
+                    StyledSpan::plain(
+                        " Enter/l: drill · h: up · o: split Files · d: trash · D: delete · R: rescan",
+                    )
+                    .fg(ThemeToken::FgMuted),
                 ]);
             }
             Some(ExplorerRow::Extension(bucket)) => {
                 lines.push(vec![
-                    StyledSpan::plain(format!(" {} {}", glyphs::PIE_CHART.resolve(self.terminal_caps.nerd_icons), bucket.label))
-                        .fg(ThemeToken::AccentSecondary)
-                        .bold(),
+                    StyledSpan::plain(format!(
+                        " {} {}",
+                        glyphs::PIE_CHART.resolve(self.terminal_caps.nerd_icons),
+                        bucket.label
+                    ))
+                    .fg(ThemeToken::AccentSecondary)
+                    .bold(),
                 ]);
                 lines.push(vec![
                     StyledSpan::plain(format!(
@@ -1126,8 +1401,7 @@ impl DiskUsageView {
         }
 
         let total = lines.len();
-        self.inspector_line_count
-            .store(total, std::sync::atomic::Ordering::Relaxed);
+        self.inspector_line_count.store(total, Ordering::Relaxed);
         let scroll = self.inspector_scroll.min(total.saturating_sub(1));
         UiNode::RichText {
             lines,
@@ -1136,6 +1410,18 @@ impl DiskUsageView {
             bg: Some(ThemeToken::BgPanel.into()),
             border: None,
             title: None,
+        }
+    }
+
+    fn cancel_subtree_scan_if_affected(&mut self, deleted_path: &Path) {
+        if let Some(ref target_path) = self.active_scan_target_path
+            && (target_path.starts_with(deleted_path) || deleted_path.starts_with(target_path))
+        {
+            if let Some(cancel) = self.active_cancel.take() {
+                cancel.cancel();
+            }
+            self.active_scan_target_path = None;
+            self.scanning = false;
         }
     }
 }
@@ -1176,9 +1462,9 @@ impl PluginView for DiskUsageView {
     }
 
     fn selected_item_uris(&self) -> Vec<Uri> {
-        self.effective_marked_nodes()
+        self.effective_marked_paths()
             .into_iter()
-            .map(|nid| Uri::file(self.tree.path_of(nid)))
+            .map(Uri::file)
             .collect()
     }
 
@@ -1213,18 +1499,18 @@ impl PluginView for DiskUsageView {
     }
 
     fn pane_status_right(&self) -> Option<String> {
-        let rows = self.visible_rows();
+        let len = self.visible_row_count();
         let cur_sz = self
             .tree
             .node(self.current_node)
             .map(|n| format_bytes(n.bytes(self.metric)))
             .unwrap_or_else(|| "0 B".into());
-        let pos = if rows.is_empty() {
+        let pos = if len == 0 {
             0
         } else {
-            self.selected_idx.min(rows.len() - 1) + 1
+            self.selected_idx.min(len - 1) + 1
         };
-        Some(format!("{cur_sz} · {pos}/{}", rows.len()))
+        Some(format!("{cur_sz} · {pos}/{len}"))
     }
 
     fn inline_minibuffer_render(&self, focused: bool) -> Option<EditorRenderData> {
@@ -1250,13 +1536,21 @@ impl PluginView for DiskUsageView {
     }
 
     fn render(&self, ctx: &RenderCtx) -> UiNode {
-        let rows = self.visible_rows();
-        let hovered = rows
-            .get(self.selected_idx.min(rows.len().saturating_sub(1)))
-            .cloned();
-        let header = self.render_summary_header(ctx.viewport_width);
-        let left = self.render_explorer(&rows, ctx.focused).with_scroll_id("explorer");
-        let right = self.render_inspector(hovered.as_ref()).with_scroll_id("inspector");
+        let list_h = ctx.viewport_height.saturating_sub(3).max(1) as usize;
+        self.last_list_height.set(list_h);
+
+        self.ensure_rows_cache();
+        let cache = self.rows_cache.borrow();
+        let rows = &cache.rows;
+        let max_row_bytes = cache.max_row_bytes;
+        let scroll = self.sync_scroll_for_height(rows.len(), list_h);
+        let hovered = rows.get(self.selected_idx.min(rows.len().saturating_sub(1)));
+
+        let header = self.render_summary_header(ctx.viewport_width, rows);
+        let left = self
+            .render_explorer(rows, max_row_bytes, scroll, list_h, ctx.focused)
+            .with_scroll_id("explorer");
+        let right = self.render_inspector(hovered).with_scroll_id("inspector");
 
         let body = if ctx.viewport_width >= 70 {
             UiNode::Split {
@@ -1301,23 +1595,28 @@ impl PluginView for DiskUsageView {
                 ActionResult::Handled
             }
             universal::NAV_PAGE_DOWN => {
-                self.move_cursor(12, ctx);
+                let page = (self.last_list_height.get() / 2).max(6) as isize;
+                self.move_cursor(page, ctx);
                 ActionResult::Handled
             }
             universal::NAV_PAGE_UP => {
-                self.move_cursor(-12, ctx);
+                let page = (self.last_list_height.get() / 2).max(6) as isize;
+                self.move_cursor(-page, ctx);
                 ActionResult::Handled
             }
             universal::NAV_TOP => {
                 self.selected_idx = 0;
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
+                self.inspector_scroll = 0;
                 self.trigger_file_preview(ctx);
                 ActionResult::Handled
             }
             universal::NAV_BOTTOM => {
-                let len = self.visible_rows().len();
+                let len = self.visible_row_count();
                 if len > 0 {
                     self.selected_idx = len - 1;
+                    self.sync_scroll_for_height(len, self.last_list_height.get());
+                    self.inspector_scroll = 0;
                     self.trigger_file_preview(ctx);
                 }
                 ActionResult::Handled
@@ -1326,7 +1625,7 @@ impl PluginView for DiskUsageView {
                 if self.lens == DiskLens::ByType && self.drilled_ext.is_some() {
                     self.drilled_ext = None;
                     self.selected_idx = 0;
-                    self.scroll_offset = 0;
+                    self.scroll_offset.set(0);
                     return ActionResult::Handled;
                 }
                 if let Some(parent) = self.tree.node(self.current_node).and_then(|n| n.parent) {
@@ -1334,12 +1633,20 @@ impl PluginView for DiskUsageView {
                     self.current_node = parent;
                     self.filter_query.clear();
                     self.visual_mode = None;
-                    let rows = self.visible_rows();
-                    self.selected_idx = rows
-                        .iter()
-                        .position(|r| matches!(r, ExplorerRow::Node(id) if *id == prev))
-                        .unwrap_or(0);
-                    self.scroll_offset = self.selected_idx.saturating_sub(3);
+                    self.ensure_rows_cache();
+                    let (pos, len) = {
+                        let cache = self.rows_cache.borrow();
+                        let pos = cache
+                            .rows
+                            .iter()
+                            .position(|r| matches!(r, ExplorerRow::Node(id) if *id == prev))
+                            .unwrap_or(0);
+                        (pos, cache.rows.len())
+                    };
+                    self.selected_idx = pos;
+                    self.scroll_offset.set(pos.saturating_sub(3));
+                    self.sync_scroll_for_height(len, self.last_list_height.get());
+                    self.inspector_scroll = 0;
                     self.trigger_file_preview(ctx);
                 }
                 ActionResult::Handled
@@ -1360,7 +1667,8 @@ impl PluginView for DiskUsageView {
                             self.filter_query.clear();
                             self.visual_mode = None;
                             self.selected_idx = 0;
-                            self.scroll_offset = 0;
+                            self.scroll_offset.set(0);
+                            self.inspector_scroll = 0;
                             self.trigger_file_preview(ctx);
                         } else {
                             let uri = Uri::file(self.tree.path_of(nid));
@@ -1370,7 +1678,8 @@ impl PluginView for DiskUsageView {
                     Some(ExplorerRow::Extension(bucket)) => {
                         self.drilled_ext = Some(bucket.key);
                         self.selected_idx = 0;
-                        self.scroll_offset = 0;
+                        self.scroll_offset.set(0);
+                        self.inspector_scroll = 0;
                         self.trigger_file_preview(ctx);
                     }
                     None => {}
@@ -1402,7 +1711,8 @@ impl PluginView for DiskUsageView {
                 self.lens = DiskLens::Tree;
                 self.drilled_ext = None;
                 self.selected_idx = 0;
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
+                self.inspector_scroll = 0;
                 self.trigger_file_preview(ctx);
                 ActionResult::Handled
             }
@@ -1410,7 +1720,8 @@ impl PluginView for DiskUsageView {
                 self.lens = DiskLens::LargestFiles;
                 self.drilled_ext = None;
                 self.selected_idx = 0;
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
+                self.inspector_scroll = 0;
                 self.trigger_file_preview(ctx);
                 ActionResult::Handled
             }
@@ -1418,7 +1729,8 @@ impl PluginView for DiskUsageView {
                 self.lens = DiskLens::ByType;
                 self.drilled_ext = None;
                 self.selected_idx = 0;
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
+                self.inspector_scroll = 0;
                 ActionResult::Handled
             }
             actions::CYCLE_SORT => {
@@ -1465,6 +1777,7 @@ impl PluginView for DiskUsageView {
             actions::CANCEL_SCAN => {
                 if let Some(cancel) = self.active_cancel.take() {
                     cancel.cancel();
+                    self.active_scan_target_path = None;
                     self.scanning = false;
                     self.cancelled = true;
                     ctx.set_status("Disk usage scan cancelled");
@@ -1473,18 +1786,29 @@ impl PluginView for DiskUsageView {
             }
             universal::SELECT_TOGGLE => {
                 if let Some(nid) = self.hovered_node_id() {
-                    if !self.marked.remove(&nid) {
-                        self.marked.insert(nid);
+                    let path = self.tree.path_of(nid);
+                    if !self.marked.remove(&path) {
+                        self.marked.insert(path);
                     }
                     self.move_cursor(1, ctx);
                 }
                 ActionResult::Handled
             }
             universal::SELECT_ALL => {
-                for r in self.visible_rows() {
-                    if let ExplorerRow::Node(nid) = r {
-                        self.marked.insert(nid);
-                    }
+                self.ensure_rows_cache();
+                let paths: Vec<PathBuf> = {
+                    let cache = self.rows_cache.borrow();
+                    cache
+                        .rows
+                        .iter()
+                        .filter_map(|r| match r {
+                            ExplorerRow::Node(nid) => Some(self.tree.path_of(*nid)),
+                            ExplorerRow::Extension(_) => None,
+                        })
+                        .collect()
+                };
+                for p in paths {
+                    self.marked.insert(p);
                 }
                 ActionResult::Handled
             }
@@ -1520,6 +1844,9 @@ impl PluginView for DiskUsageView {
             universal::ITEM_TRASH => {
                 let targets = self.target_nodes_for_delete();
                 if targets.is_empty() {
+                    if !self.pending_delete_paths.is_empty() {
+                        ctx.set_status("Selected item(s) are already being deleted…");
+                    }
                     return ActionResult::Handled;
                 }
                 let total: u64 = targets.iter().map(|(_, _, b)| *b).sum();
@@ -1534,6 +1861,9 @@ impl PluginView for DiskUsageView {
             universal::ITEM_DELETE => {
                 let targets = self.target_nodes_for_delete();
                 if targets.is_empty() {
+                    if !self.pending_delete_paths.is_empty() {
+                        ctx.set_status("Selected item(s) are already being deleted…");
+                    }
                     return ActionResult::Handled;
                 }
                 let total: u64 = targets.iter().map(|(_, _, b)| *b).sum();
@@ -1562,34 +1892,52 @@ impl PluginView for DiskUsageView {
             InlinePromptKind::Filter => {
                 self.filter_query = trimmed.to_string();
                 self.selected_idx = 0;
-                self.scroll_offset = 0;
+                self.scroll_offset.set(0);
                 self.clamp_selection();
                 self.trigger_file_preview(ctx);
             }
             InlinePromptKind::TrashConfirm { targets } => {
                 if matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes") {
-                    for (nid, uri, _) in targets {
+                    let mut queued = 0usize;
+                    for (path, uri, _) in targets {
+                        if self.pending_delete_paths.contains(&path) {
+                            continue;
+                        }
+                        self.cancel_subtree_scan_if_affected(&path);
                         self.delete_seq += 1;
                         let tag = format!("du_del:{}", self.delete_seq);
-                        let path = self.tree.path_of(nid);
-                        self.pending_deletes.insert(tag.clone(), (nid, path));
+                        self.pending_delete_paths.insert(path.clone());
+                        self.pending_deletes.insert(tag.clone(), path);
                         ctx.trash_uri(tag, uri);
+                        queued += 1;
                     }
                     self.marked.clear();
+                    if queued > 0 {
+                        ctx.set_status(format!("Moving {queued} item(s) to Trash…"));
+                    }
                 } else {
                     ctx.set_status("Trash cancelled");
                 }
             }
             InlinePromptKind::DeleteConfirm { targets } => {
                 if matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes") {
-                    for (nid, uri, _) in targets {
+                    let mut queued = 0usize;
+                    for (path, uri, _) in targets {
+                        if self.pending_delete_paths.contains(&path) {
+                            continue;
+                        }
+                        self.cancel_subtree_scan_if_affected(&path);
                         self.delete_seq += 1;
                         let tag = format!("du_del:{}", self.delete_seq);
-                        let path = self.tree.path_of(nid);
-                        self.pending_deletes.insert(tag.clone(), (nid, path));
+                        self.pending_delete_paths.insert(path.clone());
+                        self.pending_deletes.insert(tag.clone(), path);
                         ctx.remove_uri(tag, uri);
+                        queued += 1;
                     }
                     self.marked.clear();
+                    if queued > 0 {
+                        ctx.set_status(format!("Deleting {queued} item(s) in background…"));
+                    }
                 } else {
                     ctx.set_status("Delete cancelled");
                 }
@@ -1618,7 +1966,7 @@ impl PluginView for DiskUsageView {
             let step = ticks.saturating_mul(3);
             let max_scroll = self
                 .inspector_line_count
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
                 .saturating_sub(1);
             if up {
                 self.inspector_scroll = self.inspector_scroll.saturating_sub(step);
@@ -1644,18 +1992,64 @@ impl PluginView for DiskUsageView {
                     if snap.generation != self.scan_gen {
                         return;
                     }
-                    if let Some(target_id) = snap.target_node {
+                    // Release backpressure gate so scanner may publish the next live snapshot.
+                    self.snapshot_in_flight.store(false, Ordering::Release);
+
+                    if snap.target_node.is_some() {
                         if !snap.scanning {
-                            self.tree.replace_subtree(target_id, &snap.tree);
-                            self.cache.record_tree(&self.tree);
+                            let resolved_target = match self.active_scan_target_path.as_deref() {
+                                Some(p) => self.tree.find_node_by_path(p),
+                                None => snap.target_node,
+                            };
+                            if let Some(target_id) = resolved_target
+                                && self.tree.is_attached(target_id)
+                            {
+                                let tree_mut = Arc::make_mut(&mut self.tree);
+                                if tree_mut.replace_subtree(target_id, &snap.tree) {
+                                    for dp in &self.deleted_paths_in_scan {
+                                        tree_mut.remove_node_by_path(dp);
+                                    }
+                                    self.tree_version = self.tree_version.wrapping_add(1);
+                                    if !self.tree.is_attached(self.current_node) {
+                                        self.current_node =
+                                            self.tree.nearest_attached_ancestor(self.current_node);
+                                    }
+                                    self.cache.record_tree(&snap.tree);
+                                    let parent_id =
+                                        self.tree.node(target_id).and_then(|n| n.parent);
+                                    self.cache.refresh_ancestors(&self.tree, parent_id);
+                                }
+                            }
                         }
                     } else {
-                        // Preserve current navigation path across streaming snapshots if possible!
+                        // Preserve current navigation path across streaming snapshots with zero tree clone!
                         let prev_path = (self.current_node != self.tree.root())
                             .then(|| self.tree.path_of(self.current_node));
-                        self.tree = (*snap.tree).clone();
+                        self.tree = Arc::clone(&snap.tree);
+                        if !self.deleted_paths_in_scan.is_empty()
+                            && self
+                                .deleted_paths_in_scan
+                                .iter()
+                                .any(|dp| self.tree.find_node_by_path(dp).is_some())
+                        {
+                            let tm = Arc::make_mut(&mut self.tree);
+                            for dp in &self.deleted_paths_in_scan {
+                                tm.remove_node_by_path(dp);
+                            }
+                        }
+                        self.tree_version = self.tree_version.wrapping_add(1);
                         self.current_node = prev_path
-                            .and_then(|p| find_node_by_path(&self.tree, &p))
+                            .and_then(|mut p| loop {
+                                if !p.starts_with(&self.tree.root_path) {
+                                    break None;
+                                }
+                                if let Some(id) = self.tree.find_node_by_path(&p) {
+                                    break Some(id);
+                                }
+                                if !p.pop() {
+                                    break None;
+                                }
+                            })
                             .unwrap_or(NodeId(0));
                     }
                     self.scanned_items = snap.scanned_items;
@@ -1664,6 +2058,8 @@ impl PluginView for DiskUsageView {
                     self.elapsed_ms = snap.elapsed_ms;
                     if !snap.scanning {
                         self.active_cancel = None;
+                        self.active_scan_target_path = None;
+                        self.deleted_paths_in_scan.clear();
                     }
                     self.clamp_selection();
                     self.trigger_file_preview(ctx);
@@ -1675,13 +2071,38 @@ impl PluginView for DiskUsageView {
                 }
             }
             ViewMessage::VfsOpResult { tag, result } => {
-                if let Some((nid, path)) = self.pending_deletes.remove(&tag) {
+                if let Some(path) = self.pending_deletes.remove(&tag) {
+                    self.pending_delete_paths.remove(&path);
                     match result {
                         Ok(status) => {
-                            self.tree.remove_node(nid);
-                            self.marked.remove(&nid);
-                            self.cache.record_tree(&self.tree);
+                            self.marked.remove(&path);
+                            if self.scanning {
+                                self.deleted_paths_in_scan.insert(path.clone());
+                            }
+                            let removed = Arc::make_mut(&mut self.tree).remove_node_by_path(&path);
+                            self.tree_version = self.tree_version.wrapping_add(1);
+                            if !self.tree.is_attached(self.current_node) {
+                                self.current_node =
+                                    self.tree.nearest_attached_ancestor(self.current_node);
+                                self.selected_idx = 0;
+                                self.scroll_offset.set(0);
+                            }
+                            self.cache.record_node_removed(
+                                &self.tree,
+                                &path,
+                                removed.and_then(|(_, parent)| parent),
+                            );
+                            if self
+                                .preview_uri
+                                .as_ref()
+                                .and_then(|u| u.as_file_path())
+                                .is_some_and(|p| p.starts_with(&path))
+                            {
+                                self.preview_uri = None;
+                                self.preview_lines.clear();
+                            }
                             self.clamp_selection();
+                            self.trigger_file_preview(ctx);
                             if let Some(parent) = path.parent() {
                                 ctx.emit_event(AppEvent::VfsInvalidated {
                                     uri: Uri::file(parent),
@@ -1707,20 +2128,4 @@ impl PluginView for DiskUsageView {
             }
         }
     }
-}
-
-fn find_node_by_path(tree: &DiskTree, target: &std::path::Path) -> Option<NodeId> {
-    let rel = target.strip_prefix(&tree.root_path).ok()?;
-    let mut cur = tree.root();
-    for comp in rel.components() {
-        let seg = comp.as_os_str().to_string_lossy();
-        let next = tree
-            .node(cur)?
-            .children
-            .iter()
-            .copied()
-            .find(|&cid| tree.node(cid).is_some_and(|n| n.name == seg))?;
-        cur = next;
-    }
-    Some(cur)
 }

@@ -393,7 +393,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
-debug = false
+debug = "line-tables-only"
 "#,
         sdk = dep_spec("glyphst-sdk"),
         core = dep_spec("glyphst-core"),
@@ -463,7 +463,7 @@ use glyphst_plugin_zoxide::ZoxidePlugin;
 use glyphst_sdk::{{
     themes, ModelineStyle, OpenTarget, ShellChromeConfig, TopBarStyle, WindowBorderStyle,
 }};
-use glyphst_ui_tui::{{run_tui, LaunchArgs, TuiExit}};
+use glyphst_ui_tui::{{install_panic_hook, run_tui, LaunchArgs, TuiExit}};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -524,6 +524,7 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<()> {{
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = LaunchArgs::parse(&args)?;
     let resume_snapshot = launch.load_resume_snapshot()?;

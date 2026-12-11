@@ -404,6 +404,11 @@ impl GlyphstApp {
         self.last_system_clipboard.as_deref()
     }
 
+    /// Surface an error message directly in the shell echo area (never suppressed by background rules).
+    pub fn report_error(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), true));
+    }
+
     pub fn completion_matcher_id(&self) -> &'static str {
         self.completion_matcher.id()
     }
@@ -2044,7 +2049,10 @@ impl GlyphstApp {
             let jobs = self.jobs.clone();
             let tx = tx.clone();
             let ev_tx = self.ipc_event_tx.clone();
-            tokio::spawn(async move {
+            let panic_buf = task_buffer_id(&task);
+            let panic_op_tag = task_vfs_op_tag(&task);
+            let panic_tx = tx.clone();
+            let handle = tokio::spawn(async move {
                 match task {
                     TaskRequest::ListDir {
                         buffer_id,
@@ -2471,6 +2479,30 @@ impl GlyphstApp {
                         let _ = tx.send((
                             buffer_id,
                             ViewMessage::LineDecorationsReady { uri, marks },
+                        ));
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                if let Err(join_err) = handle.await
+                    && join_err.is_panic()
+                {
+                    let panic_msg = format_join_panic(join_err);
+                    if let Some(tag) = panic_op_tag {
+                        let _ = panic_tx.send((
+                            panic_buf,
+                            ViewMessage::VfsOpResult {
+                                tag,
+                                result: Err(format!("Internal task panic: {panic_msg}")),
+                            },
+                        ));
+                    } else {
+                        let _ = panic_tx.send((
+                            panic_buf,
+                            ViewMessage::TaskOutcome(TaskOutcome {
+                                error: Some(format!("Internal task panic: {panic_msg}")),
+                                ..Default::default()
+                            }),
                         ));
                     }
                 }
@@ -5035,4 +5067,51 @@ fn derive_local_fallback_dir(uri: &Uri) -> Uri {
     std::env::current_dir()
         .map(Uri::file)
         .unwrap_or_else(|_| Uri::file("/"))
+}
+
+fn task_buffer_id(task: &TaskRequest) -> BufferId {
+    match task {
+        TaskRequest::ListDir { buffer_id, .. }
+        | TaskRequest::ReadFile { buffer_id, .. }
+        | TaskRequest::WriteFile { buffer_id, .. }
+        | TaskRequest::CreateFile { buffer_id, .. }
+        | TaskRequest::CreateDir { buffer_id, .. }
+        | TaskRequest::Remove { buffer_id, .. }
+        | TaskRequest::Trash { buffer_id, .. }
+        | TaskRequest::Rename { buffer_id, .. }
+        | TaskRequest::Copy { buffer_id, .. }
+        | TaskRequest::RunJob { buffer_id, .. }
+        | TaskRequest::RunVfsTask { buffer_id, .. }
+        | TaskRequest::RunStream { buffer_id, .. }
+        | TaskRequest::FetchLineDecorations { buffer_id, .. } => *buffer_id,
+    }
+}
+
+fn task_vfs_op_tag(task: &TaskRequest) -> Option<String> {
+    match task {
+        TaskRequest::CreateFile { tag, .. }
+        | TaskRequest::CreateDir { tag, .. }
+        | TaskRequest::Remove { tag, .. }
+        | TaskRequest::Trash { tag, .. }
+        | TaskRequest::Rename { tag, .. }
+        | TaskRequest::Copy { tag, .. } => Some(tag.clone()),
+        TaskRequest::ListDir { .. }
+        | TaskRequest::ReadFile { .. }
+        | TaskRequest::WriteFile { .. }
+        | TaskRequest::RunJob { .. }
+        | TaskRequest::RunVfsTask { .. }
+        | TaskRequest::RunStream { .. }
+        | TaskRequest::FetchLineDecorations { .. } => None,
+    }
+}
+
+fn format_join_panic(err: tokio::task::JoinError) -> String {
+    let payload = err.into_panic();
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected background task panic".to_string()
+    }
 }

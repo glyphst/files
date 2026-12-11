@@ -2,7 +2,10 @@ use crate::clipboard::SystemClipboard;
 use crate::image_cache::{DecodedImageMsg, ImageManager};
 use crate::input::{map_key_event, map_mouse_scroll};
 use crate::renderer::{render_workspace_with_images, HitTestMap};
-use crate::terminal::TuiTerminal;
+use crate::terminal::{
+    append_error_log, default_crash_log_path, install_panic_hook, restore_terminal_once,
+    BackgroundPanicGuard, BackgroundPanicReport, TuiTerminal,
+};
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event};
 use glyphst_core::{
@@ -143,6 +146,31 @@ pub enum TuiExit {
 /// off-thread debounced image previews, persistent OS/OSC 52 clipboard, Yazi-compatible `--cwd-file`,
 /// and XMonad reload support.
 pub async fn run_tui(
+    app: GlyphstApp,
+    initial_uri: Uri,
+    resume_snapshot: Option<SessionSnapshot>,
+) -> Result<TuiExit> {
+    install_panic_hook();
+    match run_tui_inner(app, initial_uri, resume_snapshot).await {
+        Ok(exit) => Ok(exit),
+        Err(err) => {
+            // `TuiTerminal` has already dropped inside `run_tui_inner`; ensure terminal is restored
+            // before returning `Err` so `stderr` diagnostics are always visible on the normal screen.
+            restore_terminal_once();
+            let log_path = default_crash_log_path();
+            if append_error_log(&log_path, "run_tui", &err).is_ok() {
+                Err(err.context(format!(
+                    "glyphst-files exited with fatal error (details written to {})",
+                    log_path.display()
+                )))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn run_tui_inner(
     mut app: GlyphstApp,
     initial_uri: Uri,
     resume_snapshot: Option<SessionSnapshot>,
@@ -153,10 +181,12 @@ pub async fn run_tui(
     app.set_terminal_caps(tui.caps.clone());
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<(BufferId, ViewMessage)>();
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Result<Event, String>>();
     let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcRequest>();
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel::<ReloadBuildOutcome>();
     let (img_tx, mut img_rx) = mpsc::unbounded_channel::<DecodedImageMsg>();
+    let (bg_panic_tx, mut bg_panic_rx) = mpsc::unbounded_channel::<BackgroundPanicReport>();
+    let _bg_panic_guard = BackgroundPanicGuard::register(bg_panic_tx);
 
     let mut image_mgr = ImageManager::new(tui.picker.clone(), Some(img_tx));
 
@@ -166,16 +196,32 @@ pub async fn run_tui(
         app.set_ipc_event_sender(srv.event_sender());
     }
 
-    std::thread::spawn(move || {
-        while let Ok(has_ev) = event::poll(Duration::from_millis(250)) {
-            if has_ev
-                && let Ok(ev) = event::read()
-                && input_tx.send(ev).is_err()
-            {
-                break;
+    std::thread::Builder::new()
+        .name("glyphst-tui-input".into())
+        .spawn(move || loop {
+            match event::poll(Duration::from_millis(250)) {
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if input_tx.send(Ok(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = input_tx.send(Err(e.to_string()));
+                        break;
+                    }
+                },
+                Ok(false) => {
+                    if input_tx.is_closed() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = input_tx.send(Err(e.to_string()));
+                    break;
+                }
             }
-        }
-    });
+        })?;
 
     let init_tasks = if let Some(snap) = resume_snapshot {
         app.restore_snapshot(snap)
@@ -242,10 +288,41 @@ pub async fn run_tui(
             };
 
             tokio::select! {
-                Some(ev) = input_rx.recv() => Some(ev),
+                ev_opt = input_rx.recv() => match ev_opt {
+                    Some(Ok(ev)) => Some(ev),
+                    Some(Err(e)) => bail!("terminal input read error: {e}"),
+                    None => bail!("terminal input reader stopped unexpectedly"),
+                },
+                Some(bg_panic) = bg_panic_rx.recv() => {
+                    let log_hint = bg_panic
+                        .log_path
+                        .as_ref()
+                        .map(|p| format!(" (log: {})", p.display()))
+                        .unwrap_or_default();
+                    app.report_error(format!(
+                        "Panic on '{}' at {}: {}{}",
+                        bg_panic.thread, bg_panic.location, bg_panic.message, log_hint
+                    ));
+                    needs_redraw = true;
+                    None
+                }
                 Some((buffer_id, msg)) = msg_rx.recv() => {
                     let tasks = app.deliver_message(buffer_id, msg);
                     app.spawn_tasks(tasks, &msg_tx);
+                    // Drain a bounded batch of immediately queued messages before redrawing so
+                    // bursts (e.g. streaming disk scans, git badges, PTY output) coalesce smoothly.
+                    for _ in 0..16 {
+                        if app.should_quit {
+                            break;
+                        }
+                        match msg_rx.try_recv() {
+                            Ok((bid, next_msg)) => {
+                                let next_tasks = app.deliver_message(bid, next_msg);
+                                app.spawn_tasks(next_tasks, &msg_tx);
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     needs_redraw = true;
                     None
                 }
@@ -294,7 +371,7 @@ pub async fn run_tui(
                         // Coalesce immediately buffered identical scroll events for smooth trackpad/wheel feel.
                         while scroll_ev.ticks < 8 {
                             match input_rx.try_recv() {
-                                Ok(Event::Mouse(next_m)) => {
+                                Ok(Ok(Event::Mouse(next_m))) => {
                                     if let Some((nc, nr, next_s)) = map_mouse_scroll(next_m)
                                         && nc == col
                                         && nr == row
@@ -307,10 +384,11 @@ pub async fn run_tui(
                                     queued_ev = Some(Event::Mouse(next_m));
                                     break;
                                 }
-                                Ok(other) => {
+                                Ok(Ok(other)) => {
                                     queued_ev = Some(other);
                                     break;
                                 }
+                                Ok(Err(e)) => bail!("terminal input read error: {e}"),
                                 Err(_) => break,
                             }
                         }

@@ -18,6 +18,9 @@ resvg.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [features]
 default = []
 avif-native = ["image/avif-native"]

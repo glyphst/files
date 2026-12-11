@@ -2,7 +2,10 @@ pub mod scanner;
 pub mod tree;
 pub mod view;
 
-pub use scanner::{scan_directory_streaming, scan_directory_sync, ScanOptions, ScanSnapshotMsg};
+pub use scanner::{
+    scan_directory_streaming, scan_directory_streaming_arc, scan_directory_sync, ScanOptions,
+    ScanSnapshotMsg,
+};
 pub use tree::{
     format_bytes, format_count, DiskNode, DiskSortBy, DiskTree, DiskUsageCache, ExtensionBucket,
     LastScanSummary, NodeId, SizeMetric,
@@ -593,6 +596,324 @@ mod tests {
         };
         let ui = view.render(&rctx);
         assert!(matches!(ui, UiNode::Container { .. }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn largest_file_hints_match_full_scan_across_metrics_hidden_remove_and_replace() {
+        let tmp = std::env::temp_dir().join(format!("glyphst_du_hints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("a/sub")).unwrap();
+        std::fs::create_dir_all(tmp.join(".hidden_dir")).unwrap();
+
+        std::fs::write(tmp.join("a/sub/huge.BIN"), vec![b'X'; 32_768]).unwrap();
+        std::fs::write(tmp.join("a/medium.bin"), vec![b'Y'; 12_288]).unwrap();
+        std::fs::write(tmp.join("a/.dot_giant.log"), vec![b'Z'; 49_152]).unwrap();
+        std::fs::write(tmp.join(".hidden_dir/secret.dat"), vec![b'S'; 65_536]).unwrap();
+        std::fs::write(tmp.join("README"), vec![b'R'; 1024]).unwrap();
+
+        let mut tree = scan_directory_sync(&tmp, true);
+
+        let verify_all_hints = |t: &DiskTree| {
+            for idx in 0..t.nodes.len() {
+                let nid = NodeId(idx);
+                if !t.is_attached(nid) {
+                    continue;
+                }
+                for show_hidden in [false, true] {
+                    for metric in [SizeMetric::DiskUsage, SizeMetric::Apparent] {
+                        let hint = t.largest_file_in_subtree(nid, show_hidden, metric);
+                        let top2 = t.largest_files(nid, show_hidden, metric, 2);
+                        assert_eq!(
+                            hint,
+                            top2.first().copied(),
+                            "O(1) hint mismatch for node {:?} (show_hidden={}, metric={:?})",
+                            t.path_of(nid),
+                            show_hidden,
+                            metric
+                        );
+                    }
+                }
+            }
+        };
+
+        verify_all_hints(&tree);
+
+        // Verify extension breakdown case-insensitivity and no-ext bucket
+        let exts = tree.breakdown_by_extension(tree.root(), true, SizeMetric::Apparent);
+        let bin_bucket = exts.iter().find(|b| b.key == "bin").expect("bin bucket");
+        assert_eq!(bin_bucket.count, 2);
+        assert_eq!(bin_bucket.bytes, 32_768 + 12_288);
+        assert!(exts.iter().any(|b| b.key == "__none__" && b.bytes == 1024));
+
+        // Remove the largest visible file (`huge.BIN`) -> ancestor hints must fall back to `medium.bin`!
+        let huge_id = tree
+            .find_node_by_path(&tmp.join("a/sub/huge.BIN"))
+            .expect("huge.BIN node");
+        assert!(tree.remove_node(huge_id));
+        verify_all_hints(&tree);
+        let vis_top = tree
+            .largest_file_in_subtree(tree.root(), false, SizeMetric::Apparent)
+            .expect("visible top after removing huge.BIN");
+        assert_eq!(tree.path_of(vis_top.0), tmp.join("a/medium.bin"));
+
+        // Remove `.hidden_dir` -> overall largest file must fall back to `.dot_giant.log`!
+        let hidden_dir_id = tree
+            .find_node_by_path(&tmp.join(".hidden_dir"))
+            .expect(".hidden_dir node");
+        assert!(tree.remove_node(hidden_dir_id));
+        verify_all_hints(&tree);
+        let all_top = tree
+            .largest_file_in_subtree(tree.root(), true, SizeMetric::Apparent)
+            .expect("all top after removing .hidden_dir");
+        assert_eq!(tree.path_of(all_top.0), tmp.join("a/.dot_giant.log"));
+
+        // Mutate `a/sub` on disk, scan subtree, replace_subtree -> hints must stay exact!
+        std::fs::remove_file(tmp.join("a/sub/huge.BIN")).unwrap();
+        std::fs::write(tmp.join("a/sub/replaced.iso"), vec![b'N'; 40_960]).unwrap();
+        let sub_tree = scan_directory_sync(&tmp.join("a/sub"), true);
+        let sub_id = tree.find_node_by_path(&tmp.join("a/sub")).unwrap();
+        assert!(tree.replace_subtree(sub_id, &sub_tree));
+        verify_all_hints(&tree);
+        let vis_top2 = tree
+            .largest_file_in_subtree(tree.root(), false, SizeMetric::Apparent)
+            .expect("visible top after replace_subtree");
+        assert_eq!(tree.path_of(vis_top2.0), tmp.join("a/sub/replaced.iso"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disk_usage_view_safe_permanent_delete_handles_streaming_snapshots_and_zombies() {
+        use glyphst_sdk::action::universal;
+        use glyphst_sdk::{TaskRequest, ViewCommand};
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_du_del_safe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("dir_alpha");
+        let dir_b = tmp.join("dir_beta");
+        std::fs::create_dir_all(dir_a.join("child")).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("child/heavy.bin"), vec![b'A'; 16_384]).unwrap();
+        std::fs::write(dir_b.join("small.txt"), vec![b'B'; 2048]).unwrap();
+
+        let tree1 = scan_directory_sync(&tmp, true);
+        let cache = DiskUsageCache::default();
+        let cfg = Arc::new(DiskUsageConfig::default());
+        let mut init_ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        let mut view = DiskUsageView::new(
+            tmp.clone(),
+            FocusId(1),
+            cfg,
+            cache.clone(),
+            "modern",
+            &mut init_ctx,
+        );
+
+        // Deliver a streaming (still-scanning) snapshot
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::Custom(Box::new(ScanSnapshotMsg {
+                generation: 1,
+                target_node: None,
+                tree: Arc::new(tree1.clone()),
+                scanned_items: 4,
+                scanning: true,
+                cancelled: false,
+                elapsed_ms: 10,
+            })),
+            &mut ctx,
+        );
+
+        // Largest entry at index 0 is `dir_alpha`. Trigger permanent delete (`ITEM_DELETE`).
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        assert_eq!(
+            view.handle_action(&ActionInvocation::new(universal::ITEM_DELETE), &mut ctx),
+            ActionResult::Handled
+        );
+        assert!(view.active_editor().is_some(), "DeleteConfirm prompt must open");
+
+        // While DeleteConfirm is open, simulate a new streaming snapshot arriving with different NodeIds!
+        let mut shifted_tree = DiskTree::new(tmp.clone());
+        let b_id = shifted_tree.add_child(NodeId(0), "dir_beta".into(), true, 0, 0, None);
+        shifted_tree.add_child(b_id, "small.txt".into(), false, 2048, 2048, None);
+        let a_id = shifted_tree.add_child(NodeId(0), "dir_alpha".into(), true, 0, 0, None);
+        let c_id = shifted_tree.add_child(a_id, "child".into(), true, 0, 0, None);
+        shifted_tree.add_child(c_id, "heavy.bin".into(), false, 16_384, 16_384, None);
+        shifted_tree.roll_up_totals();
+
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::Custom(Box::new(ScanSnapshotMsg {
+                generation: 1,
+                target_node: None,
+                tree: Arc::new(shifted_tree.clone()),
+                scanned_items: 5,
+                scanning: true,
+                cancelled: false,
+                elapsed_ms: 20,
+            })),
+            &mut ctx,
+        );
+
+        // Confirm permanent delete with "y" -> must queue Remove for `dir_alpha` (by PathBuf, NOT stale NodeId)!
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_editor_submitted("y".into(), &mut ctx);
+        let cmds = ctx.into_commands();
+        let remove_tags: Vec<(String, Uri)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                ViewCommand::Task(TaskRequest::Remove { tag, uri, .. }) => {
+                    Some((tag.clone(), uri.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remove_tags.len(), 1);
+        assert_eq!(remove_tags[0].1, Uri::file(&dir_a));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            ViewCommand::SetStatus(s) if s.contains("Deleting 1 item(s)")
+        )));
+
+        // Pressing ITEM_DELETE again on `dir_alpha` while delete is in flight must NOT queue duplicate Remove!
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(universal::ITEM_DELETE), &mut ctx);
+        assert!(view.active_editor().is_none(), "in-flight target must not reopen DeleteConfirm");
+
+        // User navigates INTO `dir_alpha` while background delete is finishing...
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.handle_action(&ActionInvocation::new(universal::NAV_RIGHT), &mut ctx);
+
+        // Now VfsOpResult Ok arrives for `dir_alpha`!
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::VfsOpResult {
+                tag: remove_tags[0].0.clone(),
+                result: Ok("removed".into()),
+            },
+            &mut ctx,
+        );
+        // Must recover `current_node` to root cleanly without panic and reflect only `dir_beta`!
+        assert!(view
+            .pane_status_right()
+            .as_deref()
+            .unwrap_or("")
+            .ends_with("1/1"));
+
+        // Even if the in-flight scanner later emits a snapshot that still contains `dir_alpha` (zombie),
+        // it must be pruned automatically!
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        view.on_message(
+            ViewMessage::Custom(Box::new(ScanSnapshotMsg {
+                generation: 1,
+                target_node: None,
+                tree: Arc::new(shifted_tree),
+                scanned_items: 5,
+                scanning: false,
+                cancelled: false,
+                elapsed_ms: 30,
+            })),
+            &mut ctx,
+        );
+        assert!(
+            view.pane_status_right().as_deref().unwrap_or("").ends_with("1/1"),
+            "zombie deleted dir must be pruned from later snapshots, got {:?}",
+            view.pane_status_right()
+        );
+
+        // Renders cleanly without panics
+        let rctx = glyphst_sdk::RenderCtx {
+            window_id: glyphst_sdk::WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 100,
+            viewport_height: 24,
+            terminal_caps: TerminalCaps::default(),
+            chrome: glyphst_sdk::ShellChromeConfig::default(),
+            clipboard: glyphst_sdk::FileClipboardState::default(),
+        };
+        assert!(matches!(view.render(&rctx), UiNode::Container { .. }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disk_usage_view_scrolls_and_renders_bounded_viewport() {
+        use glyphst_sdk::action::universal;
+
+        let tmp = std::env::temp_dir().join(format!("glyphst_du_scroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut tree = DiskTree::new(tmp.clone());
+        for i in 0..80u64 {
+            let sz = (100 - i) * 1024;
+            tree.add_child(NodeId(0), format!("file_{i:03}.dat"), false, sz, sz, None);
+        }
+        tree.roll_up_totals();
+
+        let cache = DiskUsageCache::default();
+        let cfg = Arc::new(DiskUsageConfig::default());
+        let mut ctx = ViewCtx::new(BufferId(1), "modern".into(), TerminalCaps::default());
+        let mut view = DiskUsageView::new(tmp.clone(), FocusId(1), cfg, cache, "modern", &mut ctx);
+        view.on_message(
+            ViewMessage::Custom(Box::new(ScanSnapshotMsg {
+                generation: 1,
+                target_node: None,
+                tree: Arc::new(tree),
+                scanned_items: 80,
+                scanning: false,
+                cancelled: false,
+                elapsed_ms: 2,
+            })),
+            &mut ctx,
+        );
+
+        let rctx = glyphst_sdk::RenderCtx {
+            window_id: glyphst_sdk::WindowId(1),
+            buffer_id: BufferId(1),
+            focused: true,
+            viewport_width: 100,
+            viewport_height: 13, // 3 header rows + 10 list rows
+            terminal_caps: TerminalCaps::default(),
+            chrome: glyphst_sdk::ShellChromeConfig::default(),
+            clipboard: glyphst_sdk::FileClipboardState::default(),
+        };
+
+        let extract_list = |ui: UiNode| -> Vec<glyphst_sdk::ListRow> {
+            match ui {
+                UiNode::Container { children, .. } => match &children[1].node {
+                    UiNode::Split { children, .. } => match children[0].unwrap_scroll_region() {
+                        UiNode::VirtualList { items, .. } => items.clone(),
+                        other => panic!("expected VirtualList, got {other:?}"),
+                    },
+                    other => panic!("expected Split, got {other:?}"),
+                },
+                other => panic!("expected Container, got {other:?}"),
+            }
+        };
+
+        // Initial render only builds 10 visible rows (not 80!)
+        let rows0 = extract_list(view.render(&rctx));
+        assert_eq!(rows0.len(), 10);
+        assert!(rows0[0].selected);
+
+        // Move down 25 items -> selected row stays visible inside the 10-row viewport!
+        for _ in 0..25 {
+            view.handle_action(&ActionInvocation::new(universal::NAV_DOWN), &mut ctx);
+        }
+        let rows25 = extract_list(view.render(&rctx));
+        assert_eq!(rows25.len(), 10);
+        assert!(
+            rows25.iter().any(|r| r.selected),
+            "selected row at index 25 must remain visible after scrolling down"
+        );
+        assert!(
+            rows25.last().unwrap().selected,
+            "moving past viewport bottom should align selected item at the bottom of the window"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
